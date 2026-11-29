@@ -82,8 +82,18 @@ Run the focused worker regression with `npm exec -w @getpaseo/server -- vitest r
 
 ## Client and transport coverage
 
-The supported session transport is a direct connection over the worker Host. Standalone Relay pairs a client with the daemon's X25519 identity. A remote worker would need its own pairing and encrypted admission path bound to the current worker grant. Standalone Hub maintains an outbound relationship with its own persisted credential and permissions. Hub enrollment and event dispatch need a worker-scoped relationship and lifecycle integration before Central can offer them.
+The supported session transport is a direct connection over the worker Host. Relay pairing remains a standalone feature. Hub maintains an outbound relationship with its own persisted credential and permissions. Central needs to bind Hub enrollment and dispatch to each worker's relationship and lifecycle.
 
-The resident browser tool catalog excludes `browser_upload`. Desktop's upload handler resolves the given paths on the Desktop machine and passes them to Chromium. Cross-machine upload requires transfer from the resident into that handler. Workspace downloads remain available through the direct client connection.
+The resident browser tool catalog excludes `browser_upload`. Even on the standalone migration baseline (`0f35ed0dd14e3adc837d7df5176744656dedceab`), the Desktop handler resolves paths on the Desktop machine and passes them to Chromium. It cannot select a file that exists only on a different worker machine. Workspace downloads, chat attachments, and other browser commands use separate paths.
 
 Worktree destinations must fall under an admitted resident root. Source installation and checkout operations use the provider and forge configurations on the worker.
+
+### Local verification
+
+| Client and environment | Observed behavior |
+| --- | --- |
+| Installed Desktop v0.17.5 with two local mTLS residents and provider fixtures | Opened each Host's history and command menu. Reload after a simulated disconnect restored the workspaces. The next message reached only the selected Host. |
+| Checkout SDK v0.18.0 and resident fixtures at `3f1c117167` | The combined remote worker, resident voice, resident browser, and schedule run reported 92 passed and 3 skipped. It exercised same-volume replacement and neighboring Host continuity, preview HTTP and WebSocket traffic, and schedule execution after client disconnect with no new background dispatch after revocation. |
+| Real AgentPlatform `ap-omp` plugin and Bun through local Central at `8c90c2cff5` | The SDK listed the thinking levels and `/compact`. The native session opened on the same PID prepared by provider discovery. |
+
+The preview HTTP and WebSocket results use the SDK fixture. The installed Desktop preview launch was not verified. The above runs use local infrastructure. Platform rollout requires the matching Central and resident pair and the platform acceptance path.
