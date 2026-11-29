@@ -7,6 +7,9 @@ import path from "node:path";
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { spawnProcess } from "../../utils/spawn.js";
 import { signalProcessTree, terminateWithTreeKill } from "../../utils/tree-kill.js";
+import { getWorktreeRoot } from "../../utils/checkout-git.js";
+import { readPaseoWorktreeMetadata } from "../../utils/worktree-metadata.js";
+import { formatWorkspaceAutomationBlockedMessage } from "../workspace-automation-gate.js";
 import {
   buildCodexAppServerEnv,
   resolveCodexLaunchPrefix,
@@ -35,6 +38,7 @@ import {
   inspectResidentProject,
   resolveProjectParent,
   resolveResidentProjectSuggestion,
+  resolveResidentWorkspacePath,
   suggestResidentDirectories,
 } from "./resident-projects.js";
 import { openResidentCheckoutQueries } from "./resident-checkout.js";
@@ -314,7 +318,18 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       if (!path.isAbsolute(operation.cwd))
         throw new WorkerOperationError("worker_directory_must_be_absolute");
       try {
-        return (await stat(operation.cwd)).isDirectory() ? "directory" : "not_directory";
+        if (!(await stat(operation.cwd)).isDirectory()) return "not_directory";
+        if (operation.forSchedule) {
+          const cwd = await resolveResidentWorkspacePath(options.workspaceRoots ?? [], operation.cwd);
+          const checkout = (await getWorktreeRoot(cwd)) ?? cwd;
+          const source = (await readPaseoWorktreeMetadata(checkout))?.untrustedSource ??
+            (await listWorkspaces()).find((workspace) =>
+              !workspace.archivedAt && workspace.untrustedSource &&
+              isSameOrDescendantPath(workspace.worktreeRoot ?? workspace.cwd, cwd)
+            )?.untrustedSource;
+          if (source) throw new WorkerOperationError(formatWorkspaceAutomationBlockedMessage(source));
+        }
+        return "directory";
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
         throw error;
@@ -506,6 +521,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
 
     return Promise.resolve({
       workspaceOperations: true,
+      scheduleStorage: true,
       preview: scriptChannel.preview,
       dictation: true,
       voice: true,

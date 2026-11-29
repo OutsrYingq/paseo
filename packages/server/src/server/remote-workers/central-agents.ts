@@ -464,6 +464,7 @@ export async function openCentralAgents(
     registeredProviders: () => manager.getRegisteredProviderIds(),
     timelineHead: (agentId: string) => manager.getLoadedTimelineHead(agentId),
     manager,
+    storage,
     catalog,
     createOrchestrationSession(
       client: Pick<Parameters<typeof handleAgentOrchestrationRequest>[0], "authorization" | "supports">,

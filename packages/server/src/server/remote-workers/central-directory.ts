@@ -632,6 +632,7 @@ export function createCentralDirectory(
             !areEquivalentPaths(currentProject.rootPath, project.rootPath)) {
             throw new WorkerOperationError("worker_workspace_project_required");
           }
+        connection.assertScheduleDispatchAuthorized();
         const materialized = source.kind === "worktree"
           ? await connection.call({
               kind: "worktreeMaterialize",
@@ -690,6 +691,27 @@ export function createCentralDirectory(
       },
     };
   }
+
+  async function createScheduleWorkspace(
+    input: { cwd: string; firstAgentContext: NonNullable<WorkspaceCreateRequest["firstAgentContext"]> },
+    isolation: "local" | "worktree",
+  ) {
+    const registration = await connection.call({ kind: "inspectProject", cwd: input.cwd });
+    if (!registration) throw new WorkerOperationError("directory_not_found");
+    connection.assertScheduleDispatchAuthorized();
+    const project = await registerProjectDirectory(projectRegistry, registration);
+    const workspaceId = generateWorkspaceId();
+    const prepared = await prepareWorkspace({
+      type: "workspace.create.request",
+      requestId: workspaceId,
+      firstAgentContext: input.firstAgentContext,
+      source: isolation === "worktree"
+        ? { kind: "worktree", cwd: input.cwd, projectId: project.projectId, action: "branch-off" }
+        : { kind: "directory", path: input.cwd, projectId: project.projectId },
+    });
+    return (await prepared.provision(workspaceId)).record;
+  }
+
   return {
     read,
     addProject,
@@ -697,6 +719,7 @@ export function createCentralDirectory(
     openProject,
     projectForWorkspace,
     prepareWorkspace,
+    createScheduleWorkspace,
     updateCheckoutBranch,
     workspaceRegistry,
     workspaceLabels,

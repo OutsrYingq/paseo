@@ -441,8 +441,22 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
       revision: 1,
     });
   }
+  let schedulingAllowed = true;
+  let schedulerRevoked = false;
   const central = await startRemoteCentral({
     authority: {
+      async listScheduleHosts() {
+        return schedulingAllowed ? ["owner.paseo.test"] : [];
+      },
+      async admitSchedule(hostname) {
+        const target = targets.get(hostname);
+        if (!schedulingAllowed || !target) return { kind: "unavailable" };
+        return { kind: "allowed", grant: {
+          target, hostname, leaseId: randomUUID(), principalId: "scheduler",
+          scope: ["daemon.read", "workspace.read", "workspace.write", "workspace.manage", "automation.manage"],
+          expiresAt: Date.now() + 4_000,
+        } };
+      },
       async admit(hostname, credential) {
         const target = targets.get(hostname);
         if (!target) return { kind: "unknown_host" };
@@ -462,6 +476,13 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
         };
       },
       async renew(grant) {
+        if (grant.principalId === "scheduler") {
+          if (!schedulingAllowed) {
+            schedulerRevoked = true;
+            return { kind: "revoked" };
+          }
+          return { kind: "allowed", grant: { ...grant, expiresAt: Date.now() + 4_000 } };
+        }
         return { kind: "allowed", grant: { ...grant, expiresAt: Date.now() + 60_000 } };
       },
     },
@@ -693,7 +714,45 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
   ]);
   await client.unregisterPushToken(ownerToken);
   expect(await readFile(path.join(cwd, "push-tokens.json"), "utf8")).not.toContain(ownerToken);
-}, 30_000);
+
+  const scheduled = await client.scheduleCreate({
+    name: "Owner-only offline schedule",
+    prompt: "Finish while the client is offline",
+    cadence: { type: "every", everyMs: 1_500 },
+    target: { type: "agent", agentId: imported.id },
+    maxRuns: 1,
+    runOnCreate: false,
+  });
+  if (!scheduled.schedule) throw new Error(scheduled.error ?? "Schedule not created");
+  expect(await other.scheduleList()).toMatchObject({ schedules: [], error: null });
+  await client.close();
+  const scheduleFile = path.join(cwd, "schedules", `${scheduled.schedule.id}.json`);
+  await expect.poll(async () => JSON.parse(await readFile(scheduleFile, "utf8")).runs, {
+    timeout: 8_000,
+  }).toEqual([expect.objectContaining({ status: "succeeded", agentId: imported.id })]);
+
+  schedulingAllowed = false;
+  await expect.poll(() => schedulerRevoked, { timeout: 5_000 }).toBe(true);
+  const reconnected = openClient(central.port, "owner.paseo.test", "owner");
+  await reconnected.connect();
+  const stillBlocked = await reconnected.scheduleCreate({
+    prompt: "Do not dispatch after revocation",
+    cadence: { type: "every", everyMs: 1_000 },
+    target: { type: "agent", agentId: imported.id },
+    runOnCreate: false,
+  });
+  if (!stillBlocked.schedule) throw new Error(stillBlocked.error ?? "Schedule not created");
+  const blockedId = stillBlocked.schedule.id;
+  const stored = await reconnected.scheduleInspect({ id: blockedId });
+  expect(stored.schedule?.status).toBe("active");
+  // The next tick has passed while the interactive owner can still read the schedule.
+  await new Promise((resolve) => setTimeout(resolve, 2_100));
+  expect((await reconnected.scheduleInspect({ id: blockedId })).schedule?.runs).toEqual([]);
+  expect((await other.scheduleList()).schedules).toEqual([]);
+  await reconnected.scheduleDelete({ id: blockedId });
+  await reconnected.scheduleDelete({ id: scheduled.schedule.id });
+  expect(await readdir(path.dirname(scheduleFile))).toEqual([]);
+}, 60_000);
 
 it("uses the unchanged SDK against two mTLS residents and isolated native and download paths", async () => {
   const tls = testTls();

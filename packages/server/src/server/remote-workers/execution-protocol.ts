@@ -71,6 +71,8 @@ export const EXECUTION_FEATURES_HEADER = "x-paseo-execution-features";
 export const RUNTIME_RESTART_FEATURE = "restart-runtime";
 export const WORKSPACE_OPERATIONS_HEADER = "x-paseo-workspace-operations";
 export const WORKSPACE_OPERATIONS_VERSION = "1";
+export const SCHEDULE_STORAGE_HEADER = "x-paseo-schedule-storage";
+export const SCHEDULE_STORAGE_VERSION = "1";
 export const EXECUTION_MAX_FRAME = 32 * 1024 * 1024;
 export const EXECUTION_MAX_CALLS = 128;
 
@@ -158,7 +160,11 @@ export const WorkerOperationSchema = z.discriminatedUnion("kind", [
     offset: z.number().int().nonnegative(),
   }),
   z.strictObject({ kind: z.literal("downloadClose"), id: z.uuid() }),
-  z.strictObject({ kind: z.literal("inspectDirectory"), cwd: z.string().min(1) }),
+  z.strictObject({
+    kind: z.literal("inspectDirectory"),
+    cwd: z.string().min(1),
+    forSchedule: z.literal(true).optional(),
+  }),
   z.strictObject({
     kind: z.literal("workspacePath"),
     cwd: z.string().min(1),
@@ -188,6 +194,16 @@ export const WorkerOperationSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({ kind: z.literal("deleteState"), path: z.string() }),
 ]);
+
+export function isScheduleStateOperation(operation: WorkerOperation): boolean {
+  return "path" in operation &&
+    (operation.path === "schedules" || operation.path.startsWith("schedules/"));
+}
+
+export function isScheduleOperation(operation: WorkerOperation): boolean {
+  return isScheduleStateOperation(operation) ||
+    (operation.kind === "inspectDirectory" && operation.forSchedule === true);
+}
 
 export const ExecutionRequestSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("bind"), binding: WorkerBindingSchema }),
@@ -228,6 +244,7 @@ export const ExecutionResponseSchema = z.discriminatedUnion("kind", [
     binding: WorkerBindingSchema,
     restartRuntime: z.literal(true).optional(),
     workspaceOperations: z.literal(true).optional(),
+    scheduleStorage: z.literal(true).optional(),
     dictation: z.literal(true).optional(),
     voice: z.literal(true).optional(),
     nativeVoice: z.literal(true).optional(),

@@ -13,7 +13,7 @@ import { resolveCreateAgentTitles } from "../agent/create-agent-title.js";
 import { type BoundCreateAgentCommand, formatProviderModel } from "../agent/create-agent/create.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../worktree-session.js";
-import { ScheduleStore } from "./store.js";
+import { ScheduleStore, type ScheduleFiles } from "./store.js";
 import { computeNextRunAt, validateScheduleCadence } from "./cron.js";
 import { foldFeatureValues } from "../agent/option-controls.js";
 import type {
@@ -271,6 +271,11 @@ interface ScheduleWorkspaceCreateInput {
 
 export interface ScheduleServiceOptions {
   paseoHome: string;
+  scheduleFiles?: ScheduleFiles;
+  inspectDirectory?: (cwd: string) => Promise<"directory" | "not_directory" | "missing">;
+  assertWorkspaceAutomationAllowed?: (workspaceId: string) => Promise<void>;
+  authorizeDispatch?: (signal: AbortSignal) => Promise<void>;
+  dispatch?: <T>(signal: AbortSignal, run: () => Promise<T>) => Promise<T>;
   logger: Logger;
   agentManager: ScheduleAgentManager;
   agentStorage: AgentStorage;
@@ -280,7 +285,7 @@ export interface ScheduleServiceOptions {
   ) => Promise<PersistedWorkspaceRecord>;
   createPaseoWorktreeWorkspace: (
     input: ScheduleWorkspaceCreateInput,
-  ) => Promise<CreatePaseoWorktreeWorkflowResult>;
+  ) => Promise<Pick<CreatePaseoWorktreeWorkflowResult, "workspace">>;
   archiveWorkspace: (workspaceId: string) => Promise<void>;
   now?: () => Date;
   runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
@@ -297,25 +302,29 @@ export class ScheduleService {
   ) => Promise<PersistedWorkspaceRecord>;
   private readonly createPaseoWorktreeWorkspace: (
     input: ScheduleWorkspaceCreateInput,
-  ) => Promise<CreatePaseoWorktreeWorkflowResult>;
+  ) => Promise<Pick<CreatePaseoWorktreeWorkflowResult, "workspace">>;
   private readonly archiveWorkspace: (workspaceId: string) => Promise<void>;
   private readonly now: () => Date;
+  private recovery?: Promise<void>;
+  private background?: AbortController;
   private readonly runner: (
     schedule: StoredSchedule,
     runId: string,
+    signal?: AbortSignal,
   ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
   private readonly heartbeatStops = new Map<string, () => Promise<void>>();
   private recovering = false;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(options: ScheduleServiceOptions) {
+  constructor(private readonly options: ScheduleServiceOptions) {
     this.logger = options.logger.child({ module: "schedule-service" });
     this.agentManager = options.agentManager;
     this.store = new ScheduleStore(
       join(options.paseoHome, "schedules"),
       this.logger,
       (schedule, change) => this.syncHeartbeat(schedule, change),
+      options.scheduleFiles,
     );
     this.agentStorage = options.agentStorage;
     this.createAgent = options.createAgent;
@@ -323,13 +332,45 @@ export class ScheduleService {
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
     this.now = options.now ?? (() => new Date());
-    this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
+    this.runner = options.runner ?? ((schedule, runId, signal) => this.executeSchedule(schedule, runId, signal));
   }
 
-  async start(): Promise<void> {
-    if (this.tickTimer) {
-      return;
+  async start(authorization?: AbortSignal): Promise<void> {
+    if (this.background || authorization?.aborted) return;
+    const background = new AbortController();
+    this.background = background;
+    const signal = authorization ? AbortSignal.any([background.signal, authorization]) : background.signal;
+    const stop = () => {
+      if (this.background === background) void this.stop();
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      await this.ensureRecovered();
+      if (signal.aborted) return;
+      const timer = setInterval(() => {
+        void this.tick(signal).catch((error) => {
+          if (!signal.aborted) this.logger.error({ err: error }, "Failed to process schedule tick");
+        });
+      }, SCHEDULE_TICK_INTERVAL_MS);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      this.tickTimer = timer;
+    } catch (error) {
+      stop();
+      throw error;
     }
+  }
+
+  private ensureRecovered(): Promise<void> {
+    if (!this.recovery) {
+      this.recovery = this.recover().catch((error) => {
+        this.recovery = undefined;
+        throw error;
+      });
+    }
+    return this.recovery;
+  }
+
+  private async recover(): Promise<void> {
     this.recovering = true;
     try {
       await this.recoverInterruptedRuns();
@@ -337,19 +378,13 @@ export class ScheduleService {
     } finally {
       this.recovering = false;
     }
-    for (const schedule of await this.store.list()) {
-      this.syncHeartbeat(schedule, "write");
-    }
-    const timer = setInterval(() => {
-      void this.tick().catch((error) => {
-        this.logger.error({ err: error }, "Failed to process schedule tick");
-      });
-    }, SCHEDULE_TICK_INTERVAL_MS);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    this.tickTimer = timer;
+    for (const schedule of await this.store.list()) this.syncHeartbeat(schedule, "write");
   }
 
   async stop(): Promise<void> {
+    const background = this.background;
+    this.background = undefined;
+    background?.abort();
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
@@ -632,7 +667,13 @@ export class ScheduleService {
     return completed;
   }
 
-  async runOnce(id: string): Promise<StoredSchedule> {
+  async runOnce(id: string, authorization?: AbortSignal): Promise<StoredSchedule> {
+    if (this.options.authorizeDispatch) {
+      if (!authorization) throw new Error("worker_schedule_authorization_required");
+      await this.options.authorizeDispatch(authorization);
+      await this.ensureRecovered();
+    }
+    authorization?.throwIfAborted();
     const schedule = await this.inspect(id);
     if (schedule.status === "completed") {
       throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
@@ -640,14 +681,16 @@ export class ScheduleService {
     if (this.runningScheduleIds.has(id)) {
       throw new ScheduleStateConflictError(`Schedule ${id} is already running`);
     }
-    await this.runSchedule(schedule, this.now(), { manual: true });
+    await this.runSchedule(schedule, this.now(), { manual: true, signal: authorization });
     return this.inspect(id);
   }
 
-  async tick(): Promise<void> {
+  async tick(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || (this.options.authorizeDispatch && !signal)) return;
     const now = this.now();
     const schedules = await this.store.list();
     for (const schedule of schedules) {
+      if (signal?.aborted) return;
       if (schedule.status !== "active" || !schedule.nextRunAt) {
         continue;
       }
@@ -661,7 +704,7 @@ export class ScheduleService {
       if (new Date(schedule.nextRunAt).getTime() > now.getTime()) {
         continue;
       }
-      await this.runSchedule(schedule, now);
+      await this.runSchedule(schedule, now, { signal });
     }
   }
 
@@ -681,9 +724,7 @@ export class ScheduleService {
   private async recoverInterruptedRuns(): Promise<void> {
     const schedules = await this.store.list();
     const now = this.now();
-    await Promise.all(
-      schedules.map((schedule) => this.recoverInterruptedSchedule(schedule.id, now)),
-    );
+    for (const schedule of schedules) await this.recoverInterruptedSchedule(schedule.id, now);
   }
 
   private async recoverInterruptedSchedule(scheduleId: string, now: Date): Promise<void> {
@@ -775,7 +816,7 @@ export class ScheduleService {
   private async sweepOrphanedSchedules(): Promise<void> {
     const now = this.now();
     const schedules = await this.store.list();
-    await Promise.all(schedules.map((schedule) => this.sweepOrphanedSchedule(schedule.id, now)));
+    for (const schedule of schedules) await this.sweepOrphanedSchedule(schedule.id, now);
   }
 
   private async sweepOrphanedSchedule(scheduleId: string, now: Date): Promise<void> {
@@ -794,9 +835,18 @@ export class ScheduleService {
   private async runSchedule(
     schedule: StoredSchedule,
     now: Date,
-    options?: { manual?: boolean },
+    options?: { manual?: boolean; signal?: AbortSignal },
   ): Promise<void> {
     const manual = options?.manual === true;
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      if (manual) signal.throwIfAborted();
+      return;
+    }
+    if (this.runningScheduleIds.has(schedule.id)) {
+      if (manual) throw new ScheduleStateConflictError(`Schedule ${schedule.id} is already running`);
+      return;
+    }
     // Reserve before store I/O; persisted history cannot prove a run is still alive.
     this.runningScheduleIds.add(schedule.id);
     try {
@@ -814,9 +864,9 @@ export class ScheduleService {
           output: null,
           error: null,
         };
-        scheduleWithRun = await this.appendRunningRun(schedule.id, runningRun);
+        scheduleWithRun = await this.appendRunningRun(schedule.id, runningRun, signal);
       } else {
-        const claimed = await this.claimDueRun(schedule.id, now);
+        const claimed = await this.claimDueRun(schedule.id, now, signal);
         if (!claimed) {
           return;
         }
@@ -824,7 +874,8 @@ export class ScheduleService {
       }
 
       try {
-        const result = await this.runner(scheduleWithRun, runId);
+        signal?.throwIfAborted();
+        const result = await this.runner(scheduleWithRun, runId, signal);
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
@@ -855,10 +906,12 @@ export class ScheduleService {
   private async claimDueRun(
     scheduleId: string,
     now: Date,
+    signal?: AbortSignal,
   ): Promise<{ schedule: StoredSchedule; runId: string } | null> {
     let claimed: { schedule: StoredSchedule; runId: string } | null = null;
     await this.store.update(scheduleId, (schedule) => {
       if (
+        signal?.aborted ||
         schedule.status !== "active" ||
         !schedule.nextRunAt ||
         shouldCompleteSchedule(schedule, now) ||
@@ -906,12 +959,19 @@ export class ScheduleService {
   private async appendRunningRun(
     scheduleId: string,
     runningRun: ScheduleRun,
+    signal?: AbortSignal,
   ): Promise<StoredSchedule> {
-    const updated = await this.store.update(scheduleId, (schedule) => ({
-      ...schedule,
-      updatedAt: runningRun.startedAt,
-      runs: [...schedule.runs, runningRun],
-    }));
+    const updated = await this.store.update(scheduleId, (schedule) => {
+      signal?.throwIfAborted();
+      if (schedule.status === "completed") {
+        throw new ScheduleStateConflictError(`Schedule ${scheduleId} is already completed`);
+      }
+      return {
+        ...schedule,
+        updatedAt: runningRun.startedAt,
+        runs: [...schedule.runs, runningRun],
+      };
+    });
     return requireSchedule(updated, scheduleId);
   }
 
@@ -1006,7 +1066,12 @@ export class ScheduleService {
   private async executeSchedule(
     schedule: StoredSchedule,
     runId: string,
+    signal?: AbortSignal,
   ): Promise<ScheduleExecutionResult> {
+    const dispatch = async <T>(run: () => Promise<T>): Promise<T> => {
+      signal?.throwIfAborted();
+      return signal && this.options.dispatch ? this.options.dispatch(signal, run) : run();
+    };
     if (schedule.target.type === "agent") {
       const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
       const record = await this.agentStorage.get(schedule.target.agentId);
@@ -1016,19 +1081,23 @@ export class ScheduleService {
       if (record.archivedAt) {
         throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} is archived`);
       }
+      if (record.workspaceId) {
+        await this.options.assertWorkspaceAutomationAllowed?.(record.workspaceId);
+      }
 
-      const agent = await ensureAgentLoaded(schedule.target.agentId, {
+      const agent = await dispatch(() => ensureAgentLoaded(record.id, {
         agentManager: this.agentManager,
         agentStorage: this.agentStorage,
         logger: this.logger,
-      });
+      }));
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
-      await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
+      await dispatch(() => startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
         replaceRunning: true,
         activeTurnBehavior: "steer",
-      });
+        admit: signal ? () => !signal.aborted : undefined,
+      }));
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
       });
@@ -1056,7 +1125,7 @@ export class ScheduleService {
     let workspace: PersistedWorkspaceRecord | null = null;
     let agentId: string | null = null;
     try {
-      workspace = await this.createScheduleRunWorkspace(config, schedule.prompt);
+      workspace = await dispatch(() => this.createScheduleRunWorkspace(config, schedule.prompt));
       await this.recordRunWorkspace({
         scheduleId: schedule.id,
         runId,
@@ -1064,12 +1133,14 @@ export class ScheduleService {
         agentId: null,
       });
       const runConfig = { ...config, cwd: workspace.cwd };
-      const created = await this.createAgent({
+      await this.options.assertWorkspaceAutomationAllowed?.(workspace.workspaceId);
+      const { cwd, workspaceId } = workspace;
+      const created = await dispatch(() => this.createAgent({
         kind: "mcp",
         provider: formatScheduleProviderModel(runConfig),
         config: buildScheduleAgentConfig(runConfig),
-        cwd: workspace.cwd,
-        workspaceId: workspace.workspaceId,
+        cwd,
+        workspaceId,
         title: resolveScheduleAgentTitle(config, schedule.prompt),
         labels: {
           "paseo.schedule-id": schedule.id,
@@ -1080,7 +1151,7 @@ export class ScheduleService {
         unattended: true,
         promptFailure: "return-error",
         notifyOnFinish: false,
-      });
+      }));
       const agent = created.snapshot;
       agentId = agent.id;
       await this.recordRunWorkspace({
@@ -1092,7 +1163,7 @@ export class ScheduleService {
       if (created.initialPromptError) {
         throw created.initialPromptError;
       }
-      const result = await this.agentManager.runAgent(agent.id, schedule.prompt);
+      const result = await dispatch(() => this.agentManager.runAgent(agent.id, schedule.prompt));
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
       });
@@ -1152,6 +1223,15 @@ export class ScheduleService {
   }
 
   private async assertNewAgentCwdDirectory(cwd: string): Promise<void> {
+    if (this.options.inspectDirectory) {
+      const status = await this.options.inspectDirectory(cwd);
+      if (status === "directory") return;
+      throw new ScheduleTargetGoneError(
+        status === "missing"
+          ? `Working directory ${cwd} no longer exists`
+          : `Working directory ${cwd} is not a directory`,
+      );
+    }
     try {
       const stats = await stat(cwd);
       if (!stats.isDirectory()) {

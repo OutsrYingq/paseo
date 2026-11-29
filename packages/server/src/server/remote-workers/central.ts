@@ -82,6 +82,9 @@ import { BrowserToolsSession } from "../browser-tools/session.js";
 import { createCentralBrowserTools } from "./remote-browser-tools.js";
 import type { RemoteBrowserEvent, RemoteBrowserResult } from "./remote-browser-protocol.js";
 import { createBrowserToolCatalogFactory } from "./remote-browser-catalog.js";
+import { createCentralSchedules } from "./central-schedules.js";
+import { startScheduledWorkers } from "./scheduled-workers.js";
+import { ScheduleSession } from "../session/schedule/schedule-session.js";
 type HostSettingsEvent = Extract<SessionOutboundMessage, { type: "status" }>;
 
 export interface CentralOptions {
@@ -109,6 +112,7 @@ type WorkerScope = Awaited<ReturnType<typeof openCentralAgents>> & {
   voice: ReturnType<typeof createCentralVoice>;
   notifications: ReturnType<typeof createCentralNotifications>;
   browserBroker: BrowserToolsBroker;
+  schedules?: ReturnType<typeof createCentralSchedules>;
 };
 const connectionLostEvent = Symbol("connection lost");
 type TimelineSubscriptions = Map<string, ReadonlySet<string>>;
@@ -145,6 +149,7 @@ export async function startRemoteCentral(options: CentralOptions) {
   });
   const allowedOrigins = new Set(options.allowedOrigins);
   let closing = false;
+  const scheduling = Boolean(options.authority.listScheduleHosts && options.authority.admitSchedule);
 
   async function runOperation<T>(
     execution: ActiveWorkerTarget,
@@ -346,12 +351,16 @@ export async function startRemoteCentral(options: CentralOptions) {
     });
     const scope = opened.then(async (value) => {
       await Promise.all([terminals.initialize(), refreshPlugins()]);
-      if (connection.supportsBrowser) {
+      const workerDirectory = await directory;
+      const schedules = scheduling && connection.supportsScheduleStorage
+        ? createCentralSchedules({ connection, directory: workerDirectory, agents: value, logger })
+        : undefined;
+      if (connection.supportsBrowser || schedules) {
         value.manager.setAgentArchivedCallback(async (agentId) => {
-          await connection.call({ kind: "browserUnbind", agentId });
+          if (connection.supportsBrowser) await connection.call({ kind: "browserUnbind", agentId });
+          await schedules?.completeForAgent(agentId);
         });
       }
-      const workerDirectory = await directory;
       value.manager.setAgentAttentionCallback((event) => {
         const agent = value.manager.getAgent(event.agentId);
         if (!agent?.workspaceId || agent.internal || agent.background) return;
@@ -392,6 +401,7 @@ export async function startRemoteCentral(options: CentralOptions) {
         browserBroker,
         notifications,
         directory: workerDirectory,
+        schedules,
       });
     });
     scopeByTarget.set(execution, scope);
@@ -778,6 +788,12 @@ export async function startRemoteCentral(options: CentralOptions) {
         },
       });
       const agentConfigSession = scope.createAgentConfigSession(sendAuthorized);
+      const scheduleSession = scope.schedules && new ScheduleSession({
+        scheduleService: scope.schedules,
+        host: { emit: sendAuthorized },
+        logger: options.logger,
+        signal: AbortSignal.any([lease.signal, scope.connection.signal]),
+      });
       const orchestration = scope.createOrchestrationSession({
         authorization,
         supports: (capability) => message.capabilities?.[capability] === true,
@@ -1067,6 +1083,8 @@ export async function startRemoteCentral(options: CentralOptions) {
             });
           return;
         }
+        const schedule = scheduleSession?.dispatch(operation);
+        if (schedule) return schedule;
         if (
           operation.type === "dictation_stream_start" ||
           operation.type === "dictation_stream_chunk" ||
@@ -1434,6 +1452,18 @@ export async function startRemoteCentral(options: CentralOptions) {
   server.on("error", (error) =>
     options.logger.error({ err: error }, "Remote Central listener failed"),
   );
+  const stopScheduledWorkers = startScheduledWorkers({
+    authority: options.authority,
+    leases,
+    logger: options.logger,
+    async start(target, authorization) {
+      const scope = await scopeFor(target);
+      const signal = AbortSignal.any([authorization, scope.connection.signal]);
+      signal.throwIfAborted();
+      await scope.schedules?.start(signal);
+      return scope.connection.signal;
+    },
+  });
   return {
     port: (server.address() as AddressInfo).port,
     /** The embedding adapter must authenticate and bind the grant before calling. */
@@ -1468,6 +1498,7 @@ export async function startRemoteCentral(options: CentralOptions) {
     },
     async close() {
       closing = true;
+      stopScheduledWorkers();
       const opened = [...scopeByTarget.values()];
       for (const client of upgrades.clients) client.terminate();
       leases.close();

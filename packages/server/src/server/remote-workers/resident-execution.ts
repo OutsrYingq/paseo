@@ -19,6 +19,9 @@ import {
   EXECUTION_PROTOCOL,
   RUNTIME_RESTART_FEATURE,
   WORKSPACE_OPERATIONS_HEADER,
+  SCHEDULE_STORAGE_HEADER,
+  SCHEDULE_STORAGE_VERSION,
+  isScheduleOperation,
   PUSH_HEADER,
   PUSH_VERSION,
   PUSH_OPERATION_KINDS,
@@ -41,6 +44,7 @@ export interface ResidentRuntime {
   execute(operation: Exclude<WorkerOperation, { kind: "restartRuntime" }>): Promise<unknown>;
   restartRuntime?(keepTerminals: boolean): Promise<void>;
   workspaceOperations?: true;
+  scheduleStorage?: true;
   dictation?: true;
   voice?: true;
   nativeVoice?: true;
@@ -149,6 +153,7 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
         (handler) => { preview = handler; },
         request.headers[EXECUTION_FEATURES_HEADER] === RUNTIME_RESTART_FEATURE,
         request.headers[WORKSPACE_OPERATIONS_HEADER] === WORKSPACE_OPERATIONS_VERSION,
+        request.headers[SCHEDULE_STORAGE_HEADER] === SCHEDULE_STORAGE_VERSION,
         request.headers[DICTATION_HEADER] === DICTATION_VERSION,
         request.headers[VOICE_HEADER] === VOICE_VERSION,
         request.headers[NATIVE_VOICE_HEADER] === VOICE_VERSION,
@@ -217,6 +222,7 @@ async function handleChannel(
   setPreview: (preview: ResidentScriptPreview | undefined) => void,
   negotiateRestart: boolean,
   negotiateWorkspaceOperations: boolean,
+  negotiateScheduleStorage: boolean,
   negotiateDictation: boolean,
   negotiateVoice: boolean,
   negotiateNativeVoice: boolean,
@@ -288,6 +294,7 @@ async function handleChannel(
             ...(negotiateWorkspaceOperations && opened.workspaceOperations
               ? { workspaceOperations: true }
               : {}),
+            ...(negotiateScheduleStorage && opened.scheduleStorage ? { scheduleStorage: true } : {}),
             ...(negotiateDictation && opened.dictation ? { dictation: true } : {}),
             ...(negotiateVoice && opened.voice ? { voice: true } : {}),
             ...(negotiateVoice && negotiateNativeVoice && opened.nativeVoice ? { nativeVoice: true } : {}),
@@ -302,6 +309,10 @@ async function handleChannel(
     if (!admitted || inflight.has(message.id) || inflight.size >= EXECUTION_MAX_CALLS)
       return socket.terminate();
     const { operation, id } = message;
+    if (isScheduleOperation(operation) && !(negotiateScheduleStorage && admitted.scheduleStorage)) {
+      send({ kind: "error", id, code: "worker_schedule_storage_unsupported" });
+      return;
+    }
     if (VOICE_OPERATION_KINDS.has(operation.kind) && !(negotiateVoice && admitted.voice)) {
       send({ kind: "error", id, code: "worker_voice_unsupported" });
       return;

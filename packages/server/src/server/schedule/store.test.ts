@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Writable } from "node:stream";
@@ -48,6 +48,14 @@ describe("ScheduleStore", () => {
 
     expect(created.id).toHaveLength(8);
     expect(listed).toEqual([created]);
+  });
+
+  test("does not allow a schedule ID to delete a sibling state file", async () => {
+    const stateFile = join(tempDir, "service.json");
+    await writeFile(stateFile, "{}");
+    const scoped = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+    await expect(scoped.delete("../service")).rejects.toThrow("Invalid schedule ID");
+    await expect(readFile(stateFile, "utf8")).resolves.toBe("{}");
   });
 
   test("reports an invalid schedule file once while it stays invalid, by name, and lists the rest", async () => {
