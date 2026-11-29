@@ -13,12 +13,14 @@ interface BrowserPolicy {
 export function createBrowserToolCatalogFactory(options: {
   readPolicy(): Promise<BrowserPolicy>;
   execute(agentId: string, tool: string, input: unknown): Promise<RemoteBrowserResult>;
+  orchestration?: PaseoToolCatalogFactory;
   voice: {
     canSpeak(agentId: string): boolean;
     speak(agentId: string, text: string, signal?: AbortSignal): Promise<void>;
   };
 }): PaseoToolCatalogFactory {
-  return async ({ callerAgentId }) => {
+  return async (runtime) => {
+    const { callerAgentId } = runtime;
     const tools = new Map<string, PaseoToolDefinition>();
     if (callerAgentId) {
       if (options.voice.canSpeak(callerAgentId)) {
@@ -55,6 +57,8 @@ export function createBrowserToolCatalogFactory(options: {
         });
       }
     }
+    const orchestration = await options.orchestration?.(runtime);
+    for (const [name, tool] of orchestration?.tools ?? []) tools.set(name, tool);
     return {
       tools,
       getTool: (name) => tools.get(name),

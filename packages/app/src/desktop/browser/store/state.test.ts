@@ -44,6 +44,11 @@ describe("normalizeBrowserUrl", () => {
 });
 
 describe("createBrowserRecord", () => {
+  it("routes a new blank workspace tab through the client even for a remote workspace", () => {
+    const record = createBrowserRecord({ browserId: "b1", initialUrl: undefined, now: 0 });
+    expect(resolveBrowserRoutingMode(record)).toBe("local");
+  });
+
   it("normalizes the initial URL and starts with idle state", () => {
     const record = createBrowserRecord({
       browserId: "b1",
@@ -190,22 +195,17 @@ describe("normalizeBrowserIndexState", () => {
     ).toEqual({ mode: "responsive" });
   });
 
-  it("supports optional routingMode and defaults to host for remote workspaces and local for local workspaces", () => {
+  it("defaults a URL-opening tab to local and preserves an explicit Host selection across persistence", () => {
     const legacy = createBrowserRecord({
       browserId: "b1",
       initialUrl: "http://localhost:3000",
       now: 0,
     });
     expect(legacy.routingMode).toBeUndefined();
-    expect(resolveBrowserRoutingMode(legacy, true)).toBe("host");
-    expect(resolveBrowserRoutingMode(legacy, false)).toBe("local");
+    expect(resolveBrowserRoutingMode(legacy)).toBe("local");
 
-    const updated = applyBrowserPatch(withRecords([legacy]), "b1", { routingMode: "local" });
-    expect(updated.browsersById.b1?.routingMode).toBe("local");
-    expect(resolveBrowserRoutingMode(updated.browsersById.b1, true)).toBe("local");
-
-    const persisted = sanitizeBrowsersForPersist(updated);
-    const rehydrated = normalizeBrowserIndexState(persisted);
-    expect(rehydrated.browsersById.b1?.routingMode).toBe("local");
+    const updated = applyBrowserPatch(withRecords([legacy]), "b1", { routingMode: "host" });
+    const rehydrated = normalizeBrowserIndexState(sanitizeBrowsersForPersist(updated));
+    expect(resolveBrowserRoutingMode(rehydrated.browsersById.b1)).toBe("host");
   });
 });

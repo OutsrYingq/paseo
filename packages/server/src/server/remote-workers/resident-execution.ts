@@ -12,6 +12,8 @@ import {
   startPidLockHeartbeat,
 } from "../pid-lock.js";
 import {
+  AGENT_SETTINGS_HEADER,
+  AGENT_SETTINGS_VERSION,
   EXECUTION_FEATURES_HEADER,
   EXECUTION_MAX_CALLS,
   EXECUTION_MAX_FRAME,
@@ -38,6 +40,7 @@ import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol
 import { NATIVE_VOICE_HEADER, VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
 import { HUB_EVENT_TYPES, HUB_HEADER, HUB_OPERATION_KINDS, HUB_VERSION } from "./remote-hub-protocol.js";
+import { PASEO_TOOLS_OPERATION_KINDS } from "./remote-paseo-tools-protocol.js";
 import { readResidentPreview, type ResidentScriptPreview } from "./resident-preview.js";
 import { SCRIPT_PREVIEW_HEADER } from "./script-preview-proxy.js";
 
@@ -52,6 +55,7 @@ export interface ResidentRuntime {
   push?: true;
   browser?: true;
   hub?: true;
+  agentSettings?: true;
   preview?: ResidentScriptPreview;
   close(): Promise<void>;
 }
@@ -162,6 +166,7 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
         request.headers[PUSH_HEADER] === PUSH_VERSION,
         request.headers[BROWSER_HEADER] === BROWSER_VERSION,
         request.headers[HUB_HEADER] === HUB_VERSION,
+        request.headers[AGENT_SETTINGS_HEADER] === AGENT_SETTINGS_VERSION,
       )
         .catch((error: unknown) => {
           // Stay fenced until the host stops this resident, even if no client is connected.
@@ -232,6 +237,7 @@ async function handleChannel(
   negotiatePush: boolean,
   negotiateBrowser: boolean,
   negotiateHub: boolean,
+  negotiateAgentSettings: boolean,
 ): Promise<void> {
   const lifetime = new AbortController();
   const inflight = new Map<string, Promise<void>>();
@@ -281,6 +287,8 @@ async function handleChannel(
           if (event.type === "plugin" && event.event.type === "pluginNotification" && !(negotiatePush && admitted.push)) return;
           if (event.type === "browserAction" && !(negotiateBrowser && admitted.browser)) return;
           if (HUB_EVENT_TYPES.has(event.type) && !(negotiateHub && admitted.hub)) return;
+          if ((event.type === "paseoToolsAction" || event.type === "workspaceAutoArchiveSnapshot") &&
+              !(negotiateAgentSettings && admitted.agentSettings)) return;
           send({ kind: "event", event });
         },
         lifetime.signal,
@@ -306,6 +314,7 @@ async function handleChannel(
             ...(negotiatePush && opened.push ? { push: true } : {}),
             ...(negotiateBrowser && opened.browser ? { browser: true } : {}),
             ...(negotiateHub && opened.hub ? { hub: true } : {}),
+            ...(negotiateAgentSettings && opened.agentSettings ? { agentSettings: true } : {}),
           });
         },
         () => socket.terminate(),
@@ -315,6 +324,13 @@ async function handleChannel(
     if (!admitted || inflight.has(message.id) || inflight.size >= EXECUTION_MAX_CALLS)
       return socket.terminate();
     const { operation, id } = message;
+    if (("agentSettings" in operation || operation.kind === "orchestration.skills" ||
+        PASEO_TOOLS_OPERATION_KINDS.has(operation.kind) ||
+        operation.kind === "workspaceAutoArchiveObserve" || operation.kind === "workspaceAutoArchiveConfirm") &&
+        !(negotiateAgentSettings && admitted.agentSettings)) {
+      send({ kind: "error", id, code: "worker_agent_settings_unsupported" });
+      return;
+    }
     if (isScheduleOperation(operation) && !(negotiateScheduleStorage && admitted.scheduleStorage)) {
       send({ kind: "error", id, code: "worker_schedule_storage_unsupported" });
       return;

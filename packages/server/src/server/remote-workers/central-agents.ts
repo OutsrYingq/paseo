@@ -55,6 +55,11 @@ import {
 } from "../session/agent-history/agent-orchestration.js";
 import { wrapSpokenInput } from "../voice-config.js";
 import { PASEO_MCP_SERVER_NAME } from "../agent/runtime-mcp-config.js";
+import {
+  createFinishObservation,
+  createFinishSubscriptions,
+  type FinishSubscription,
+} from "../agent/finish-subscriptions/index.js";
 
 export type CentralTimelineUpdate = Extract<
   SessionOutboundMessage,
@@ -102,6 +107,34 @@ export async function openCentralAgents(
   });
   const dependencies = { logger, agentManager: manager, agentStorage: storage };
   const agentMessages = createManagerMessageDelivery({ ...dependencies, signal });
+  const finishRecords = new Map<string, FinishSubscription>();
+  const finishSubscriptions = createFinishSubscriptions({
+    ...dependencies,
+    ...createFinishObservation({
+      ...dependencies,
+      serverId: options.serverId,
+      messages: () => agentMessages,
+      async waitForResume(_agentId, observationSignal) {
+        observationSignal.throwIfAborted();
+        signal.throwIfAborted();
+      },
+      hosts: () => { throw new Error("Remote worker orchestration is limited to this Host"); },
+    }),
+    serverId: options.serverId,
+    messages: () => agentMessages,
+    async callerIsActive(agentId) {
+      if (signal.aborted) return false;
+      const record = await storage.get(agentId);
+      return record ? !record.internal && !record.archivedAt : Boolean(manager.getAgent(agentId));
+    },
+    // Finish notifications belong to this live worker connection.
+    store: {
+      async list() { return [...finishRecords.values()]; },
+      async put(record) { finishRecords.set(record.id, record); },
+      async remove(id) { finishRecords.delete(id); },
+    },
+  });
+  await finishSubscriptions.start();
   const detachStorage = attachAgentStoragePersistence(logger, manager, storage);
   const receiptsDirectory = "agent-requests";
   const receipts = new MessageReceipts(receiptsDirectory, state.receipts);
@@ -437,6 +470,7 @@ export async function openCentralAgents(
     return (closing ??= (async () => {
       catalog.destroy();
       stopEvents();
+      await finishSubscriptions.close();
       await agentMessages.close();
       manager.prepareForShutdown();
       const closed = await Promise.allSettled(
@@ -466,6 +500,8 @@ export async function openCentralAgents(
     manager,
     storage,
     catalog,
+    agentMessages,
+    finishSubscriptions,
     createOrchestrationSession(
       client: Pick<Parameters<typeof handleAgentOrchestrationRequest>[0], "authorization" | "supports">,
     ) {

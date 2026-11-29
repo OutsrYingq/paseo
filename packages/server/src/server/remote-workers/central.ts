@@ -1,5 +1,6 @@
 import { ProviderCatalogSession } from "../session/provider/provider-catalog-session.js";
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
@@ -92,6 +93,11 @@ import {
   type HubSessionAdmission,
 } from "./central-hub.js";
 import { isHubManagementRequest } from "./remote-hub-protocol.js";
+import { OrchestrationSkillsRequestSchema } from "./remote-orchestration-skills.js";
+import { createRemotePaseoTools } from "./remote-paseo-tools.js";
+import type { RemoteHostConfig } from "./remote-host-settings-protocol.js";
+import { createCentralAutoArchive } from "./central-auto-archive.js";
+import { generateWorkspaceId } from "../workspace-registry-model.js";
 type HostSettingsEvent = Extract<SessionOutboundMessage, { type: "status" }>;
 
 export interface CentralOptions {
@@ -148,6 +154,7 @@ export async function startRemoteCentral(options: CentralOptions) {
   const restarting = new Set<ActiveWorkerTarget>();
   const operations = new Map<ActiveWorkerTarget, Set<Promise<unknown>>>();
   const audiences = new Map<ActiveWorkerTarget, Set<Delivery>>();
+  const toolLaunchGrant = new AsyncLocalStorage<WorkerLease>();
   const upgrades = new WebSocketServer({
     noServer: true,
     maxPayload: 16 * 1024 * 1024,
@@ -194,6 +201,58 @@ export async function startRemoteCentral(options: CentralOptions) {
     const hub = createCentralHub(connection, (socket, admission) =>
       accept(socket, admission.lease.grant.hostname, undefined, admission), options.logger);
     const browserBroker = new BrowserToolsBroker({});
+    let agentSettings: RemoteHostConfig | undefined;
+    let autoArchive: ReturnType<typeof createCentralAutoArchive> | undefined;
+    let stopArchiveObservation: (() => void) | undefined;
+    const toolGrants = new Map<string, { id: string; lease: WorkerLease; signal: AbortSignal; remove(): void }>();
+    function bindToolGrant(agentId: string) {
+      const lease = toolLaunchGrant.getStore();
+      if (!agentSettings?.mcp.injectIntoAgents || lease?.execution !== execution || lease.signal.aborted)
+        return;
+      toolGrants.get(agentId)?.remove();
+      const id = randomUUID();
+      const binding = new AbortController();
+      const remove = () => {
+        if (toolGrants.get(agentId)?.id !== id) return;
+        toolGrants.delete(agentId);
+        binding.abort();
+        lease.signal.removeEventListener("abort", remove);
+        if (!connection.signal.aborted) {
+          void connection.call({ kind: "paseoToolsUnbind", agentId, bindingId: id })
+            .catch((err) => options.logger.debug({ err }, "Paseo tool binding already closed"));
+        }
+      };
+      const grant = { id, lease, signal: binding.signal, remove };
+      toolGrants.set(agentId, grant);
+      lease.signal.addEventListener("abort", remove, { once: true });
+      return grant;
+    }
+    const paseoTools = createRemotePaseoTools({
+      authorize(agentId) {
+        return agentSettings?.mcp.injectIntoAgents ? toolGrants.get(agentId)?.signal : undefined;
+      },
+      async createWorkspace(request, signal) {
+        const workerDirectory = await directory;
+        const { provision } = await workerDirectory.prepareWorkspace(request);
+        signal.throwIfAborted();
+        return (await provision(generateWorkspaceId())).record;
+      },
+      async dependencies() {
+        const [agents, workerDirectory] = await Promise.all([opened, directory]);
+        return {
+          agentManager: agents.manager,
+          agentStorage: agents.storage,
+          providerSnapshotManager: agents.catalog,
+          serverId: execution.target.serverId,
+          workspaceRegistry: workerDirectory.workspaceRegistry,
+          listActiveWorkspaces: () => workerDirectory.workspaceRegistry.listActive(),
+          daemonConfigStore: agentSettings ? { get: () => agentSettings! } : undefined,
+          agentMessages: () => agents.agentMessages,
+          finishSubscriptions: () => agents.finishSubscriptions,
+          logger,
+        };
+      },
+    });
     connection.setEventHandler((event) => {
       if (event.type === "hubOpened" || event.type === "hubMessage" ||
           event.type === "hubPermissions" || event.type === "hubClosed") return hub.deliver(event);
@@ -211,6 +270,17 @@ export async function startRemoteCentral(options: CentralOptions) {
           connection.call({ kind: "browserResult", requestId: event.requestId, result }),
         ).catch((err) => options.logger.warn({ err }, "Worker browser action failed"));
       }
+      else if (event.type === "paseoToolsAction") {
+        const grant = toolGrants.get(event.agentId);
+        const result = grant?.id === event.bindingId
+          ? toolLaunchGrant.run(grant.lease, () => paseoTools.execute(event))
+          : Promise.resolve({ ok: false as const, error: "Paseo tool binding is stale" });
+        void result.then((value) => connection.call({
+          kind: "paseoToolsResult", agentId: event.agentId, bindingId: event.bindingId,
+          requestId: event.requestId, result: value,
+        })).catch((err) => options.logger.debug({ err }, "Paseo tool result could not be delivered"));
+      }
+      else if (event.type === "workspaceAutoArchiveSnapshot") autoArchive?.observe(event);
       else if (
         event.type === "scriptStatus" || event.type === "dictationReadiness" ||
         event.type === "dictationOutput" || event.type === "voiceReadiness"
@@ -255,10 +325,22 @@ export async function startRemoteCentral(options: CentralOptions) {
         state,
         manager: {
           async resolveAgentMcp(agentId, provider) {
-            if (!connection.supportsBrowser || provider !== "codex") return null;
-            return connection.call({ kind: "browserBind", agentId, provider });
+            const grant = connection.supportsAgentSettings ? bindToolGrant(agentId) : undefined;
+            if (provider !== "codex") return null;
+            const browserMcp = connection.supportsBrowser
+              ? await connection.call({ kind: "browserBind", agentId, provider })
+              : null;
+            if (grant) {
+              const tools = await paseoTools.manifest(agentId);
+              if (tools.length && !grant.signal.aborted && toolGrants.get(agentId) === grant) {
+                return await connection.call({ kind: "paseoToolsBind", agentId, bindingId: grant.id, provider, tools })
+                  ?? browserMcp;
+              }
+            }
+            return browserMcp;
           },
           paseoToolCatalogFactory: createBrowserToolCatalogFactory({
+            orchestration: paseoTools.catalog,
             voice,
             readPolicy: () => connection.supportsBrowser
               ? connection.call({ kind: "browserPolicy", provider: "omp" })
@@ -368,12 +450,35 @@ export async function startRemoteCentral(options: CentralOptions) {
       }),
       directory,
       browser,
-    ]).then(([value, workerDirectory]) => {
+    ]).then(async ([value, workerDirectory]) => {
+      if (connection.supportsAgentSettings) {
+        agentSettings = await connection.call({ kind: "hostSettingsGet", agentSettings: true });
+        value.manager.setAppendSystemPrompt(agentSettings.appendSystemPrompt);
+        autoArchive = createCentralAutoArchive({
+          connection,
+          workspaceRegistry: workerDirectory.workspaceRegistry,
+          enabled: () => agentSettings?.autoArchiveAfterMerge === true,
+          archive: workerDirectory.archiveWorkspace,
+          isWorkspaceBusy: (workspaceId) => value.manager.listAgents({ includeInternal: true }).some(
+            (agent) => agent.workspaceId === workspaceId &&
+              (agent.lifecycle === "initializing" || agent.lifecycle === "running" || agent.pendingPermissions.size > 0),
+          ),
+          logger,
+        });
+        const watcher = autoArchive;
+        stopArchiveObservation = value.manager.subscribe((event) => {
+          if (event.type === "agent_state" && event.agent.workspaceId && event.agent.lifecycle === "idle") {
+            watcher.reconsider(event.agent.workspaceId);
+          }
+        }, { replayState: false });
+        void watcher.refresh();
+      }
       const schedules = scheduling && connection.supportsScheduleStorage
         ? createCentralSchedules({ connection, directory: workerDirectory, agents: value, logger })
         : undefined;
-      if (connection.supportsBrowser || schedules) {
+      if (connection.supportsBrowser || connection.supportsAgentSettings || schedules) {
         value.manager.setAgentArchivedCallback(async (agentId) => {
+          toolGrants.get(agentId)?.remove();
           if (connection.supportsBrowser) await connection.call({ kind: "browserUnbind", agentId });
           await schedules?.completeForAgent(agentId);
         });
@@ -409,7 +514,14 @@ export async function startRemoteCentral(options: CentralOptions) {
           serverId: execution.target.serverId,
           browserSettings: connection.supportsBrowser ? true : undefined,
           speechSettings: connection.supportsVoice ? true : undefined,
+          agentSettings: connection.supportsAgentSettings ? true : undefined,
           onConfigChanged(event) {
+            value.manager.setAppendSystemPrompt(event.payload.config.appendSystemPrompt);
+            agentSettings = event.payload.config;
+            if (!agentSettings.mcp.injectIntoAgents) {
+              for (const grant of toolGrants.values()) grant.remove();
+            }
+            void autoArchive?.refresh();
             for (const deliver of audiences.get(execution) ?? []) deliver(event);
           },
         }),
@@ -425,6 +537,9 @@ export async function startRemoteCentral(options: CentralOptions) {
     scopeByTarget.set(execution, scope);
     const invalidate = () => {
       stopTerminalAttention();
+      stopArchiveObservation?.();
+      autoArchive?.close();
+      for (const grant of toolGrants.values()) grant.remove();
       stopPlugins();
       void pluginProviders.shutdown().catch(() => undefined);
       terminals.dispose();
@@ -1132,6 +1247,10 @@ export async function startRemoteCentral(options: CentralOptions) {
           if (hub || !scope.connection.supportsHub) throw new WorkerOperationError("worker_hub_unsupported");
           return sendAuthorized(await scope.hub.manage(operation));
         }
+        if (scope.connection.supportsAgentSettings && operation.type.startsWith("agent.skills.")) {
+          const request = OrchestrationSkillsRequestSchema.parse(operation);
+          return sendAuthorized(await scope.connection.call({ kind: "orchestration.skills", request }));
+        }
         if (hubExecutions) {
           switch (operation.type) {
             case "hub.execution.agent.create.request":
@@ -1321,7 +1440,11 @@ export async function startRemoteCentral(options: CentralOptions) {
           if (operation.type === "wait_for_finish_request" && !restarting.has(lease.execution)) {
             return handleOperation(operation);
           }
-          return runOperation(lease.execution, () => handleOperation(operation));
+          return runOperation(lease.execution, () =>
+            lease.grant.scope === "owner" && OWNER_PERMISSIONS.every((permission) => authorization.allowsPermission(permission))
+              ? toolLaunchGrant.run(lease, () => handleOperation(operation))
+              : handleOperation(operation),
+          );
         }
         const { requestId, reason } = operation;
         const fail = (code: string) =>
@@ -1409,6 +1532,8 @@ export async function startRemoteCentral(options: CentralOptions) {
             projectList: true,
             agentThinkingUpdate: true,
             providerOptionControls: true,
+            agentConfigApply: true,
+            ...(scope.connection.supportsAgentSettings && { skillManagement: true }),
             agentForkContext: true,
             agentForkContextCursor: true,
             providerSubagents: true,
@@ -1426,6 +1551,7 @@ export async function startRemoteCentral(options: CentralOptions) {
               workspaceFileEditing: true,
               fileByteWrites: true,
               daemonStatusRpc: true,
+              agentProfiles: true,
               daemonDiagnostics: true,
               daemonConfigReload: true,
               providerUsageList: true,

@@ -1,9 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { resolveBrowserProxyPaneState } from "./use-host-browser-proxy";
+
+vi.mock("@/runtime/host-runtime", () => ({}));
+vi.mock("@/stores/session-store", () => ({}));
 
 const noop = () => {};
 
 describe("resolveBrowserProxyPaneState", () => {
+  it("does not load the local partition when a saved Host route has no remote connection", () => {
+    expect(
+      resolveBrowserProxyPaneState({
+        routing: { kind: "local" },
+        effectiveRoutingMode: "host",
+        localPartition: "persist:paseo-browser",
+        hostLabel: "devbox",
+        proxyStatusSnapshot: null,
+        ensureError: null,
+        onRetry: noop,
+      }),
+    ).toMatchObject({ kind: "host_offline", effectiveRoutingMode: "host" });
+  });
+
   it("fails closed while connecting or offline before a host partition has been prepared", () => {
     expect(
       resolveBrowserProxyPaneState({

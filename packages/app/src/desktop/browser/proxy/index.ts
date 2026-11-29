@@ -11,9 +11,7 @@ export {
 export {
   ensureHostBrowserProxy,
   installBrowserProxyRendererBridge,
-  prepareHostBrowserPartition,
   readHostBrowserRouting,
   shouldRouteWorkspaceUrlToProxiedBrowser,
-  type PrepareHostBrowserPartitionResult,
 } from "./internal/bridge";
 export { useHostBrowserProxy, type BrowserProxyPaneState } from "./internal/use-host-browser-proxy";

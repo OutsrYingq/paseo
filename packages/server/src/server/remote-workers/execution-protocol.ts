@@ -61,6 +61,20 @@ import { RemoteBrowserEvents, RemoteBrowserOperations, remoteBrowserResults } fr
 import { RemotePushOperationSchema, remotePushResults } from "./remote-push.js";
 import { SpeechModelsOperationSchema, speechModelsResult } from "./remote-speech-models.js";
 import { RemoteHubEvents, RemoteHubOperations, remoteHubResults } from "./remote-hub-protocol.js";
+import {
+  OrchestrationSkillsOperationSchema,
+  OrchestrationSkillsResultSchema,
+} from "./remote-orchestration-skills.js";
+import {
+  RemotePaseoToolsEvents,
+  RemotePaseoToolsOperations,
+  remotePaseoToolsResults,
+} from "./remote-paseo-tools-protocol.js";
+import {
+  RemoteAutoArchiveEventSchema,
+  RemoteAutoArchiveOperationSchema,
+  remoteAutoArchiveResults,
+} from "./remote-auto-archive-protocol.js";
 
 export const PUSH_HEADER = "x-paseo-push";
 export const PUSH_VERSION = "1";
@@ -74,6 +88,8 @@ export const WORKSPACE_OPERATIONS_HEADER = "x-paseo-workspace-operations";
 export const WORKSPACE_OPERATIONS_VERSION = "1";
 export const SCHEDULE_STORAGE_HEADER = "x-paseo-schedule-storage";
 export const SCHEDULE_STORAGE_VERSION = "1";
+export const AGENT_SETTINGS_HEADER = "x-paseo-agent-settings";
+export const AGENT_SETTINGS_VERSION = "1";
 export const EXECUTION_MAX_FRAME = 32 * 1024 * 1024;
 export const EXECUTION_MAX_CALLS = 128;
 
@@ -103,6 +119,9 @@ export const WorkerOperationSchema = z.discriminatedUnion("kind", [
   ...RemoteHubOperations,
   ...RemoteTerminalOperationSchema.options,
   RemotePluginOperationSchema,
+  OrchestrationSkillsOperationSchema,
+  ...RemotePaseoToolsOperations,
+  ...RemoteAutoArchiveOperationSchema.options,
   z.strictObject({ kind: z.literal("restartRuntime"), keepTerminals: z.boolean() }),
   z.strictObject({
     kind: z.literal("ompHistoryOpen"),
@@ -226,6 +245,8 @@ const WorkerEventSchema = z.discriminatedUnion("type", [
   ...RemoteDictationEvents,
   ...RemoteVoiceEvents,
   ...RemoteBrowserEvents,
+  ...RemotePaseoToolsEvents,
+  RemoteAutoArchiveEventSchema,
   z.strictObject({ type: z.literal("fileVersion"), id: z.uuid(), version: FileVersionSchema }),
   z.strictObject({
     type: z.literal("output"),
@@ -254,6 +275,7 @@ export const ExecutionResponseSchema = z.discriminatedUnion("kind", [
     push: z.literal(true).optional(),
     browser: z.literal(true).optional(),
     hub: z.literal(true).optional(),
+    agentSettings: z.literal(true).optional(),
   }),
   z.strictObject({
     kind: z.literal("result"),
@@ -311,6 +333,9 @@ export const operationResults = {
   ...remoteTerminalOperationResults,
   speechModels: speechModelsResult,
   plugin: RemotePluginResultSchema,
+  "orchestration.skills": OrchestrationSkillsResultSchema,
+  ...remotePaseoToolsResults,
+  ...remoteAutoArchiveResults,
   restartRuntime: z.null(),
   providerHome: z.string().min(1),
   workspacePath: z.string().nullable(),

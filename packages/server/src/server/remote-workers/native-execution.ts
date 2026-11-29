@@ -73,6 +73,8 @@ import { ProviderOverrideSchema } from "../agent/provider-launch-config.js";
 import { createSpeechSettingsOwner } from "../speech/speech-settings.js";
 import { executeResidentSpeechModels } from "./remote-speech-models.js";
 import { openResidentHub } from "./resident-hub.js";
+import { createResidentOrchestrationSkills } from "./remote-orchestration-skills.js";
+import { openResidentPaseoTools } from "./resident-paseo-tools.js";
 
 interface OwnedProcess {
   child: ChildProcessWithoutNullStreams;
@@ -123,6 +125,14 @@ export function createNativeExecution(options: NativeExecutionOptions) {
     }),
   });
   let hostSettings = makeHostSettings();
+  let orchestrationSkills = createResidentOrchestrationSkills({ configStore: hostSettings.configStore, logger });
+  function readCodexPaseoToolsPolicy() {
+    const enabled = hostSettings.configStore.get().mcp.injectIntoAgents === true;
+    const settings = ProviderOverrideSchema.safeParse(
+      loadPersistedConfig(options.paseoHome, logger).agents?.providers?.codex,
+    );
+    return { enabled, providerPolicy: settings.data?.paseoTools };
+  }
   function readBrowserPolicy(provider: "codex" | "omp") {
     const enabled = hostSettings.configStore.get().browserTools.enabled === true;
     if (!enabled) return { enabled };
@@ -208,6 +218,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
     const owner = Symbol("worker link");
     const dictation = openResidentDictation(getSpeech, publish, logger);
     const mcp = createResidentVoiceMcp();
+    const paseoTools = openResidentPaseoTools({ mcp, publish, signal, resolvePolicy: readCodexPaseoToolsPolicy });
     const voice = openResidentVoice(getSpeech, publish, logger, signal, mcp);
     const browser = openResidentBrowser({
       mcp,
@@ -226,6 +237,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       logger,
       terminalManager: terminals.manager,
       stopWorkspaceSetup: (id) => setupRuntime.stop(id),
+      confirmAutoArchive: (cwd, url) => checkoutRuntime().confirmAutoArchive(cwd, url),
       listWorkspaces,
       async getProject(id) {
         return (await listProjects()).find((record) => record.projectId === id) ?? null;
@@ -245,9 +257,11 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       (checkout ??= openResidentCheckoutQueries({
         roots: options.workspaceRoots ?? [],
         paseoHome: options.paseoHome,
+        worktreesRoot: options.worktreesRoot,
         logger,
         signal,
         publish,
+        publishAutoArchive: publish,
         readMetadataGeneration: () => hostSettings.configStore.get().metadataGeneration,
       }));
     const resolveProcess = (id: string) => {
@@ -531,6 +545,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       push: true,
       browser: true,
       hub: true,
+      agentSettings: true,
       async execute(operation) {
         signal.throwIfAborted();
         if ("processId" in operation) return executeProcess(operation);
@@ -541,6 +556,16 @@ export function createNativeExecution(options: NativeExecutionOptions) {
           case "hubSend":
           case "hubClose":
             return hub.execute(operation);
+          case "orchestration.skills":
+            return orchestrationSkills(operation.request);
+          case "paseoToolsBind":
+          case "paseoToolsUnbind":
+          case "paseoToolsResult":
+            return paseoTools.execute(operation);
+          case "workspaceAutoArchiveObserve":
+            return checkoutRuntime().observeAutoArchive(operation.checkouts);
+          case "workspaceAutoArchiveConfirm":
+            return checkoutRuntime().confirmAutoArchive(operation.cwd, operation.pullRequestUrl);
           case "plugin":
             return executePlugin(operation);
           case "hostSettingsReload":
@@ -726,6 +751,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
         await hub.close();
         dictation.close();
         browser.close();
+        paseoTools.close();
         await voice.close();
         await speech?.stop();
         speech = undefined;
@@ -735,11 +761,13 @@ export function createNativeExecution(options: NativeExecutionOptions) {
         await stopSetup();
         await Promise.all([stopRuntime(), keepTerminals ? undefined : terminals.killAll()]);
         hostSettings = makeHostSettings();
+        orchestrationSkills = createResidentOrchestrationSkills({ configStore: hostSettings.configStore, logger });
       },
       async close() {
         await hub.close();
         dictation.close();
         browser.close();
+        paseoTools.close();
         await voice.close();
         terminalChannel.dispose();
         scriptChannel.close();

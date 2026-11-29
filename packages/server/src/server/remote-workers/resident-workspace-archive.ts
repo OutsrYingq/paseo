@@ -8,6 +8,7 @@ import {
   resolveAbsoluteGitDir,
   resolveGitCommonDir,
 } from "../../utils/checkout-git.js";
+import { runGitCommand } from "../../utils/run-git-command.js";
 import {
   deletePaseoWorktree,
   isPaseoOwnedWorktreeCwd,
@@ -38,6 +39,7 @@ interface ResidentWorkspaceArchiveOptions {
   stopWorkspaceSetup(workspaceId: string): Promise<void>;
   listWorkspaces(): Promise<PersistedWorkspaceRecord[]>;
   getProject(projectId: string): Promise<PersistedProjectRecord | null>;
+  confirmAutoArchive?(cwd: string, pullRequestUrl: string): Promise<boolean>;
   signal: AbortSignal;
 }
 
@@ -169,6 +171,7 @@ export function createResidentWorkspaceArchive(options: ResidentWorkspaceArchive
   async function remove(
     workspaceId: string,
     archivedAt: string,
+    autoArchivePullRequestUrl?: string,
   ): Promise<RemoteWorkspaceArchiveResult<"workspaceArchiveRemove">> {
     const workspace = await requireWorkspace(workspaceId, archivedAt);
     const { mainRepoRoot, worktreeRoot } = workspace;
@@ -220,6 +223,14 @@ export function createResidentWorkspaceArchive(options: ResidentWorkspaceArchive
       await setPaseoWorktreeUntrustedSource(pathToCheckout, untrusted);
     }
     if (references.length) return { removedDirectory: false };
+    if (autoArchivePullRequestUrl && (
+      untrusted ||
+      workspace.autoArchivedChangeRequestUrl !== autoArchivePullRequestUrl ||
+      !(await options.confirmAutoArchive?.(pathToCheckout, autoArchivePullRequestUrl))
+    )) {
+      return retained("The checkout no longer qualifies for automatic removal.");
+    }
+    let ranTeardownCommand = false;
     if (!untrusted) {
       const completedCwds = new Set<string>();
       for (const peer of archivedPeers) {
@@ -237,6 +248,7 @@ export function createResidentWorkspaceArchive(options: ResidentWorkspaceArchive
             repoRootPath: repoRoot,
             async prepareCommand(command) {
               signal.throwIfAborted();
+              ranTeardownCommand = true;
               return command;
             },
           });
@@ -246,10 +258,27 @@ export function createResidentWorkspaceArchive(options: ResidentWorkspaceArchive
         completedCwds.add(cwd);
       }
     }
+    if (autoArchivePullRequestUrl && ranTeardownCommand &&
+        !(await options.confirmAutoArchive?.(pathToCheckout, autoArchivePullRequestUrl))) {
+      return retained("The checkout no longer qualifies for automatic removal.");
+    }
     // Disk deletion follows Central's archive write and a fresh reference/stamp check.
     await requireWorkspace(workspaceId, archivedAt);
     if ((await activeReferences(pathToCheckout)).length) return { removedDirectory: false };
     signal.throwIfAborted();
+    if (autoArchivePullRequestUrl) {
+      try {
+        // Git must refuse removal if a writer made the checkout dirty after confirmation.
+        await runGitCommand(["worktree", "remove", "--", pathToCheckout], {
+          cwd: repoRoot,
+          timeout: 120_000,
+        });
+      } catch (err) {
+        options.logger.warn({ err, workspaceId }, "Git refused automatic worktree removal");
+        return retained("Git refused to remove the checkout without force.");
+      }
+      return { removedDirectory: true };
+    }
     await deletePaseoWorktree({
       cwd: repoRoot,
       worktreePath: pathToCheckout,
@@ -356,7 +385,7 @@ export function createResidentWorkspaceArchive(options: ResidentWorkspaceArchive
           case "workspaceArchivePrepare":
             return await prepare(operation.workspaceId);
           case "workspaceArchiveRemove":
-            return await remove(operation.workspaceId, operation.archivedAt);
+            return await remove(operation.workspaceId, operation.archivedAt, operation.autoArchivePullRequestUrl);
           case "workspaceRecoveryInspect":
             return await recovery(async () => {}).inspect(operation.workspaceId);
           case "workspaceRecoveryRestore":

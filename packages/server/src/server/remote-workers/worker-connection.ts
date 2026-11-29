@@ -8,6 +8,8 @@ import { createWorkerTlsAgent, type WorkerTlsClientOptions } from "./worker-tls.
 import { WebSocket } from "ws";
 import { sameWorkerBinding, type ActiveWorkerTarget } from "./leases.js";
 import {
+  AGENT_SETTINGS_HEADER,
+  AGENT_SETTINGS_VERSION,
   EXECUTION_FEATURES_HEADER,
   EXECUTION_MAX_CALLS,
   EXECUTION_MAX_FRAME,
@@ -65,6 +67,11 @@ export class WorkerConnection {
   private push = false;
   private browser = false;
   private hub = false;
+  private agentSettings = false;
+
+  get supportsAgentSettings() {
+    return this.agentSettings;
+  }
 
   get supportsHub() {
     return this.hub;
@@ -134,6 +141,7 @@ export class WorkerConnection {
         [PUSH_HEADER]: PUSH_VERSION,
         [BROWSER_HEADER]: BROWSER_VERSION,
         [HUB_HEADER]: HUB_VERSION,
+        [AGENT_SETTINGS_HEADER]: AGENT_SETTINGS_VERSION,
       },
       followRedirects: false,
       handshakeTimeout: 5_000,
@@ -175,6 +183,7 @@ export class WorkerConnection {
           this.push = message.push === true;
           this.browser = message.browser === true;
           this.hub = message.hub === true;
+          this.agentSettings = message.agentSettings === true;
           bound = true;
           clearTimeout(timer);
           resolve();

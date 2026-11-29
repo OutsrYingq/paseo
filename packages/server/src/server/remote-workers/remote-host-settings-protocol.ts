@@ -22,6 +22,7 @@ const usage = z.strictObject({ enabled: z.boolean() });
 const browserTools = z.strictObject({ enabled: z.boolean() });
 const browserSettings = z.literal(true).optional();
 const speechSettings = z.literal(true).optional();
+const agentSettings = z.literal(true).optional();
 
 export const RemoteHostConfigPatchSchema = z.strictObject({
   agentProfiles: z
@@ -39,10 +40,13 @@ export const RemoteHostConfigPatchSchema = z.strictObject({
   metadataGeneration: AgentMetadataGenerationSchema.optional(),
   browserTools: browserTools.optional(),
   features: SpeechSettingsPatchSchema.optional(),
+  appendSystemPrompt: z.string().optional(),
+  autoArchiveAfterMerge: z.boolean().optional(),
+  mcp: z.strictObject({ injectIntoAgents: z.boolean() }).optional(),
 });
 
 export const RemoteHostConfigSchema = z.strictObject({
-  mcp: z.strictObject({ injectIntoAgents: z.literal(false) }),
+  mcp: z.strictObject({ injectIntoAgents: z.boolean() }),
   agentProfiles: z.array(
     agentProfile.extend({
       options: profileControls.optional(),
@@ -56,17 +60,17 @@ export const RemoteHostConfigSchema = z.strictObject({
   metadataGeneration: AgentMetadataGenerationSchema.required({ providers: true }),
   usage: usage.optional(),
   features: SpeechSettingsSchema.optional(),
-  autoArchiveAfterMerge: z.literal(false),
+  autoArchiveAfterMerge: z.boolean(),
   enableTerminalAgentHooks: z.literal(false),
-  appendSystemPrompt: z.literal(""),
+  appendSystemPrompt: z.string(),
 });
 
 export type RemoteHostConfig = z.output<typeof RemoteHostConfigSchema>;
 
 export const RemoteHostSettingsOperationSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("hostSettingsGet"), browserSettings, speechSettings }),
-  z.strictObject({ kind: z.literal("hostSettingsPatch"), config: RemoteHostConfigPatchSchema, browserSettings, speechSettings }),
-  z.strictObject({ kind: z.literal("hostSettingsReload"), browserSettings, speechSettings }),
+  z.strictObject({ kind: z.literal("hostSettingsGet"), browserSettings, speechSettings, agentSettings }),
+  z.strictObject({ kind: z.literal("hostSettingsPatch"), config: RemoteHostConfigPatchSchema, browserSettings, speechSettings, agentSettings }),
+  z.strictObject({ kind: z.literal("hostSettingsReload"), browserSettings, speechSettings, agentSettings }),
   z.strictObject({ kind: z.literal("hostStatus"), includeProviders: z.boolean().optional() }),
   z.strictObject({ kind: z.literal("hostDiagnostics") }),
 ]);

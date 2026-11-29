@@ -9,7 +9,12 @@ const archivedAt = z.iso.datetime();
 
 export const RemoteWorkspaceArchiveOperationSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("workspaceArchivePrepare"), workspaceId }),
-  z.strictObject({ kind: z.literal("workspaceArchiveRemove"), workspaceId, archivedAt }),
+  z.strictObject({
+    kind: z.literal("workspaceArchiveRemove"),
+    workspaceId,
+    archivedAt,
+    autoArchivePullRequestUrl: z.string().min(1).optional(),
+  }),
   z.strictObject({ kind: z.literal("workspaceRecoveryInspect"), workspaceId }),
   z.strictObject({ kind: z.literal("workspaceRecoveryRestore"), workspaceId, archivedAt }),
 ]);

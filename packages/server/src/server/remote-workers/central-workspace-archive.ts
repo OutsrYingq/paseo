@@ -38,6 +38,19 @@ interface CentralWorkspaceArchiveOptions extends Pick<
   emitWorkspaceUpdatesForWorkspaceIds?(workspaceIds: Iterable<string>): Promise<void>;
 }
 
+export type CentralWorkspaceArchive = (
+  scope: ArchiveScope,
+  requestId: string,
+  options?: {
+    retainCheckout?: boolean;
+    autoArchive?: {
+      pullRequestUrl: string;
+      isCurrent(workspace: PersistedWorkspaceRecord): boolean;
+      confirm(): Promise<boolean>;
+    };
+  },
+) => Promise<ArchiveResult & { canceled?: true }>;
+
 const MAX_CONCURRENT_ARCHIVES = 8;
 const backing = (record: PersistedWorkspaceRecord) => record.worktreeRoot ?? record.cwd;
 const samePath = (left: string, right: string) => getRelativePathInsideRoot(left, right) === "";
@@ -66,11 +79,11 @@ export function createCentralWorkspaceArchive(options: CentralWorkspaceArchiveOp
     return matches.find((item) => item.isPaseoOwnedWorktree) ?? matches[0];
   }
 
-  async function archive(
-    scope: ArchiveScope,
-    requestId: string,
-    { retainCheckout = false }: { retainCheckout?: boolean } = {},
-  ): Promise<ArchiveResult & { canceled?: true }> {
+  const archive: CentralWorkspaceArchive = async (
+    scope,
+    requestId,
+    { retainCheckout = false, autoArchive } = {},
+  ) => {
     const workspaceId = scope.kind === "workspace"
       ? scope.workspaceId
       : (await findByPath(scope.targetPath))?.workspaceId;
@@ -104,16 +117,25 @@ export function createCentralWorkspaceArchive(options: CentralWorkspaceArchiveOp
           const archivedAgentIds = new Set<string>();
           const archivedWorkspaceIds: string[] = [];
           let diskOwner: PersistedWorkspaceRecord | undefined;
+          if (autoArchive && (scope.kind !== "workspace" || !targets.length || !autoArchive.isCurrent(latest))) {
+            return { archivedWorkspaceIds, archivedAgentIds: [], removedDirectory: false };
+          }
+          checkpoint();
           operations.markArchiving(workspaceIds, archivedAt);
           try {
             await options.emitWorkspaceUpdatesForWorkspaceIds?.(workspaceIds);
+            if (autoArchive && (!autoArchive.isCurrent(latest) || !(await autoArchive.confirm()))) {
+              return { archivedWorkspaceIds, archivedAgentIds: [], removedDirectory: false };
+            }
             for (const target of targets) {
               const { workspaceId } = target;
               checkpoint();
+              if (autoArchive && !autoArchive.isCurrent(target)) continue;
               const { head } = remoteWorkspaceArchiveResults.workspaceArchivePrepare.parse(
                 await call({ kind: "workspaceArchivePrepare", workspaceId }),
               );
               checkpoint();
+              if (autoArchive && !autoArchive.isCurrent(target)) continue;
               const contents = await archiveWorkspaceContents(
                 {
                   agentManager: options.agentManager,
@@ -131,7 +153,9 @@ export function createCentralWorkspaceArchive(options: CentralWorkspaceArchiveOp
                   !(await workspaceRegistry.archive(
                     workspaceId,
                     archivedAt,
-                    head ? { head } : undefined,
+                    autoArchive
+                      ? { ...(head ? { head } : {}), autoArchivedChangeRequestUrl: autoArchive.pullRequestUrl }
+                      : head ? { head } : undefined,
                   ))
                 ) {
                   throw new Error("Workspace archive state changed");
@@ -158,6 +182,7 @@ export function createCentralWorkspaceArchive(options: CentralWorkspaceArchiveOp
                     kind: "workspaceArchiveRemove",
                     workspaceId: diskOwner.workspaceId,
                     archivedAt,
+                    ...(autoArchive ? { autoArchivePullRequestUrl: autoArchive.pullRequestUrl } : {}),
                   }),
                 ),
               };
@@ -187,7 +212,7 @@ export function createCentralWorkspaceArchive(options: CentralWorkspaceArchiveOp
     return outcome.kind === "archived"
       ? outcome.result
       : { archivedAgentIds: [], archivedWorkspaceIds: [], removedDirectory: false, canceled: true };
-  }
+  };
 
   async function recover(
     workspaceId: string,
