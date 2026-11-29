@@ -269,6 +269,7 @@ import type { Resolvable } from "./speech/provider-resolver.js";
 import type { SpeechReadinessSnapshot } from "./speech/speech-runtime.js";
 import type pino from "pino";
 import { ScheduleService } from "./schedule/service.js";
+import { dispatchOrchestrationSkillsRequest } from "./orchestration-skills/dispatch.js";
 import {
   createGitHubService,
   GitHubAuthenticationError,
@@ -2721,61 +2722,10 @@ export class Session {
   private dispatchOrchestrationSkillsMessage(
     msg: SessionInboundMessage,
   ): Promise<void> | undefined {
-    if (!this.orchestrationSkills || !msg.type.startsWith("agent.skills.")) return undefined;
-    const emitStatus = (
-      type:
-        | "agent.skills.get_status.response"
-        | "agent.skills.reconcile.response"
-        | "agent.skills.uninstall.response",
-      requestId: string,
-      operation: Promise<import("./orchestration-skills/index.js").SkillsSnapshot>,
-    ) =>
-      operation.then((status) => {
-        this.emit({ type, payload: { requestId, ...status } });
-        return undefined;
-      });
-    switch (msg.type) {
-      case "agent.skills.get_status.request":
-        return emitStatus(
-          "agent.skills.get_status.response",
-          msg.requestId,
-          this.orchestrationSkills.getStatus(),
-        );
-      case "agent.skills.reconcile.request":
-        return emitStatus(
-          "agent.skills.reconcile.response",
-          msg.requestId,
-          this.orchestrationSkills.reconcile(),
-        );
-      case "agent.skills.uninstall.request":
-        return emitStatus(
-          "agent.skills.uninstall.response",
-          msg.requestId,
-          this.orchestrationSkills.uninstall(),
-        );
-      case "agent.skills.save_selection.request":
-        return this.orchestrationSkills
-          .saveSelection(msg.selection, msg.confirmedRemovals)
-          .then((result) => {
-            this.emit({
-              type: "agent.skills.save_selection.response",
-              payload: { requestId: msg.requestId, ...result },
-            });
-            return undefined;
-          });
-      case "agent.skills.import_legacy_selection.request":
-        return this.orchestrationSkills
-          .importLegacySelectionIfUnset(msg.selection)
-          .then((result) => {
-            this.emit({
-              type: "agent.skills.import_legacy_selection.response",
-              payload: { requestId: msg.requestId, ...result },
-            });
-            return undefined;
-          });
-      default:
-        return undefined;
-    }
+    if (!this.orchestrationSkills) return undefined;
+    return dispatchOrchestrationSkillsRequest(this.orchestrationSkills, msg)?.then((response) => {
+      this.emit(response);
+    });
   }
 
   private dispatchPluginMessage(msg: SessionInboundMessage): Promise<void> | undefined {

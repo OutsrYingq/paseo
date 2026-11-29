@@ -1950,9 +1950,17 @@ it("uses the unchanged SDK against two mTLS residents and isolated native and do
     await a.patchDaemonConfig({ agentProfiles: [profile] });
     expect((await other.getDaemonConfig()).config.agentProfiles).toMatchObject([profile]);
     expect((await b.getDaemonConfig()).config.agentProfiles).toEqual([]);
-    await expect(a.patchDaemonConfig({ autoArchiveAfterMerge: true })).rejects.toThrow(
-      "worker_host_settings_patch_unsupported",
-    );
+    await a.patchDaemonConfig({ autoArchiveAfterMerge: true, appendSystemPrompt: "worker A instructions" });
+    expect((await other.getDaemonConfig()).config).toMatchObject({
+      autoArchiveAfterMerge: true, appendSystemPrompt: "worker A instructions",
+    });
+    expect((await b.getDaemonConfig()).config).toMatchObject({
+      autoArchiveAfterMerge: false, appendSystemPrompt: "",
+    });
+    expect(a.getLastServerInfoMessage()?.features).toMatchObject({
+      agentProfiles: true, agentConfigApply: true, skillManagement: true,
+    });
+    await expect(a.getAgentSkillsStatus()).resolves.toBeDefined();
     expect((await a.getDaemonConfig()).config.agentProfiles).toMatchObject([profile]);
     expect((await a.reloadDaemonConfig()).restartRequiredPaths).not.toContain("daemon.agentProfiles");
     const projectId = project!.projectId;

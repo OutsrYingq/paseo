@@ -32,6 +32,14 @@ function readProfiles(persisted: PersistedConfig) {
   };
 }
 
+function readAgentSettings(persisted: PersistedConfig) {
+  return {
+    mcp: { injectIntoAgents: persisted.daemon?.mcp?.injectIntoAgents === true },
+    autoArchiveAfterMerge: persisted.daemon?.autoArchiveAfterMerge === true,
+    appendSystemPrompt: persisted.daemon?.appendSystemPrompt ?? "",
+  };
+}
+
 export function createResidentHostSettings(options: {
   paseoHome: string;
   logger: Logger;
@@ -54,6 +62,7 @@ export function createResidentHostSettings(options: {
     paseoHome,
     {
       ...initial,
+      ...readAgentSettings(persisted),
       ...readProfiles(persisted),
       usage: { enabled: persisted.daemon?.usage?.enabled !== false },
       browserTools: { enabled: persisted.daemon?.browserTools?.enabled === true },
@@ -76,6 +85,7 @@ export function createResidentHostSettings(options: {
             mutable: {
               ...configStore.get(),
               ...readProfiles(next),
+              ...readAgentSettings(next),
               usage: { enabled: next.daemon?.usage?.enabled !== false },
               browserTools: { enabled: next.daemon?.browserTools?.enabled === true },
               metadataGeneration: {
@@ -90,11 +100,12 @@ export function createResidentHostSettings(options: {
     },
   );
 
-  function readConfig(view: { browserSettings?: true; speechSettings?: true }) {
-    const { agentProfiles, terminalProfiles, pluginsEnabled, usage, metadataGeneration, features } =
-      toWireDaemonConfig(configStore.get());
+  function readConfig(view: { browserSettings?: true; speechSettings?: true; agentSettings?: true }) {
+    const { agentProfiles, terminalProfiles, pluginsEnabled, usage, metadataGeneration, features,
+      mcp, appendSystemPrompt, autoArchiveAfterMerge } = toWireDaemonConfig(configStore.get());
     return RemoteHostConfigSchema.parse({
       ...initial,
+      ...(view.agentSettings && { mcp, appendSystemPrompt, autoArchiveAfterMerge }),
       agentProfiles: agentProfiles ?? [],
       terminalProfiles,
       pluginsEnabled,
@@ -132,7 +143,9 @@ export function createResidentHostSettings(options: {
         case "hostSettingsPatch": {
           const patch = RemoteHostConfigPatchSchema.safeParse(operation.config);
           if (!patch.success || (patch.data.browserTools && !operation.browserSettings) ||
-            (patch.data.features && (!operation.speechSettings || !options.speech)))
+            (patch.data.features && (!operation.speechSettings || !options.speech)) ||
+            (!operation.agentSettings && (patch.data.appendSystemPrompt !== undefined ||
+              patch.data.autoArchiveAfterMerge !== undefined || patch.data.mcp !== undefined)))
             throw new WorkerOperationError("worker_host_settings_patch_unsupported");
           const speech = patch.data.features;
           for (const site of [speech?.dictation?.stt, speech?.voiceMode?.stt, speech?.voiceMode?.tts]) {

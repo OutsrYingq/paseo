@@ -133,7 +133,7 @@ export function resolveBrowserProxyPaneState(input: {
     onRetry,
   } = input;
 
-  if (routing.kind === "local" || effectiveRoutingMode === "local") {
+  if (effectiveRoutingMode === "local") {
     return {
       kind: "ready",
       partition: localPartition,
@@ -142,6 +142,10 @@ export function resolveBrowserProxyPaneState(input: {
       hostLabel,
       proxyStatus: null,
     };
+  }
+
+  if (routing.kind === "local") {
+    return resolveRemoteUnavailablePaneState("host_offline", hostLabel, null);
   }
 
   if (routing.support !== "supported") {
@@ -230,10 +234,7 @@ export function useHostBrowserProxy(input: {
     ],
   );
 
-  const effectiveRoutingMode = resolveBrowserRoutingMode(
-    { routingMode },
-    routing.kind === "remote",
-  );
+  const effectiveRoutingMode = resolveBrowserRoutingMode({ routingMode });
   const supportedTarget =
     routing.kind === "remote" && routing.support === "supported" ? routing.target : null;
   const targetKey = supportedTarget ? JSON.stringify(supportedTarget) : null;

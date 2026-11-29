@@ -60,6 +60,22 @@ const defaultDependencies: ArchiveIfSafeDependencies = {
   killTerminalsForWorkspace,
 };
 
+export function isSafeMergedCheckout(
+  snapshot: WorkspaceGitRuntimeSnapshot,
+  pullRequestUrl?: string,
+): boolean {
+  const { git, forge } = snapshot;
+  const pullRequest = forge.pullRequest;
+  return !!pullRequest?.isMerged &&
+    (pullRequestUrl === undefined || pullRequest.url === pullRequestUrl) &&
+    !forge.error &&
+    !!git.headSha &&
+    git.headSha === pullRequest.headSha &&
+    git.isDirty === false &&
+    (git.aheadOfOrigin === null || git.aheadOfOrigin === 0) &&
+    (git.behindOfOrigin === null || git.behindOfOrigin === 0);
+}
+
 export async function archiveIfSafe(input: {
   workspaceId: string;
   snapshot: WorkspaceGitRuntimeSnapshot;
@@ -72,23 +88,7 @@ export async function archiveIfSafe(input: {
   const cwd = snapshot.cwd;
   const pullRequest = snapshot.forge.pullRequest;
 
-  if (
-    !pullRequest?.isMerged ||
-    !snapshot.git.headSha ||
-    snapshot.git.headSha !== pullRequest.headSha ||
-    snapshot.forge.error
-  ) {
-    return;
-  }
-  if (snapshot.git.isDirty !== false) {
-    return;
-  }
-  if (
-    (snapshot.git.aheadOfOrigin !== null && snapshot.git.aheadOfOrigin !== 0) ||
-    (snapshot.git.behindOfOrigin !== null && snapshot.git.behindOfOrigin !== 0)
-  ) {
-    return;
-  }
+  if (!pullRequest || !isSafeMergedCheckout(snapshot)) return;
 
   const ownership = await deps.isPaseoOwnedWorktreeCwd(cwd, {
     paseoHome: options.paseoHome,

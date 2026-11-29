@@ -732,6 +732,7 @@ export function createCentralDirectory(
     workspaceRegistry,
     workspaceLabels,
     archive: dispatchWorkspaceArchive,
+    archiveWorkspace: archive.archive,
     manageProject: dispatchProject,
     projectRegistry,
     approveWorkspaceSetup,

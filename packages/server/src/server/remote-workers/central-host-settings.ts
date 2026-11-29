@@ -13,17 +13,19 @@ export function createCentralHostSettings({
   onConfigChanged,
   browserSettings,
   speechSettings,
+  agentSettings,
 }: {
   call: RemoteHostSettingsCall;
   serverId: string;
   browserSettings?: true;
   speechSettings?: true;
+  agentSettings?: true;
   onConfigChanged?(event: {
     type: "status";
     payload: { status: "daemon_config_changed"; config: RemoteHostConfig };
   }): void;
 }) {
-  const negotiated = { browserSettings, speechSettings };
+  const negotiated = { browserSettings, speechSettings, agentSettings };
   function publishConfig(config: RemoteHostConfig): void {
     onConfigChanged?.({ type: "status", payload: { status: "daemon_config_changed", config } });
   }
@@ -43,7 +45,9 @@ export function createCentralHostSettings({
       case "set_daemon_config_request": {
         const patch = RemoteHostConfigPatchSchema.safeParse(request.config);
         if (!patch.success || (patch.data.browserTools && !browserSettings) ||
-          (patch.data.features && !speechSettings)) {
+          (patch.data.features && !speechSettings) ||
+          (!agentSettings && (patch.data.appendSystemPrompt !== undefined ||
+            patch.data.autoArchiveAfterMerge !== undefined || patch.data.mcp !== undefined))) {
           return Promise.reject(new WorkerOperationError("worker_host_settings_patch_unsupported"));
         }
         return call({ kind: "hostSettingsPatch", config: patch.data, ...negotiated }).then((result) => {

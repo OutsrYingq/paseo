@@ -11,6 +11,7 @@ type AgentBinding = {
   token: string;
   speak?: VoiceSpeakHandler;
   registerBrowser?: (server: McpServer) => void;
+  registerPaseoTools?: (server: McpServer) => void;
 };
 
 export interface ResidentMcpBinding {
@@ -22,6 +23,7 @@ export interface ResidentAgentMcp {
   start(): Promise<void>;
   register(agentId: string, speak: VoiceSpeakHandler): ResidentMcpBinding;
   registerBrowser(agentId: string, register: NonNullable<AgentBinding["registerBrowser"]>): ResidentMcpBinding;
+  registerPaseoTools(agentId: string, register: NonNullable<AgentBinding["registerPaseoTools"]>): ResidentMcpBinding;
   close(): Promise<void>;
 }
 
@@ -71,6 +73,7 @@ export function createResidentVoiceMcp(): ResidentAgentMcp {
         },
       );
       binding.registerBrowser?.(mcp);
+      binding.registerPaseoTools?.(mcp);
       const handler = createMcpHandler(() => mcp, { legacy: "stateless" });
       try {
         await toNodeHandler(handler)(req, res, req.body);
@@ -101,7 +104,7 @@ export function createResidentVoiceMcp(): ResidentAgentMcp {
   }
 
   function release(binding: AgentBinding): boolean {
-    if (binding.speak || binding.registerBrowser || agents.get(binding.agentId) !== binding)
+    if (binding.speak || binding.registerBrowser || binding.registerPaseoTools || agents.get(binding.agentId) !== binding)
       return false;
     agents.delete(binding.agentId);
     return bindings.delete(binding.token);
@@ -141,6 +144,18 @@ export function createResidentVoiceMcp(): ResidentAgentMcp {
         revoke() {
           if (binding.registerBrowser !== register) return false;
           binding.registerBrowser = undefined;
+          return release(binding);
+        },
+      };
+    },
+    registerPaseoTools(agentId, register) {
+      const binding = bind(agentId);
+      binding.registerPaseoTools = register;
+      return {
+        descriptor: descriptor(binding),
+        revoke() {
+          if (binding.registerPaseoTools !== register) return false;
+          binding.registerPaseoTools = undefined;
           return release(binding);
         },
       };

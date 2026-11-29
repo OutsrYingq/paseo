@@ -112,12 +112,8 @@ export function normalizeBrowserUrl(value: string | null | undefined): string {
 
 export function resolveBrowserRoutingMode(
   record: Pick<BrowserRecord, "routingMode"> | null | undefined,
-  isRemoteHost: boolean,
 ): BrowserRoutingMode {
-  if (!isRemoteHost) {
-    return "local";
-  }
-  return record?.routingMode === "local" ? "local" : "host";
+  return record?.routingMode ?? "local";
 }
 
 export function createBrowserRecord(input: {
