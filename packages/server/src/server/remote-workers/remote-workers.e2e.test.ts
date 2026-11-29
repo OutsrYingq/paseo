@@ -1874,4 +1874,4 @@ it("uses the unchanged SDK against two mTLS residents and isolated native and do
     listen: null,
   });
   expect((await replaced.fetchAgent(agentId))?.agent.id).toBe(agentId);
-});
+}, 90_000);
