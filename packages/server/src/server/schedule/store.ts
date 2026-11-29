@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Logger } from "pino";
 import {
   StoredScheduleSchema,
@@ -118,6 +118,28 @@ async function readScheduleFile(filePath: string): Promise<string | null> {
   }
 }
 
+export interface ScheduleFiles {
+  list(directory: string): Promise<string[]>;
+  read(file: string): Promise<string | null>;
+  write(file: string, schedule: StoredSchedule): Promise<void>;
+  remove(file: string): Promise<void>;
+}
+
+const localScheduleFiles: ScheduleFiles = {
+  async list(directory) {
+    await mkdir(directory, { recursive: true });
+    return (await readdir(directory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+      .map((entry) => entry.name);
+  },
+  read: readScheduleFile,
+  async write(file, schedule) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeJsonFileAtomic(file, schedule);
+  },
+  remove: (file) => rm(file, { force: true }),
+};
+
 export class ScheduleStore {
   private readonly scheduleMutations = new Map<string, Promise<unknown>>();
   private readonly identityMutations = new Map<string, Promise<unknown>>();
@@ -127,30 +149,30 @@ export class ScheduleStore {
     private readonly dir: string,
     private readonly logger: Logger,
     private readonly onChange?: (schedule: StoredSchedule, change: "write" | "delete") => void,
+    private readonly files: ScheduleFiles = localScheduleFiles,
   ) {}
 
   private filePath(id: string): string {
+    if (!id || /[/\\:\0]/u.test(id)) throw new Error("Invalid schedule ID");
     return join(this.dir, `${id}.json`);
-  }
-
-  private async ensureDir(): Promise<void> {
-    await mkdir(this.dir, { recursive: true });
   }
 
   // The service lists schedules on every tick, so a file that is not a valid schedule is
   // reported when it first appears rather than once per second.
   async list(): Promise<StoredSchedule[]> {
-    await this.ensureDir();
-    const entries = await readdir(this.dir, { withFileTypes: true });
-    const files = await Promise.all(
-      entries
-        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-        .map(async (entry) => {
-          const filePath = join(this.dir, entry.name);
-          const content = await readScheduleFile(filePath);
-          return content === null ? null : { filePath, parsed: parseStoredSchedule(content) };
-        }),
-    );
+    const entries = await this.files.list(this.dir);
+    const files = await Promise.all(entries.map(async (entry) => {
+      const filePath = join(this.dir, entry);
+      const content = await this.files.read(filePath);
+      if (content === null) return null;
+      const parsed = parseStoredSchedule(content);
+      return {
+        filePath,
+        parsed: parsed.success && `${parsed.data.id}.json` !== entry
+          ? { success: false as const, error: new Error("Schedule ID does not match its filename") }
+          : parsed,
+      };
+    }));
     const schedules: StoredSchedule[] = [];
     const invalidFiles = new Set<string>();
     for (const file of files) {
@@ -172,9 +194,11 @@ export class ScheduleStore {
   }
 
   async get(id: string): Promise<StoredSchedule | null> {
-    await this.ensureDir();
-    const content = await readScheduleFile(this.filePath(id));
-    return content === null ? null : StoredScheduleSchema.parse(JSON.parse(content));
+    const content = await this.files.read(this.filePath(id));
+    if (content === null) return null;
+    const schedule = StoredScheduleSchema.parse(JSON.parse(content));
+    if (schedule.id !== id) throw new Error("Schedule ID does not match its filename");
+    return schedule;
   }
 
   async create(schedule: Omit<StoredSchedule, "id">): Promise<StoredSchedule> {
@@ -240,8 +264,7 @@ export class ScheduleStore {
   }
 
   private async write(schedule: StoredSchedule): Promise<void> {
-    await this.ensureDir();
-    await writeJsonFileAtomic(this.filePath(schedule.id), schedule);
+    await this.files.write(this.filePath(schedule.id), schedule);
     this.onChange?.(schedule, "write");
   }
 
@@ -250,11 +273,11 @@ export class ScheduleStore {
     assertDeletable?: (schedule: StoredSchedule | null) => void,
   ): Promise<void> {
     await this.serializeScheduleMutation(id, async () => {
-      const content = await readScheduleFile(this.filePath(id));
+      const content = await this.files.read(this.filePath(id));
       const parsed = content === null ? null : parseStoredSchedule(content);
       const schedule = parsed?.success ? parsed.data : null;
       assertDeletable?.(schedule);
-      await rm(this.filePath(id), { force: true });
+      await this.files.remove(this.filePath(id));
       if (schedule) {
         this.onChange?.(schedule, "delete");
       }

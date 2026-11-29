@@ -42,6 +42,9 @@ export interface WorkerAuthority {
     credential: WorkerCredential,
     signal: AbortSignal,
   ): Promise<WorkerAdmission>;
+  listScheduleHosts?(signal: AbortSignal): Promise<string[]>;
+  admitSchedule?(hostname: string, signal: AbortSignal): Promise<WorkerAdmission>;
+  admitHub?(hostname: string, signal: AbortSignal): Promise<WorkerAdmission>;
   renew(
     grant: WorkerGrant,
     signal: AbortSignal,
@@ -146,8 +149,12 @@ export class WorkerLeases {
   ) {}
 
   admit(hostname: string, credential: WorkerCredential) {
+    return this.enqueueAdmission(hostname, (signal) => this.authority.admit(hostname, credential, signal));
+  }
+
+  private enqueueAdmission(hostname: string, authorize: (signal: AbortSignal) => Promise<WorkerAdmission>) {
     const previous = this.admissionByHost.get(hostname) ?? Promise.resolve();
-    const admitted = previous.then(() => this.admitCurrent(hostname, credential));
+    const admitted = previous.then(() => this.admitCurrent(hostname, authorize));
     this.admissionByHost.set(hostname, admitted);
     void admitted
       .finally(() => {
@@ -155,6 +162,36 @@ export class WorkerLeases {
       })
       .catch(() => undefined);
     return admitted;
+  }
+
+  admitSchedule(hostname: string) {
+    return this.enqueueAdmission(hostname, async (signal) => {
+      const result = await this.authority.admitSchedule?.(hostname, signal);
+      if (!result) return { kind: "unavailable" };
+      if (result.kind === "allowed" &&
+          (result.grant.scope === "owner" || !result.grant.scope.includes("automation.manage"))) {
+        return { kind: "unauthorized" };
+      }
+      return result;
+    });
+  }
+
+  admitHub(hostname: string) {
+    return this.enqueueAdmission(hostname, async (signal) => {
+      const result = await this.authority.admitHub?.(hostname, signal);
+      if (!result) return { kind: "unavailable" };
+      if (result.kind === "allowed" &&
+          (result.grant.scope === "owner" ||
+            result.grant.scope.length !== 1 ||
+            result.grant.scope[0] !== "hub.execute")) {
+        return { kind: "unauthorized" };
+      }
+      return result;
+    });
+  }
+
+  release(lease: WorkerLease) {
+    if (lease instanceof ActiveGrant && !lease.signal.aborted) this.dropLease(lease);
   }
 
   async runMaintenance<T>(
@@ -266,15 +303,13 @@ export class WorkerLeases {
 
   private async admitCurrent(
     hostname: string,
-    credential: WorkerCredential,
+    authorize: (signal: AbortSignal) => Promise<WorkerAdmission>,
   ): Promise<
     | { kind: "allowed"; lease: WorkerLease }
     | { kind: "unknown_host" | "unauthorized" | "unavailable" }
   > {
     try {
-      const result = await callAuthority(this.shutdown.signal, 5_000, (signal) =>
-        this.authority.admit(hostname, credential, signal),
-      );
+      const result = await callAuthority(this.shutdown.signal, 5_000, authorize);
       if (this.shutdown.signal.aborted) return { kind: "unavailable" };
       if (result.kind !== "allowed") return result;
       const grant = WorkerGrantSchema.parse(result.grant);

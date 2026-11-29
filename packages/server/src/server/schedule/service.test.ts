@@ -387,6 +387,38 @@ describe("ScheduleService", () => {
     expect(inspected.nextRunAt).toBe("2026-01-01T00:02:00.000Z");
   });
 
+  test("revoking a background tick leaves its admitted run intact and blocks the next dispatch", async () => {
+    const authorization = new AbortController();
+    const runner = new OverlappingTickRunner();
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: (schedule) => runner.run(schedule),
+    });
+    const cadence = { type: "cron" as const, expression: "0 6 * * 1", timezone: "Europe/Prague" };
+    const target = { type: "new-agent" as const, config: { provider: "claude", cwd: tempDir } };
+    const first = await service.create({ prompt: "block the first tick", cadence, target });
+    now = new Date("2026-01-01T00:00:01.000Z");
+    const later = await service.create({ prompt: "later due schedule", cadence, target });
+    now = new Date("2026-01-05T05:00:00.000Z");
+    const tick = service.tick(authorization.signal);
+    await runner.firstRunStarted;
+    authorization.abort();
+    runner.unblockFirstRun();
+    await tick;
+    expect((await service.inspect(first.id)).runs).toEqual([expect.objectContaining({ status: "succeeded" })]);
+    expect((await service.inspect(later.id)).runs).toEqual([]);
+
+    const client = new AbortController();
+    expect((await service.runOnce(later.id, client.signal)).runs).toEqual([
+      expect.objectContaining({ status: "succeeded" }),
+    ]);
+  });
+
   test.each(["new-agent", "agent", "maxRuns: 1"] as const)(
     "dispatches a shared cron slot only once for %s after an earlier tick resumes",
     async (targetKind) => {

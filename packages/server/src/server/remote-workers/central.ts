@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Logger } from "pino";
-import { decodePluginFrame, PluginFrameOpcode } from "@getpaseo/protocol/binary-frames/index";
+import { decodeFileTransferFrame, decodePluginFrame, PluginFrameOpcode } from "@getpaseo/protocol/binary-frames/index";
 import { PluginAgentClientRegistry } from "../agent/plugin-provider.js";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import {
@@ -26,8 +26,12 @@ import {
   type WorkerMaintenanceResult,
 } from "./central-maintenance.js";
 import { workerHost } from "./authority.js";
-import { openCentralAgents, type CentralTimelineUpdate } from "./central-agents.js";
-import { decodeJson, WorkerOperationError } from "./execution-protocol.js";
+import {
+  openCentralAgents,
+  type CentralOrchestrationEvent,
+  type CentralTimelineUpdate,
+} from "./central-agents.js";
+import { decodeJson, WorkerOperationError, type WorkerEvent } from "./execution-protocol.js";
 import {
   WorkerLeases,
   type ActiveWorkerTarget,
@@ -42,14 +46,59 @@ import { RemotePluginClient } from "./remote-plugins-client.js";
 import { createRemotePluginSession } from "./remote-plugin-session.js";
 import { attachWorkerPluginSocket } from "./remote-plugin-socket.js";
 import { RemoteDownloads } from "./remote-downloads.js";
+import { createCentralPreview } from "./central-preview.js";
 import { createCentralDirectory, createDirectorySubscriptions } from "./central-directory.js";
+import { describeProject } from "../project-descriptor.js";
+import { createRemoteScripts, projectRemoteScriptPreviews } from "./remote-scripts.js";
+import { createRemoteFileTransfer } from "./remote-file-transfer.js";
+import { isWorkspaceFileMutation } from "../session/files/workspace-file-mutations.js";
+import { createCentralCheckout } from "./central-checkout.js";
+import { WorkspaceSetupObservation } from "../workspace-setup-observation.js";
+import { createRemoteWorkspaceSetupSession } from "./remote-workspace-setup.js";
+import {
+  changeWorkspaceSettings,
+  isWorkspaceSettingsRequest,
+} from "../session/workspace-provisioning/workspace-settings.js";
+import { createRemoteDiffSubscriptions } from "./remote-diff.js";
+import {
+  createRemoteFileObserver,
+  createRemoteWorkspaceObservations,
+} from "./remote-file-observation.js";
 import { createRemoteState } from "./remote-state.js";
 import { WorkerConnection, type WorkerTlsClientOptions } from "./worker-connection.js";
+import { UsageSession } from "../session/usage/usage-session.js";
+import { createCentralHostSettings } from "./central-host-settings.js";
+import { SessionDelivery } from "../session/owned-subscriptions/index.js";
+import {
+  handleWorkspaceLabelRequest,
+  isWorkspaceLabelRequest,
+} from "../session/workspace-labels/label-session.js";
+import type { RemoteDictationEvent } from "./remote-dictation-protocol.js";
+import { createCentralVoice, isVoiceInput } from "./central-voice.js";
+import { createCentralNotifications, resolveCentralTerminalAttention } from "./central-notifications.js";
+import { findLatestPermissionRequest } from "@getpaseo/protocol/agent-attention-notification";
+import { BrowserToolsBroker } from "../browser-tools/broker.js";
+import { BrowserToolsSession } from "../browser-tools/session.js";
+import { createCentralBrowserTools } from "./remote-browser-tools.js";
+import type { RemoteBrowserEvent, RemoteBrowserResult } from "./remote-browser-protocol.js";
+import { createBrowserToolCatalogFactory } from "./remote-browser-catalog.js";
+import { createCentralSchedules } from "./central-schedules.js";
+import { startBackgroundWorkers } from "./scheduled-workers.js";
+import { ScheduleSession } from "../session/schedule/schedule-session.js";
+import {
+  createCentralHub,
+  createCentralHubExecutions,
+  type CentralSessionSocket,
+  type HubSessionAdmission,
+} from "./central-hub.js";
+import { isHubManagementRequest } from "./remote-hub-protocol.js";
+type HostSettingsEvent = Extract<SessionOutboundMessage, { type: "status" }>;
 
 export interface CentralOptions {
   authority: WorkerAuthority;
   workerTls: WorkerTlsClientOptions;
   listen: { host: string; port: number };
+  previewBaseUrl?: string;
   allowedOrigins?: ReadonlySet<string>;
   version: string;
   logger: Logger;
@@ -60,13 +109,33 @@ type WorkerScope = Awaited<ReturnType<typeof openCentralAgents>> & {
   connection: WorkerConnection;
   terminals: RemoteTerminalManager;
   plugins: RemotePluginClient;
+  fileObserver: ReturnType<typeof createRemoteFileObserver>;
+  diffSubscriptions: ReturnType<typeof createRemoteDiffSubscriptions>;
+  scripts: ReturnType<typeof createRemoteScripts>;
+  checkout: ReturnType<typeof createCentralCheckout>;
+  setupObservation: WorkspaceSetupObservation;
+  history: ReturnType<Awaited<ReturnType<typeof openCentralAgents>>["createHistorySession"]>;
+  hostSettings: ReturnType<typeof createCentralHostSettings>;
+  voice: ReturnType<typeof createCentralVoice>;
+  notifications: ReturnType<typeof createCentralNotifications>;
+  browserBroker: BrowserToolsBroker;
+  schedules?: ReturnType<typeof createCentralSchedules>;
+  hub: ReturnType<typeof createCentralHub>;
 };
 const connectionLostEvent = Symbol("connection lost");
 type TimelineSubscriptions = Map<string, ReadonlySet<string>>;
 
-type Delivery = (event: CentralTimelineUpdate | typeof connectionLostEvent) => void;
+type ScriptStatusEvent = Extract<WorkerEvent, { type: "scriptStatus" }>;
+type Delivery = (
+  event: CentralTimelineUpdate | CentralOrchestrationEvent | ScriptStatusEvent |
+    HostSettingsEvent | RemoteDictationEvent | Extract<WorkerEvent, { type: "voiceReadiness" }> |
+    typeof connectionLostEvent,
+) => void;
 
 export async function startRemoteCentral(options: CentralOptions) {
+  const preview = options.previewBaseUrl === undefined
+    ? null
+    : createCentralPreview(options.previewBaseUrl, options.workerTls);
   const verifiedConnections = new WeakMap<ActiveWorkerTarget, WorkerConnection>();
   const leases = new WorkerLeases(options.authority, async (candidate) => {
     // AP's per-worker Service has one live writer. Binding verifies that the signed candidate still serves it.
@@ -88,6 +157,7 @@ export async function startRemoteCentral(options: CentralOptions) {
   });
   const allowedOrigins = new Set(options.allowedOrigins);
   let closing = false;
+  const scheduling = Boolean(options.authority.listScheduleHosts && options.authority.admitSchedule);
 
   async function runOperation<T>(
     execution: ActiveWorkerTarget,
@@ -116,9 +186,41 @@ export async function startRemoteCentral(options: CentralOptions) {
     const connection =
       verifiedConnections.get(execution) ?? new WorkerConnection(execution, options.workerTls);
     verifiedConnections.delete(execution);
+    const fileObserver = createRemoteFileObserver(connection);
+    const diffSubscriptions = createRemoteDiffSubscriptions(connection);
+    const scripts = createRemoteScripts(connection);
+    const setupObservation = new WorkspaceSetupObservation();
+    const voice = createCentralVoice(connection, options.logger);
+    const hub = createCentralHub(connection, (socket, admission) =>
+      accept(socket, admission.lease.grant.hostname, undefined, admission), options.logger);
+    const browserBroker = new BrowserToolsBroker({});
     connection.setEventHandler((event) => {
+      if (event.type === "hubOpened" || event.type === "hubMessage" ||
+          event.type === "hubPermissions" || event.type === "hubClosed") return hub.deliver(event);
       if ("processId" in event) providers.onEvent(event);
       else if (event.type === "plugin") plugins.onEvent(event);
+      else if (event.type === "fileVersion") fileObserver.deliver(event);
+      else if (event.type === "diffFrame" || event.type === "legacyDiffSnapshot") {
+        diffSubscriptions.deliver(event);
+      }
+      else if (event.type === "voiceAgentAction" || event.type === "voiceOutput") {
+        voice.deliver(event);
+      }
+      else if (event.type === "browserAction") {
+        void executeBrowser(event).then((result) =>
+          connection.call({ kind: "browserResult", requestId: event.requestId, result }),
+        ).catch((err) => options.logger.warn({ err }, "Worker browser action failed"));
+      }
+      else if (
+        event.type === "scriptStatus" || event.type === "dictationReadiness" ||
+        event.type === "dictationOutput" || event.type === "voiceReadiness"
+      ) {
+        for (const deliver of audiences.get(execution) ?? []) deliver(event);
+      }
+      else if (event.type === "worktreeSetup") {
+        const { workspaceId, ...snapshot } = event.payload;
+        setupObservation.publish(workspaceId, snapshot);
+      }
       else terminals.handleEvent(event);
     });
     providers = new RemoteProviderProcesses(connection);
@@ -129,12 +231,40 @@ export async function startRemoteCentral(options: CentralOptions) {
     terminals = createRemoteTerminalManager(connection, (error) =>
       logger.warn({ err: error }, "Remote terminal operation failed"),
     );
+    const notifications = createCentralNotifications({
+      serverId: execution.target.serverId,
+      logger,
+      call: (operation) =>
+        connection.supportsPush ? connection.call(operation) : Promise.resolve(null),
+    });
+    const stopTerminalAttention = terminals.subscribeTerminalActivity((event) => {
+      if (connection.signal.aborted) return;
+      const reason = resolveCentralTerminalAttention(event);
+      if (reason) notifications.terminal({
+        terminalId: event.terminalId,
+        cwd: event.cwd,
+        workspaceId: event.workspaceId,
+        terminalName: event.name,
+        reason,
+      });
+    });
     const state = createRemoteState(connection);
     const opened = openCentralAgents(
       {
         logger,
         state,
         manager: {
+          async resolveAgentMcp(agentId, provider) {
+            if (!connection.supportsBrowser || provider !== "codex") return null;
+            return connection.call({ kind: "browserBind", agentId, provider });
+          },
+          paseoToolCatalogFactory: createBrowserToolCatalogFactory({
+            voice,
+            readPolicy: () => connection.supportsBrowser
+              ? connection.call({ kind: "browserPolicy", provider: "omp" })
+              : Promise.resolve({ enabled: false }),
+            execute: (agentId, tool, input) => executeBrowser({ agentId, tool, input }),
+          }),
           workspacePaths: {
             resolve: (cwd) => cwd,
             async inspectDirectory(cwd) {
@@ -149,12 +279,48 @@ export async function startRemoteCentral(options: CentralOptions) {
           },
         },
         createClients: () => providers.createClients(logger),
+        serverId: execution.target.serverId,
       },
       (event) => {
         for (const deliver of audiences.get(execution) ?? []) deliver(event);
       },
       connection.signal,
     );
+    const browser = opened.then(({ manager }) => createCentralBrowserTools({
+      broker: browserBroker,
+      resolveAgent(agentId) {
+        const agent = manager.getAgent(agentId);
+        return agent && !agent.internal
+          ? { id: agent.id, cwd: agent.cwd, workspaceId: agent.workspaceId }
+          : null;
+      },
+    }));
+    async function executeBrowser(
+      event: Pick<RemoteBrowserEvent, "agentId" | "tool"> & { input: unknown },
+    ): Promise<RemoteBrowserResult> {
+      try {
+        const { manager } = await opened;
+        const workspaceId = manager.getAgent(event.agentId)?.workspaceId;
+        if (workspaceId && event.tool !== "browser_list_hosts") {
+          // The current Desktop selects tabs by workspace ID within its window.
+          for (const [target, pendingScope] of scopeByTarget) {
+            if (target.target.workerId === execution.target.workerId) continue;
+            const { directory } = await pendingScope;
+            if (await directory.workspaceRegistry.get(workspaceId)) {
+              return { ok: false, error: "Browser workspace ID is shared by multiple Hosts" };
+            }
+          }
+        }
+        return await (await browser).execute(event);
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : "Browser action failed" };
+      }
+    }
+    const directory = opened.then(async (agents) => {
+      const result = createCentralDirectory(logger, state, agents, connection, scripts);
+      await result.workspaceLabels?.initialize();
+      return result;
+    });
     plugins = new RemotePluginClient({
       scope: execution.target,
       signal: connection.signal,
@@ -171,6 +337,7 @@ export async function startRemoteCentral(options: CentralOptions) {
           target: execution.target,
           version: options.version,
           scope: () => opened,
+          directory: () => directory,
         });
       },
     });
@@ -192,18 +359,67 @@ export async function startRemoteCentral(options: CentralOptions) {
     }
     const stopPlugins = plugins.subscribe((event) => {
       if (event.type === "providersChanged") void refreshPlugins();
+      else if (event.type === "pluginNotification") notifications.plugin(event.notification);
     });
     const scope = opened.then(async (value) => {
       await Promise.all([terminals.initialize(), refreshPlugins()]);
+      const workerDirectory = await directory;
+      const schedules = scheduling && connection.supportsScheduleStorage
+        ? createCentralSchedules({ connection, directory: workerDirectory, agents: value, logger })
+        : undefined;
+      if (connection.supportsBrowser || schedules) {
+        value.manager.setAgentArchivedCallback(async (agentId) => {
+          if (connection.supportsBrowser) await connection.call({ kind: "browserUnbind", agentId });
+          await schedules?.completeForAgent(agentId);
+        });
+      }
+      value.manager.setAgentAttentionCallback((event) => {
+        const agent = value.manager.getAgent(event.agentId);
+        if (!agent?.workspaceId || agent.internal || agent.background) return;
+        const workspaceId = agent.workspaceId;
+        void value.manager.getLastAssistantMessage(event.agentId).then((assistantMessage) => {
+          if (!connection.signal.aborted) notifications.agent({
+            ...event,
+            workspaceId,
+            assistantMessage,
+            permissionRequest: findLatestPermissionRequest(agent.pendingPermissions),
+          });
+        }).catch((err) => logger.warn({ err, agentId: event.agentId }, "Failed to publish agent attention"));
+      });
       return Object.assign(value, {
         connection,
         terminals,
+        fileObserver,
+        diffSubscriptions,
+        scripts,
+        checkout: createCentralCheckout(connection, workerDirectory.updateCheckoutBranch, {
+          manager: value.manager,
+          catalog: value.catalog,
+          logger,
+        }),
+        setupObservation,
+        history: value.createHistorySession(workerDirectory),
+        hostSettings: createCentralHostSettings({
+          call: (operation) => connection.call(operation),
+          serverId: execution.target.serverId,
+          browserSettings: connection.supportsBrowser ? true : undefined,
+          speechSettings: connection.supportsVoice ? true : undefined,
+          onConfigChanged(event) {
+            for (const deliver of audiences.get(execution) ?? []) deliver(event);
+          },
+        }),
         plugins,
-        directory: createCentralDirectory(logger, state, value, connection),
+        voice,
+        browserBroker,
+        notifications,
+        directory: workerDirectory,
+        schedules,
+        hub,
       });
     });
     scopeByTarget.set(execution, scope);
     const invalidate = () => {
+      stopTerminalAttention();
       stopPlugins();
       void pluginProviders.shutdown().catch(() => undefined);
       terminals.dispose();
@@ -274,7 +490,12 @@ export async function startRemoteCentral(options: CentralOptions) {
     return json(response, 404, { error: "Route unavailable" });
   }
 
-  function accept(socket: WebSocket, request: IncomingMessage, hostname: string): void {
+  function accept(
+    socket: CentralSessionSocket,
+    hostname: string,
+    request?: IncomingMessage,
+    hub?: HubSessionAdmission,
+  ): void {
     let starts = false;
     let cleanup = () => {};
     const timer = setTimeout(() => socket.close(4008, "Hello timeout"), 10_000);
@@ -284,8 +505,8 @@ export async function startRemoteCentral(options: CentralOptions) {
       cleanup();
     });
     const token =
-      extractHttpBearerToken(request.headers.authorization) ??
-      extractWsBearerToken(extractWsBearerProtocol(request.headers["sec-websocket-protocol"]));
+      extractHttpBearerToken(request?.headers.authorization) ??
+      extractWsBearerToken(extractWsBearerProtocol(request?.headers["sec-websocket-protocol"]));
     function send(message: WSOutboundMessage): void {
       if (socket.readyState !== WebSocket.OPEN) return;
       const wire = JSON.stringify(message);
@@ -364,9 +585,13 @@ export async function startRemoteCentral(options: CentralOptions) {
     }
 
     async function hello(message: WSHelloMessage): Promise<void> {
-      const lease = await admitHello(message);
+      if (hub && (message.protocolVersion !== 1 || message.clientType !== "hub")) {
+        socket.close(4003, "Incompatible Hub session");
+        return;
+      }
+      const lease = hub?.lease ?? await admitHello(message);
       if (!lease) return;
-      const granted = lease.grant.scope === "owner" ? OWNER_PERMISSIONS : lease.grant.scope;
+      const granted = hub?.permissions ?? (lease.grant.scope === "owner" ? OWNER_PERMISSIONS : lease.grant.scope);
       const requested = message.sessionPermissions;
       const authorization = new SessionAuthorization(
         requested === undefined
@@ -378,8 +603,58 @@ export async function startRemoteCentral(options: CentralOptions) {
         return socket.close(1013, "Worker unavailable");
       clearTimeout(timer);
       const sendAuthorized = (outbound: SessionOutboundMessage) => {
-        if (!lease.signal.aborted && authorization.allowsOutbound(outbound)) sendSession(outbound);
+        if (lease.signal.aborted || !authorization.allowsOutbound(outbound)) return;
+        sendSession(preview && authorization.allowsPermission("workspace.read")
+          ? projectRemoteScriptPreviews(outbound, (workspaceId, scriptName) =>
+              preview.issue(lease, scope.connection.signal, workspaceId, scriptName))
+          : outbound);
       };
+      const hubExecutions = hub && createCentralHubExecutions({
+        daemonId: hub.daemonId,
+        agents: scope,
+        directory: scope.directory,
+        send: sendAuthorized,
+        logger: options.logger,
+      });
+      const dictationEnabled =
+        scope.connection.supportsDictation && authorization.allowsPermission("workspace.write");
+      let dictationSource: string | undefined;
+      let dictationReadiness: { enabled: boolean; reason: string } | undefined;
+      let serverInfoSent = false;
+      const socketLifetime = new AbortController();
+      const voiceEnabled =
+        scope.connection.supportsVoice && authorization.allowsPermission("workspace.write");
+      let voiceReadiness: { enabled: boolean; reason: string } | undefined;
+      const voice = scope.voice.attach(
+        scope,
+        AbortSignal.any([socketLifetime.signal, lease.signal]),
+        sendAuthorized,
+      );
+      let focusedAgentId: string | null = null;
+      const sendBinary = (bytes: Uint8Array): Promise<void> => {
+        if (lease.signal.aborted || socket.readyState !== WebSocket.OPEN) {
+          return Promise.reject(new WorkerOperationError("worker_client_disconnected"));
+        }
+        if (socket.bufferedAmount + bytes.byteLength > 16 * 1024 * 1024) {
+          socket.terminate();
+          return Promise.reject(new WorkerOperationError("worker_client_backpressure"));
+        }
+        return new Promise<void>((resolve, reject) => {
+          socket.send(bytes, (error) => (error ? reject(error) : resolve()));
+        });
+      };
+      const transfers = createRemoteFileTransfer({
+        connection: scope.connection,
+        lease,
+        signal: socketLifetime.signal,
+        send: sendAuthorized,
+        sendBinary,
+        setUploadPaused(paused) {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          if (paused) socket.pause?.();
+          else socket.resume?.();
+        },
+      });
       const terminalSession = createRemoteTerminalSession({
         socket,
         hello: message,
@@ -417,6 +692,12 @@ export async function startRemoteCentral(options: CentralOptions) {
         },
       });
       receiveBinary = (bytes) => {
+        if (lease.signal.aborted || restarting.has(lease.execution)) return;
+        const fileFrame = decodeFileTransferFrame(bytes);
+        if (fileFrame) {
+          if (authorization.allowsPermission("workspace.write")) transfers.handleFrame(fileFrame);
+          return;
+        }
         const frame = decodePluginFrame(bytes);
         if (frame?.opcode === PluginFrameOpcode.Input) {
           void handle?.({
@@ -434,13 +715,87 @@ export async function startRemoteCentral(options: CentralOptions) {
       };
       const subscriptions: TimelineSubscriptions = new Map();
       const eventSubscriptions = new Map<string, Set<string>>();
+      function refreshHubObservation() {
+        if (!hubExecutions) return;
+        const legacy = message.capabilities?.[CLIENT_CAPS.explicitEventSubscriptions] !== true;
+        hubExecutions.controller.setObserving(authorization.allowsPermission("hub.execute") &&
+          (legacy || [...eventSubscriptions.values()].some((events) =>
+            events.has("hub.execution.agent.update") || events.has("hub.execution.agent.stream"))));
+      }
+      const notificationSubscriptions = new Set<string>();
+      const notificationSession = scope.notifications.attach({
+        authorization,
+        wantsEvent(event) {
+          for (const events of eventSubscriptions.values()) if (events.has(event)) return true;
+          return false;
+        },
+        wantsNotification(event) {
+          for (const id of notificationSubscriptions) {
+            if (eventSubscriptions.get(id)?.has(event)) return true;
+          }
+          return false;
+        },
+        emit(event) {
+          if (event.type === "push.unregister.response") return sendAuthorized(event);
+          let shouldNotify = event.payload.shouldNotify;
+          for (const [subscriptionId, events] of eventSubscriptions) {
+            if (!events.has(event.type)) continue;
+            const notify = shouldNotify && notificationSubscriptions.has(subscriptionId);
+            if (event.type === "agent_attention_required")
+              sendAuthorized({ ...event, payload: { ...event.payload, shouldNotify: notify, subscriptionId } });
+            else if (event.type === "terminal_attention_required")
+              sendAuthorized({ ...event, payload: { ...event.payload, shouldNotify: notify, subscriptionId } });
+            else sendAuthorized({ ...event, payload: { ...event.payload, shouldNotify: notify, subscriptionId } });
+            if (notify) shouldNotify = false;
+          }
+        },
+        clearTerminalAttention: (id) => scope.terminals.clearTerminalAttention(id),
+      });
       const creationSubscriptions = new Map<string, () => void>();
       let sessionClosed = false;
+      const labelsDelivery = new SessionDelivery((_source, update) => sendAuthorized(update));
+      labelsDelivery.attach(socket, message.capabilities?.[CLIENT_CAPS.ownedSubscriptions] === true);
+      const browserSession = new BrowserToolsSession(scope.browserBroker, labelsDelivery);
       const directory = createDirectorySubscriptions({
         directory: scope.directory,
         manager: scope.manager,
         send: sendAuthorized,
         logger: options.logger,
+      });
+      const fileObservation = createRemoteWorkspaceObservations({
+        observer: scope.fileObserver,
+        diffSubscriptions: scope.diffSubscriptions,
+        logger: options.logger,
+        sendBinary,
+        socket,
+        capabilities: message.capabilities,
+        send: sendAuthorized,
+      });
+      const usageSession = new UsageSession({
+        emit: sendAuthorized,
+        isEnabled: () => scope.connection.supportsWorkspaceOperations,
+        logger: options.logger,
+        runtime: {
+          listUsageReports(request) {
+            if (!request.agentId) return scope.plugins.listUsageReports(request);
+            if (request.reportIds) throw new Error("agentId and reportIds cannot be combined");
+            const agent = scope.manager.getAgent(request.agentId);
+            if (!agent || agent.internal) throw new Error(`Unknown agent: ${request.agentId}`);
+            if (!agent.session) return Promise.resolve([]);
+            const provider = agent.config.provider;
+            const sessionId = provider === "codex" || provider === "omp" ? agent.id : agent.session.id;
+            return sessionId ? scope.plugins.listUsageReports(request, sessionId) : Promise.resolve([]);
+          },
+          listLegacyUsage: () => scope.plugins.listLegacyUsage(),
+        },
+      });
+      const setupSession = createRemoteWorkspaceSetupSession({
+        observation: scope.setupObservation,
+        workspaceRegistry: scope.directory.workspaceRegistry,
+        approveSetup: scope.directory.approveWorkspaceSetup,
+        socket,
+        capabilities: message.capabilities,
+        send: sendAuthorized,
       });
       const catalogSession = new ProviderCatalogSession({
         logger: options.logger,
@@ -468,11 +823,120 @@ export async function startRemoteCentral(options: CentralOptions) {
           },
         },
       });
+      const agentConfigSession = scope.createAgentConfigSession(sendAuthorized);
+      const scheduleSession = scope.schedules && new ScheduleSession({
+        scheduleService: scope.schedules,
+        host: { emit: sendAuthorized },
+        logger: options.logger,
+        signal: AbortSignal.any([lease.signal, scope.connection.signal]),
+      });
+      const orchestration = scope.createOrchestrationSession({
+        authorization,
+        supports: (capability) => message.capabilities?.[capability] === true,
+      });
+      function deliverOrchestrationUpdate(
+        event: Extract<SessionOutboundMessage, {
+          type: "agent.provider_subagents.update" | "agent.background_work.update";
+        }>,
+      ) {
+        for (const [subscriptionId, events] of eventSubscriptions) {
+          if (!events.has(event.type)) continue;
+          if (event.type === "agent.provider_subagents.update") {
+            sendAuthorized({ ...event, payload: { ...event.payload, subscriptionId } });
+          } else {
+            sendAuthorized({ ...event, payload: { ...event.payload, subscriptionId } });
+          }
+        }
+        if (
+          !message.capabilities?.[CLIENT_CAPS.explicitEventSubscriptions] &&
+          event.type === "agent.provider_subagents.update" &&
+          message.capabilities?.[CLIENT_CAPS.providerSubagents]
+        ) sendAuthorized(event);
+      }
       catalogSession.start();
       const detached = () => socket.close(1013, "Worker lease ended");
-      const deliver = (event: CentralTimelineUpdate | typeof connectionLostEvent) => {
+      function deliverPermissionEvent(event: CentralTimelineUpdate) {
+        if (
+          event.type === "agent_stream" &&
+          (event.payload.event.type === "permission_requested" ||
+            event.payload.event.type === "permission_resolved") &&
+          scope.manager.getAgent(event.payload.agentId)?.internal !== true
+        ) {
+          const { agentId, event: stream } = event.payload;
+          for (const [subscriptionId, events] of eventSubscriptions) {
+            if (stream.type === "permission_requested" && events.has("agent_permission_request")) {
+              sendAuthorized({
+                type: "agent_permission_request",
+                payload: { agentId, request: stream.request, subscriptionId },
+              });
+            }
+            if (stream.type === "permission_resolved" && events.has("agent_permission_resolved")) {
+              sendAuthorized({
+                type: "agent_permission_resolved",
+                payload: {
+                  agentId,
+                  requestId: stream.requestId,
+                  resolution: stream.resolution,
+                  subscriptionId,
+                },
+              });
+            }
+          }
+        }
+      }
+      const deliver: Delivery = (event) => {
         if (event === connectionLostEvent) return socket.close(1013, "Worker connection lost");
+        if (event.type === "voiceReadiness") {
+          if (voiceEnabled && !lease.signal.aborted) {
+            voiceReadiness = event.state;
+            if (serverInfoSent) sendServerInfo();
+          }
+          return;
+        }
         if (lease.signal.aborted) return;
+        if (event.type === "dictationReadiness") {
+          if (dictationEnabled) {
+            dictationReadiness = event.state;
+            if (serverInfoSent) sendServerInfo();
+          }
+          return;
+        }
+        if (event.type === "dictationOutput") {
+          if (event.source === dictationSource) sendAuthorized(event.message);
+          return;
+        }
+        if (event.type === "status") {
+          sendAuthorized(event);
+          return;
+        }
+        if (event.type === "scriptStatus") {
+          for (const [subscriptionId, events] of eventSubscriptions) {
+            if (events.has("script_status_update")) {
+              sendAuthorized({ type: "script_status_update", payload: { ...event.payload, subscriptionId } });
+            }
+          }
+          return;
+        }
+        if (event.type === "provider_subagent") {
+          const update = orchestration.projectProviderSubagentUpdate(event.event);
+          if (update) deliverOrchestrationUpdate(update);
+          return;
+        }
+        if (event.type === "background_work") {
+          let subscribed = false;
+          for (const events of eventSubscriptions.values()) {
+            if (events.has("agent.background_work.update")) {
+              subscribed = true;
+              break;
+            }
+          }
+          if (!subscribed) return;
+          void orchestration.backgroundWorkUpdate(event.agentId).then((update) => {
+            if (update) deliverOrchestrationUpdate(update.message);
+          }).catch((err) => options.logger.warn({ err, agentId: event.agentId }, "Worker background work update failed"));
+          return;
+        }
+        deliverPermissionEvent(event);
         for (const [subscriptionId, ids] of subscriptions) {
           if (!ids.has(event.payload.agentId)) continue;
           if (event.type === "agent_stream") {
@@ -494,16 +958,47 @@ export async function startRemoteCentral(options: CentralOptions) {
       const audience = audiences.get(lease.execution) ?? new Set<typeof deliver>();
       audience.add(deliver);
       audiences.set(lease.execution, audience);
+      const stopProjectUpdates = scope.directory.projectRegistry.subscribeToMutations((mutation) => {
+        const event = {
+          type: "project.update" as const,
+          payload: mutation.project && !mutation.project.archivedAt
+            ? { kind: "upsert" as const, project: describeProject(mutation.project) }
+            : { kind: "remove" as const, projectId: mutation.projectId },
+        };
+        for (const [subscriptionId, events] of eventSubscriptions) {
+          if (events.has(event.type)) sendAuthorized({ ...event, payload: { ...event.payload, subscriptionId } });
+        }
+        if (message.capabilities?.[CLIENT_CAPS.projectUpdates] &&
+          !message.capabilities?.[CLIENT_CAPS.explicitEventSubscriptions]) sendAuthorized(event);
+      });
       lease.signal.addEventListener("abort", detached, { once: true });
       cleanup = () => {
         sessionClosed = true;
+        socketLifetime.abort();
+        void hubExecutions?.close().catch((err) =>
+          options.logger.warn({ err }, "Worker Hub execution cleanup failed"),
+        );
         for (const stop of creationSubscriptions.values()) stop();
         creationSubscriptions.clear();
         directory.close();
+        void labelsDelivery.close().catch((err) =>
+          options.logger.warn({ err }, "Worker label subscription cleanup failed"),
+        );
+        stopProjectUpdates();
         catalogSession.dispose();
         terminalSession.close();
+        void Promise.all([fileObservation.close(), setupSession.close()]).catch((error) =>
+          options.logger.warn({ err: error }, "Worker subscription cleanup failed"),
+        );
         pluginSession.close();
+        notificationSession.close();
+        void voice.close().catch((err) => options.logger.warn({ err }, "Failed to close voice source"));
         lease.signal.removeEventListener("abort", detached);
+        if (dictationSource && !scope.connection.signal.aborted) {
+          void scope.connection.call({ kind: "dictationClose", source: dictationSource }).catch((err) => {
+            options.logger.warn({ err }, "Failed to close remote dictation");
+          });
+        }
         audience.delete(deliver);
         if (audience.size === 0) audiences.delete(lease.execution);
       };
@@ -551,12 +1046,71 @@ export async function startRemoteCentral(options: CentralOptions) {
         for (const update of updates) sendAuthorized(update);
       }
 
+      async function updateAgent(
+        operation: Extract<SessionInboundMessage, { type: "update_agent_request" }>,
+      ) {
+        const { requestId, agentId } = operation;
+        const result = await scope.updateAgent(operation).catch((error: unknown) => ({
+          accepted: false,
+          error: error instanceof Error ? error.message : "Failed to update agent",
+        }));
+        sendAuthorized({
+          type: "update_agent_response",
+          payload: { requestId, agentId, ...result },
+        });
+      }
+
+      async function clearAgentAttention(
+        operation: Extract<SessionInboundMessage, { type: "clear_agent_attention" }>,
+      ) {
+        const { agentId, requestId } = operation;
+        const ids = Array.isArray(agentId) ? agentId : [agentId];
+        await scope.clearAgentAttention(ids);
+        if (requestId) {
+          const agents = await Promise.all(ids.map((id) => scope.readSnapshot(id)));
+          sendAuthorized({
+            type: "clear_agent_attention_response",
+            payload: { requestId, agentId, agents: agents.filter((agent) => agent !== null) },
+          });
+        }
+      }
+
+      function dispatchAgentCommand(operation: SessionInboundMessage): Promise<void> | undefined {
+        switch (operation.type) {
+          case "list_commands_request":
+            return scope
+              .listCommands(operation, async (cwd) => {
+                if (cwd !== "~" && !cwd.startsWith("~/") && !cwd.startsWith("~\\")) return cwd;
+                const home = await scope.connection.call({ kind: "providerHome" });
+                return home + cwd.slice(1);
+              })
+              .then(sendAuthorized);
+          case "set_agent_model_request":
+            return agentConfigSession.handleSetAgentModelRequest(operation);
+          case "set_agent_mode_request":
+            return agentConfigSession.handleSetAgentModeRequest(operation);
+          case "set_agent_thinking_request":
+            return agentConfigSession.handleSetAgentThinkingRequest(operation);
+          case "set_agent_feature_request":
+            return agentConfigSession.handleSetAgentFeatureRequest(operation);
+          case "agent.config.apply.request":
+            return agentConfigSession.handleAgentConfigApplyRequest(operation);
+          case "update_agent_request":
+            return updateAgent(operation);
+          case "clear_agent_attention":
+            return clearAgentAttention(operation);
+          case "agent_permission_response":
+            return scope.respondToPermission(operation);
+        }
+      }
+
       const timelineProjection = {
         reasoningMerge: message.capabilities?.[CLIENT_CAPS.reasoningMergeEnum] === true,
         notification: message.capabilities?.[CLIENT_CAPS.timelineNotifications] === true,
         plugin: message.capabilities?.[CLIENT_CAPS.pluginTimelineItems] === true,
       };
       const handleOperation = async (operation: SessionInboundMessage) => {
+        if (sessionClosed || lease.signal.aborted || lease.grant.expiresAt <= Date.now()) return;
         if (!authorization.allowsInbound(operation)) {
           if ("requestId" in operation && typeof operation.requestId === "string")
             sendSession({
@@ -569,13 +1123,77 @@ export async function startRemoteCentral(options: CentralOptions) {
             });
           return;
         }
+        if (isHubManagementRequest(operation)) {
+          if (hub || !scope.connection.supportsHub) throw new WorkerOperationError("worker_hub_unsupported");
+          return sendAuthorized(await scope.hub.manage(operation));
+        }
+        if (hubExecutions) {
+          switch (operation.type) {
+            case "hub.execution.agent.create.request":
+              return hubExecutions.controller.createAgent(operation);
+            case "hub.execution.agent.validate.request":
+              return hubExecutions.controller.validateAgent(operation);
+            case "hub.execution.control.request":
+              return hubExecutions.controller.controlExecution(operation);
+          }
+        }
+        const schedule = scheduleSession?.dispatch(operation);
+        if (schedule) return schedule;
+        if (
+          operation.type === "dictation_stream_start" ||
+          operation.type === "dictation_stream_chunk" ||
+          operation.type === "dictation_stream_finish" ||
+          operation.type === "dictation_stream_cancel"
+        ) {
+          try {
+            if (!dictationEnabled) throw new WorkerOperationError("Dictation unavailable");
+            if (socketLifetime.signal.aborted) return;
+            dictationSource ??= randomUUID();
+            await scope.connection.call({
+              kind: "dictationInput",
+              source: dictationSource,
+              message: operation,
+            });
+          } catch {
+            sendAuthorized({
+              type: "dictation_stream_error",
+              payload: { dictationId: operation.dictationId, error: "Dictation unavailable", retryable: false },
+            });
+          }
+          return;
+        }
+        if (isVoiceInput(operation)) return voice.dispatch(operation);
+        if (
+          operation.type === "speech.local_models.list.request" ||
+          operation.type === "speech.local_models.download.request" ||
+          operation.type === "speech.local_models.delete.request"
+        ) {
+          if (!scope.connection.supportsVoice) throw new WorkerOperationError("worker_speech_settings_unsupported");
+          sendAuthorized(await scope.connection.call({ kind: "speechModels", request: operation }));
+          return;
+        }
+        const browserRequest = browserSession.dispatch(socket, operation);
+        if (browserRequest) return browserRequest;
+        if (operation.type === "file.upload.request") return transfers.beginUpload(operation);
+        if (operation.type === "file_explorer_request" && scope.connection.supportsWorkspaceOperations) {
+          return transfers.explore(operation);
+        }
+        const fileRequest = fileObservation.dispatch(operation);
+        if (fileRequest) return fileRequest;
+        const setupRequest = setupSession.dispatch(operation);
+        if (setupRequest) return setupRequest;
         if (operation.type === "subscription.release.request") {
           subscriptions.delete(operation.subscriptionId);
           eventSubscriptions.delete(operation.subscriptionId);
+          refreshHubObservation();
+          notificationSubscriptions.delete(operation.subscriptionId);
           directory.release(operation.subscriptionId);
+          await labelsDelivery.request(socket, operation, () => labelsDelivery.release(operation.subscriptionId));
           creationSubscriptions.get(operation.subscriptionId)?.();
           creationSubscriptions.delete(operation.subscriptionId);
           pluginSession.release(operation.subscriptionId);
+          await fileObservation.release(operation.subscriptionId);
+          await setupSession.release(operation.subscriptionId);
           await terminalSession.release(operation.subscriptionId);
           sendAuthorized({
             type: "subscription.release.response",
@@ -588,16 +1206,28 @@ export async function startRemoteCentral(options: CentralOptions) {
             throw new WorkerOperationError("worker_subscription_limit");
           const subscriptionId = randomUUID();
           eventSubscriptions.set(subscriptionId, new Set(operation.events));
+          refreshHubObservation();
+          if (operation.notifications) notificationSubscriptions.add(subscriptionId);
           sendAuthorized({
             type: "session.events.set_subscription.response",
             payload: { requestId: operation.requestId, subscriptionId },
           });
           return;
         }
+        if (isWorkspaceLabelRequest(operation)) {
+          if (operation.type === "workspace.label.list.request" && operation.subscribe &&
+            labelsDelivery.sourceRegistrationCount(socket) >= 64) {
+            throw new WorkerOperationError("worker_subscription_limit");
+          }
+          return labelsDelivery.request(socket, operation, () =>
+            handleWorkspaceLabelRequest(scope.directory.workspaceLabels, labelsDelivery, sendAuthorized, operation),
+          );
+        }
         if (
           operation.type === "project.list.request" ||
           operation.type === "fetch_workspaces_request" ||
-          operation.type === "fetch_agents_request"
+          operation.type === "fetch_agents_request" ||
+          operation.type === "fetch_agent_history_request"
         ) {
           return directory.request(operation);
         }
@@ -618,9 +1248,47 @@ export async function startRemoteCentral(options: CentralOptions) {
           return;
         }
         if (operation.type === "creation.subscribe.request") return subscribeCreation(operation);
+        const agentCommand = dispatchAgentCommand(operation);
+        if (agentCommand) return agentCommand;
         const catalog = catalogSession.dispatch(operation);
         if (catalog) return catalog;
+        if (operation.type === "usage.list_reports.request") return usageSession.handleListReports(operation);
+        if (operation.type === "provider.usage.list.request") return usageSession.handleLegacyList(operation);
+        if (scope.connection.supportsWorkspaceOperations) {
+          const settings = scope.hostSettings(operation);
+          if (settings) {
+            sendAuthorized(await settings);
+            return;
+          }
+        }
         if (terminalSession.handles(operation)) return terminalSession.dispatch(operation);
+        switch (operation.type) {
+          case "agent.provider_subagents.list.request":
+          case "agent.provider_subagents.timeline.get.request":
+          case "agent.background_work.list.request":
+          case "agent.background_work.stop.request":
+            sendAuthorized(await orchestration.dispatch(operation));
+            return;
+          case "workspace.script.list.request":
+          case "workspace.script.start.request":
+          case "workspace.script.stop.request":
+          case "start_workspace_script_request":
+            sendAuthorized(await scope.scripts.dispatch(operation));
+            return;
+        }
+        if (operation.type === "client_heartbeat") {
+          focusedAgentId = operation.focusedAgentId;
+          return notificationSession.handle(operation);
+        }
+        if (operation.type === "register_push_token" || operation.type === "push.unregister.request") {
+          if (!scope.connection.supportsPush) throw new WorkerOperationError("worker_push_unsupported");
+          return notificationSession.handle(operation);
+        }
+        const checkout = scope.checkout(operation, focusedAgentId, lease.signal);
+        if (checkout) {
+          sendAuthorized(await checkout);
+          return;
+        }
         if (await pluginSession.handle(operation)) return;
         await dispatch(
           scope,
@@ -629,10 +1297,17 @@ export async function startRemoteCentral(options: CentralOptions) {
           subscriptions,
           downloads,
           timelineProjection,
+          transfers.resolveAttachments,
+          message.capabilities?.[CLIENT_CAPS.agentActiveTurnBehaviors] === true,
           sendAuthorized,
         );
       };
       handle = async (operation) => {
+        if (hub) {
+          return runOperation(lease.execution, () =>
+            scope.connection.withScheduleDispatch(lease.signal, () => handleOperation(operation)),
+          );
+        }
         if (
           operation.type !== "restart_server_request" ||
           !authorization.allowsInbound(operation)
@@ -705,7 +1380,7 @@ export async function startRemoteCentral(options: CentralOptions) {
           }
         }
       };
-      sendSession({
+      const serverInfo: HostSettingsEvent = {
         type: "status",
         payload: {
           status: "server_info",
@@ -716,9 +1391,43 @@ export async function startRemoteCentral(options: CentralOptions) {
           permissions: authorization.listPermissions(),
           features: {
             agentRequestReceipts: true,
+            ...(scope.connection.supportsHub && options.authority.admitHub && {
+              hubAgentRpc: true,
+              hubRelationship: true,
+            }),
+            workspaceRequestReceipts: true,
             creationLifecycle: true,
+            agentMessageProvenance: true,
+            agentMessageBatching: true,
             workspaceMultiplicity: true,
             workspaceTerminals: true,
+            projectList: true,
+            agentThinkingUpdate: true,
+            providerOptionControls: true,
+            agentForkContext: true,
+            agentForkContextCursor: true,
+            providerSubagents: true,
+            projectedSubagentTimeline: true,
+            agentBackgroundWork: true,
+            agentBackgroundWorkStop: true,
+            ...(scope.connection.supportsWorkspaceOperations && {
+              diffSubscription: true,
+              projectSuggestions: true,
+              workspaceSetupObservation: true,
+              workspaceLabels: true,
+              workspaceSetupRun: true,
+              workspaceRecovery: true,
+              workspaceArchiveUndo: true,
+              workspaceFileEditing: true,
+              fileByteWrites: true,
+              daemonStatusRpc: true,
+              daemonDiagnostics: true,
+              daemonConfigReload: true,
+              providerUsageList: true,
+              usageSources: true,
+              usageSetting: true,
+            }),
+            ...(scope.connection.supportsVoice && { speechSettings: true }),
             ...(scope.connection.supportsRuntimeRestart &&
             authorization.allowsPermission("daemon.manage")
               ? { terminalsSurviveRestart: true }
@@ -726,6 +1435,12 @@ export async function startRemoteCentral(options: CentralOptions) {
             providersSnapshot: true,
             plugins: true,
             pluginManagement: true,
+            pluginLogs: true,
+            ...(scope.connection.supportsWorkspaceOperations && {
+              pluginRegistry: true,
+              pluginSourceInstallation: true,
+              pluginSourceUpdates: true,
+            }),
             wholeTurnTimeline: true,
             terminalCollection: true,
             "terminal-restore-modes": true,
@@ -733,17 +1448,54 @@ export async function startRemoteCentral(options: CentralOptions) {
             timelineFreshnessCheck: true,
           },
         },
-      });
+      };
+      function sendServerInfo() {
+        const unavailable = { enabled: false, reason: "Voice feature unavailable" };
+        const capabilities = (dictationReadiness || voiceReadiness) && {
+          voice: {
+            dictation: dictationReadiness ?? unavailable,
+            voice: voiceReadiness ?? unavailable,
+          },
+        };
+        sendSession({ ...serverInfo, payload: { ...serverInfo.payload, capabilities } });
+      }
+      await Promise.all([
+        dictationEnabled && scope.connection.call({ kind: "dictationReadiness" }).then(
+          (state) => { dictationReadiness ??= state; },
+          (err) => options.logger.warn({ err }, "Worker dictation readiness unavailable"),
+        ),
+        voiceEnabled && scope.connection.call({ kind: "voiceReadiness" }).then(
+          (state) => { voiceReadiness ??= state; },
+          (err) => options.logger.warn({ err }, "Worker voice readiness unavailable"),
+        ),
+      ]);
+      if (!socketLifetime.signal.aborted) {
+        sendServerInfo();
+        serverInfoSent = true;
+        refreshHubObservation();
+        if (authorization.allowsPermission("workspace.write")) {
+          await browserSession.registerLegacy(socket, message.capabilities?.browser_host);
+        }
+      }
+    }
+    if (hub?.sessionProtocol === "legacy") {
+      starts = true;
+      void hello({
+        type: "hello", clientId: `hub:${hub.daemonId}`, clientType: "hub", protocolVersion: 1,
+      }).catch(() => socket.close(1013, "Worker unavailable"));
     }
   }
 
   const server = createServer((request, response) => {
-    void http(request, response).catch(() => {
+    void Promise.resolve().then(() => {
+      if (!preview?.handle(request, { response })) return http(request, response);
+    }).catch(() => {
       if (!response.headersSent) json(response, 503, { error: "Worker unavailable" });
       else response.destroy();
     });
   });
   server.on("upgrade", (request, socket, head) => {
+    if (preview?.handle(request, { socket, head })) return;
     const hostname = workerHost(request);
     if (!hostname) return void socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
     if (
@@ -759,7 +1511,7 @@ export async function startRemoteCentral(options: CentralOptions) {
       return void socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     }
     upgrades.handleUpgrade(request, socket, head, (connected) =>
-      accept(connected, request, hostname),
+      accept(connected, hostname, request),
     );
   });
   await new Promise<void>((resolve, reject) => {
@@ -772,6 +1524,19 @@ export async function startRemoteCentral(options: CentralOptions) {
   server.on("error", (error) =>
     options.logger.error({ err: error }, "Remote Central listener failed"),
   );
+  const stopBackgroundWorkers = startBackgroundWorkers({
+    authority: options.authority,
+    leases,
+    logger: options.logger,
+    async activate(lease, purpose, authorization) {
+      const scope = await scopeFor(lease.execution);
+      const signal = AbortSignal.any([authorization, scope.connection.signal]);
+      signal.throwIfAborted();
+      if (purpose === "schedule") await scope.schedules?.start(signal);
+      else if (scope.connection.supportsHub) await scope.hub.start(lease, signal);
+      return scope.connection.signal;
+    },
+  });
   return {
     port: (server.address() as AddressInfo).port,
     /** The embedding adapter must authenticate and bind the grant before calling. */
@@ -806,6 +1571,7 @@ export async function startRemoteCentral(options: CentralOptions) {
     },
     async close() {
       closing = true;
+      stopBackgroundWorkers();
       const opened = [...scopeByTarget.values()];
       for (const client of upgrades.clients) client.terminate();
       leases.close();
@@ -824,15 +1590,60 @@ async function dispatch(
   subscriptions: TimelineSubscriptions,
   downloads: RemoteDownloads,
   timelineProjection: Parameters<WorkerScope["fetchTimeline"]>[1],
+  resolveAttachments: ReturnType<typeof createRemoteFileTransfer>["resolveAttachments"],
+  modernTurnBehavior: boolean,
   send: (message: SessionOutboundMessage) => void,
 ) {
   if (lease.signal.aborted) return;
   const reply = (response: SessionOutboundMessage) => {
     if (!lease.signal.aborted) send(response);
   };
+  if (isWorkspaceFileMutation(message)) {
+    reply(await scope.connection.call({ kind: "mutateWorkspaceFile", request: message }));
+    return;
+  }
+  if (message.type === "project.add.request") {
+    reply(await scope.directory.addProject(message));
+    return;
+  }
+  if (message.type === "project.create_directory.request") {
+    reply(await scope.directory.createDirectory(message));
+    return;
+  }
+  if (message.type === "open_project_request") {
+    reply(await scope.directory.openProject(message));
+    return;
+  }
+  if (isWorkspaceSettingsRequest(message)) {
+    reply(await changeWorkspaceSettings(scope.directory.workspaceRegistry, message));
+    return;
+  }
+  if (scope.connection.supportsWorkspaceOperations) {
+    if (message.type === "directory_suggestions_request") {
+      reply(await scope.connection.call({ kind: "directorySuggestions", request: message }));
+      return;
+    }
+    const project = scope.directory.manageProject(message);
+    if (project) {
+      reply(await project);
+      return;
+    }
+    const archive = scope.directory.archive(message);
+    if (archive) {
+      reply(await archive);
+      return;
+    }
+  }
   switch (message.type) {
     case "agent.timeline.set_subscription.request":
       return subscribeTimelines(scope, message, subscriptions, reply);
+    case "agent.timeline.search.request":
+    case "agent.timeline.list_prompts.request":
+    case "agent.fork_context.request":
+    case "agent.rewind.request":
+    case "fetch_recent_provider_sessions_request":
+    case "import_agent_request":
+      return reply(await scope.history(message));
     case "fetch_agent_request":
     case "refresh_agent_request":
     case "fetch_agent_timeline_request":
@@ -847,7 +1658,7 @@ async function dispatch(
     case "create_agent_request":
     case "send_agent_message_request":
     case "workspace.create.request":
-      return dispatchCreation(scope, lease, message, reply);
+      return dispatchCreation(scope, lease, message, resolveAttachments, modernTurnBehavior, reply);
     case "ping": {
       const now = Date.now();
       reply({
@@ -867,6 +1678,7 @@ async function dispatch(
           type: "rpc_error",
           payload: {
             requestId: message.requestId,
+            requestType: message.type,
             error: "worker_operation_unsupported",
           },
         });
@@ -1084,12 +1896,14 @@ async function dispatchCreation(
         | "workspace.create.request";
     }
   >,
+  resolveAttachments: ReturnType<typeof createRemoteFileTransfer>["resolveAttachments"],
+  modernTurnBehavior: boolean,
   reply: (response: SessionOutboundMessage) => void,
 ) {
   switch (message.type) {
     case "agent.create.request": {
       try {
-        const creation = await scope.createAgent(message, lease.signal);
+        const creation = await scope.createAgent(message, lease.signal, resolveAttachments);
         reply({
           type: "agent.create.response",
           payload: {
@@ -1116,6 +1930,7 @@ async function dispatchCreation(
         const creation = await scope.createAgent(
           { ...message, type: "agent.create.request" },
           lease.signal,
+          resolveAttachments,
         );
         if (creation.agent && !creation.error) {
           reply({
@@ -1151,8 +1966,9 @@ async function dispatchCreation(
     }
     case "send_agent_message_request": {
       let error: string | null = null;
+      let admission: Awaited<ReturnType<WorkerScope["sendMessage"]>> = undefined;
       try {
-        await scope.sendMessage(message, lease.signal);
+        admission = await scope.sendMessage(message, lease.signal, resolveAttachments, modernTurnBehavior);
       } catch (cause) {
         error = errorCode(cause);
       }
@@ -1162,6 +1978,7 @@ async function dispatchCreation(
           requestId: message.requestId,
           agentId: message.agentId,
           accepted: error === null,
+          ...(admission ? { deliveryStatus: "queued" as const, ...admission } : {}),
           error,
         },
       });
@@ -1173,6 +1990,7 @@ async function dispatchCreation(
           scope.directory,
           message,
           lease.signal,
+          resolveAttachments,
           message.subscribe
             ? (snapshot) => reply({ type: "workspace.create.update", payload: snapshot })
             : undefined,

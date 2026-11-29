@@ -139,3 +139,31 @@ The listen address and public base URL can also be set via environment variables
 | `PASEO_SERVICE_PROXY_ENABLED`         | Compatibility shim; `false` suppresses optional public/listen layers only |
 | `PASEO_SERVICE_PROXY_LISTEN`          | Starts the optional service-only listener, e.g. `0.0.0.0:8080`            |
 | `PASEO_SERVICE_PROXY_PUBLIC_BASE_URL` | Adds public service aliases and links                                     |
+
+## Remote-worker script previews
+
+Remote Central does not publish resident loopback URLs. To enable previews, set
+`previewBaseUrl: "https://preview.example.net"` in the Central adapter's
+`CentralOptions`. Leave it unset to disable previews. This is separate from the
+standalone daemon's `serviceProxy.publicBaseUrl`.
+
+- Point `*.preview.example.net` at the Central ingress and terminate TLS with a
+  wildcard certificate there. Use a dedicated DNS zone on a different
+  registrable domain from the authenticated worker/UI origins. Do not reuse a
+  worker ingress wildcard that accepts only worker hostnames.
+- Forward the original `Host` unchanged and enable WebSocket upgrades on the
+  same Central listener. Do not add a port or route the preview zone to the
+  resident listener. Central uses the existing private mTLS listener and
+  checks the admitted Pod identity independently of the public Host.
+- The stock SDK reports a preview in `publicProxyUrl` and `proxyUrl` for
+  running service scripts when the effective session can read workspaces.
+  The link is a bearer credential bound to that worker grant, Pod, workspace,
+  and script. Anyone holding it can use it while the grant, worker
+  connection, and script route are active. Do not log preview Hosts (including
+  ingress access logs), include them in telemetry, or share them.
+- Central only forwards to the resident's existing registered script route;
+  the browser cannot supply an upstream host or port. Preview requests do
+  not forward `Authorization`, cookies, or client-supplied forwarding
+  headers. Responses do not set cookies and are marked `no-store` and
+  `no-referrer`. Apps that depend on cookie or header authentication are not
+  supported through this preview.

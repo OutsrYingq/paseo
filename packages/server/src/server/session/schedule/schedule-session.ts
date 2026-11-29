@@ -2,6 +2,8 @@ import type pino from "pino";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
 import type { ScheduleService } from "../../schedule/service.js";
 
+type ScheduleRequest = Extract<SessionInboundMessage, { type: `schedule/${string}` }>;
+
 export interface ScheduleSessionHost {
   emit(msg: SessionOutboundMessage): void;
 }
@@ -10,17 +12,35 @@ export interface ScheduleSessionOptions {
   host: ScheduleSessionHost;
   scheduleService: ScheduleService;
   logger: pino.Logger;
+  signal?: AbortSignal;
 }
 
 export class ScheduleSession {
   private readonly host: ScheduleSessionHost;
   private readonly scheduleService: ScheduleService;
   private readonly logger: pino.Logger;
+  private readonly signal?: AbortSignal;
 
   constructor(options: ScheduleSessionOptions) {
     this.host = options.host;
     this.scheduleService = options.scheduleService;
     this.logger = options.logger;
+    this.signal = options.signal;
+  }
+
+  dispatch(request: SessionInboundMessage): Promise<void> | undefined {
+    switch (request.type) {
+      case "schedule/create": return this.handleScheduleCreateRequest(request);
+      case "schedule/list": return this.handleScheduleListRequest(request);
+      case "schedule/inspect": return this.handleScheduleInspectRequest(request);
+      case "schedule/logs": return this.handleScheduleLogsRequest(request);
+      case "schedule/pause": return this.handleSchedulePauseRequest(request);
+      case "schedule/resume": return this.handleScheduleResumeRequest(request);
+      case "schedule/delete": return this.handleScheduleDeleteRequest(request);
+      case "schedule/run-once": return this.handleScheduleRunOnceRequest(request);
+      case "schedule/update": return this.handleScheduleUpdateRequest(request);
+      default: return undefined;
+    }
   }
 
   private toScheduleSummary(
@@ -34,21 +54,7 @@ export class ScheduleSession {
   }
 
   private emitScheduleRpcError(
-    request: Extract<
-      SessionInboundMessage,
-      {
-        type:
-          | "schedule/create"
-          | "schedule/list"
-          | "schedule/inspect"
-          | "schedule/logs"
-          | "schedule/pause"
-          | "schedule/resume"
-          | "schedule/delete"
-          | "schedule/run-once"
-          | "schedule/update";
-      }
-    >,
+    request: ScheduleRequest,
     error: unknown,
   ): void {
     const message = error instanceof Error ? error.message : String(error);
@@ -206,7 +212,7 @@ export class ScheduleSession {
     request: Extract<SessionInboundMessage, { type: "schedule/run-once" }>,
   ): Promise<void> {
     try {
-      const schedule = await this.scheduleService.runOnce(request.scheduleId);
+      const schedule = await this.scheduleService.runOnce(request.scheduleId, this.signal);
       this.host.emit({
         type: "schedule/run-once/response",
         payload: {

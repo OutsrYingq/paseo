@@ -1,5 +1,4 @@
 import type { Logger } from "pino";
-import type WebSocket from "ws";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { decodeBinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import type {
@@ -30,7 +29,7 @@ export function createRemoteTerminalSession(options: {
   connection: WorkerConnection;
   manager: RemoteTerminalManager;
   logger: Logger;
-  socket: WebSocket;
+  socket: { readonly bufferedAmount: number };
   hello: WSHelloMessage;
   send(message: SessionOutboundMessage): void;
   sendBinary(bytes: Uint8Array): void;

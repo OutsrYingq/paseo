@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { Agent as HttpsAgent } from "node:https";
-import { checkServerIdentity, type ConnectionOptions, type PeerCertificate } from "node:tls";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
+import { NATIVE_VOICE_HEADER, VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
+import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
+import { HUB_EVENT_TYPES, HUB_HEADER, HUB_OPERATION_KINDS, HUB_VERSION } from "./remote-hub-protocol.js";
+import { createWorkerTlsAgent, type WorkerTlsClientOptions } from "./worker-tls.js";
 import { WebSocket } from "ws";
 import { sameWorkerBinding, type ActiveWorkerTarget } from "./leases.js";
 import {
@@ -9,6 +13,15 @@ import {
   EXECUTION_MAX_FRAME,
   EXECUTION_PROTOCOL,
   RUNTIME_RESTART_FEATURE,
+  WORKSPACE_OPERATIONS_HEADER,
+  SCHEDULE_STORAGE_HEADER,
+  SCHEDULE_STORAGE_VERSION,
+  isScheduleOperation,
+  PUSH_HEADER,
+  PUSH_VERSION,
+  PUSH_OPERATION_KINDS,
+  WORKSPACE_OPERATIONS_VERSION,
+  WORKSPACE_OPERATION_KINDS,
   ExecutionResponseSchema,
   WorkerOperationError,
   decodeJson,
@@ -17,11 +30,21 @@ import {
   type WorkerOperation,
   type WorkerResult,
 } from "./execution-protocol.js";
+import type { RemotePluginAction } from "./remote-plugins-protocol.js";
 
-export type WorkerTlsClientOptions = Pick<
-  ConnectionOptions,
-  "cert" | "key" | "ca" | "pfx" | "passphrase"
->;
+const pluginSourceActions: ReadonlySet<RemotePluginAction["action"]> = new Set([
+  "listRegistry",
+  "getRegistryPlugin",
+  "installSource",
+  "statusSources",
+  "updateSources",
+  "previewUpdates",
+  "applyUpdates",
+  "usageReports",
+  "usageLegacy",
+]);
+
+export type { WorkerTlsClientOptions } from "./worker-tls.js";
 
 export class WorkerConnection {
   private readonly socket: WebSocket;
@@ -33,6 +56,55 @@ export class WorkerConnection {
   private readonly lifetime = new AbortController();
   readonly signal = this.lifetime.signal;
   private runtimeRestart = false;
+  private workspaceOperations = false;
+  private scheduleStorage = false;
+  private readonly scheduleDispatch = new AsyncLocalStorage<AbortSignal>();
+  private dictation = false;
+  private voice = false;
+  private nativeVoice = false;
+  private push = false;
+  private browser = false;
+  private hub = false;
+
+  get supportsHub() {
+    return this.hub;
+  }
+
+  get supportsBrowser() {
+    return this.browser;
+  }
+
+  get supportsVoice() {
+    return this.voice;
+  }
+
+  get supportsNativeVoice() {
+    return this.nativeVoice;
+  }
+
+  get supportsPush() {
+    return this.push;
+  }
+
+  get supportsDictation() {
+    return this.dictation;
+  }
+
+  get supportsWorkspaceOperations() {
+    return this.workspaceOperations;
+  }
+
+  get supportsScheduleStorage() {
+    return this.scheduleStorage;
+  }
+
+  withScheduleDispatch<T>(authorization: AbortSignal, dispatch: () => T): T {
+    return this.scheduleDispatch.run(authorization, dispatch);
+  }
+
+  assertScheduleDispatchAuthorized(): void {
+    this.scheduleDispatch.getStore()?.throwIfAborted();
+  }
 
   get supportsRuntimeRestart() {
     return this.runtimeRestart;
@@ -49,20 +121,20 @@ export class WorkerConnection {
     if (endpoint.username || endpoint.password || endpoint.hash || endpoint.search)
       throw new Error("invalid_worker_endpoint");
     if (lease.signal.aborted) throw new Error("worker_unavailable");
-    const fingerprint = lease.target.certFingerprint256;
-    const agent = new HttpsAgent({
-      ...tls,
-      rejectUnauthorized: true,
-
-      checkServerIdentity(hostname: string, cert: PeerCertificate) {
-        const err = checkServerIdentity(hostname, cert);
-        if (err) return err;
-        if (cert.fingerprint256 !== fingerprint) return new Error("worker_certificate_mismatch");
-      },
-    });
+    const agent = createWorkerTlsAgent(tls, lease.target.certFingerprint256);
     this.socket = new WebSocket(endpoint, EXECUTION_PROTOCOL, {
       agent,
-      headers: { [EXECUTION_FEATURES_HEADER]: RUNTIME_RESTART_FEATURE },
+      headers: {
+        [EXECUTION_FEATURES_HEADER]: RUNTIME_RESTART_FEATURE,
+        [WORKSPACE_OPERATIONS_HEADER]: WORKSPACE_OPERATIONS_VERSION,
+        [SCHEDULE_STORAGE_HEADER]: SCHEDULE_STORAGE_VERSION,
+        [DICTATION_HEADER]: DICTATION_VERSION,
+        [VOICE_HEADER]: VOICE_VERSION,
+        [NATIVE_VOICE_HEADER]: VOICE_VERSION,
+        [PUSH_HEADER]: PUSH_VERSION,
+        [BROWSER_HEADER]: BROWSER_VERSION,
+        [HUB_HEADER]: HUB_VERSION,
+      },
       followRedirects: false,
       handshakeTimeout: 5_000,
       maxPayload: EXECUTION_MAX_FRAME,
@@ -95,6 +167,14 @@ export class WorkerConnection {
           if (message.kind !== "bound" || !sameWorkerBinding(binding, message.binding))
             return this.close();
           this.runtimeRestart = message.restartRuntime === true;
+          this.workspaceOperations = message.workspaceOperations === true;
+          this.scheduleStorage = message.scheduleStorage === true;
+          this.dictation = message.dictation === true;
+          this.voice = message.voice === true;
+          this.nativeVoice = message.nativeVoice === true;
+          this.push = message.push === true;
+          this.browser = message.browser === true;
+          this.hub = message.hub === true;
           bound = true;
           clearTimeout(timer);
           resolve();
@@ -102,6 +182,7 @@ export class WorkerConnection {
         }
         if (message.kind === "bound") return this.close();
         if (message.kind === "event") {
+          if (!this.hub && HUB_EVENT_TYPES.has(message.event.type)) return this.close();
           this.onEvent(message.event);
           return;
         }
@@ -129,6 +210,35 @@ export class WorkerConnection {
     operation: WorkerOperation & { kind: K },
   ): Promise<WorkerResult<K>> {
     await this.ready();
+    const request: WorkerOperation = operation;
+    if (HUB_OPERATION_KINDS.has(operation.kind) && !this.hub) {
+      throw new WorkerOperationError("worker_hub_unsupported");
+    }
+    if (VOICE_OPERATION_KINDS.has(operation.kind) && !this.voice) {
+      throw new WorkerOperationError("worker_voice_unsupported");
+    }
+    if ((operation.kind === "voiceSpeak" || operation.kind === "voiceSpeakCancel") && !this.nativeVoice) {
+      throw new WorkerOperationError("worker_native_voice_unsupported");
+    }
+    if (PUSH_OPERATION_KINDS.has(operation.kind) && !this.push) {
+      throw new WorkerOperationError("worker_push_unsupported");
+    }
+    if (BROWSER_OPERATION_KINDS.has(operation.kind) && !this.browser) {
+      throw new WorkerOperationError("worker_browser_unsupported");
+    }
+    if (WORKSPACE_OPERATION_KINDS.has(operation.kind) && !this.workspaceOperations) {
+      throw new WorkerOperationError("worker_workspace_operations_unsupported");
+    }
+    if (isScheduleOperation(operation) && !this.scheduleStorage) {
+      throw new WorkerOperationError("worker_schedule_storage_unsupported");
+    }
+    if (
+      request.kind === "plugin" &&
+      pluginSourceActions.has(request.request.action) &&
+      !this.workspaceOperations
+    ) {
+      throw new WorkerOperationError("worker_plugin_sources_unsupported");
+    }
     if (this.pending.size >= EXECUTION_MAX_CALLS) throw new WorkerOperationError("worker_busy");
     const id = randomUUID();
     const frame = JSON.stringify({ kind: "call", id, operation });
@@ -138,6 +248,16 @@ export class WorkerConnection {
     ) {
       throw new WorkerOperationError("worker_request_too_large");
     }
+    // Once sent, leave the call in flight. State writes and cleanup must still
+    // finish so the stock scheduler can record or recover the admitted run.
+    if (
+      request.kind === "spawn" ||
+      request.kind === "stdin" ||
+      request.kind === "worktreeMaterialize" ||
+      request.kind === "worktreeStartSetup" ||
+      (request.kind === "plugin" &&
+        (request.request.action === "providerConnect" || request.request.action === "providerSend"))
+    ) this.assertScheduleDispatchAuthorized();
     const value = await new Promise<unknown>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.socket.send(frame, (error) => {
