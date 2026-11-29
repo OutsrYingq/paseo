@@ -109,7 +109,7 @@ export function createResidentPluginHost(options: ResidentPluginHostOptions) {
     }
     return options.nativeUsage?.usageSession(id) ?? null;
   }
-  const service = new PluginService(logger, config, options.daemonVersion, {
+  const service: PluginService = new PluginService(logger, config, options.daemonVersion, {
     runtime,
     builtinPlugins:
       options.builtinPlugins ??
