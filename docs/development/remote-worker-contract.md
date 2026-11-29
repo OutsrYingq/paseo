@@ -80,4 +80,10 @@ The Central adapter exports a default `CentralOptions` object. The resident adap
 
 Run the focused worker regression with `npm exec -w @getpaseo/server -- vitest run src/server/remote-workers`. This suite uses the server checkout's SDK (0.18.0) and protocol fixtures for Codex and OMP. The test credentials and plugin bundles are generated locally.
 
-The implemented session transport is direct connection over the worker Host. Relay and Hub require worker identity and lifecycle integration. Service preview requires its configured wildcard ingress. Worktree destinations must fall under an admitted resident root. Source installation and checkout operations use the provider and forge configurations on the worker.
+## Client and transport coverage
+
+The supported session transport is a direct connection over the worker Host. Standalone Relay pairs a client with the daemon's X25519 identity. A remote worker would need its own pairing and encrypted admission path bound to the current worker grant. Standalone Hub maintains an outbound relationship with its own persisted credential and permissions. Hub enrollment and event dispatch need a worker-scoped relationship and lifecycle integration before Central can offer them.
+
+The resident browser tool catalog excludes `browser_upload`. Desktop's upload handler resolves the given paths on the Desktop machine and passes them to Chromium. Cross-machine upload requires transfer from the resident into that handler. Workspace downloads remain available through the direct client connection.
+
+Worktree destinations must fall under an admitted resident root. Source installation and checkout operations use the provider and forge configurations on the worker.
