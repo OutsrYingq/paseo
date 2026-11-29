@@ -55,6 +55,11 @@ interface DaemonExecutionsOptions {
   agentManager: AgentManager;
   agentStorage: AgentStorage;
   createAgent: BoundCreateAgentCommand;
+  prepareWorkspace?: (input: HubExecutionAgentCreateInput) => Promise<{
+    workspaceId: string;
+    cwd: string;
+    cleanup?: () => Promise<void>;
+  }>;
   interruptAgent: (agentId: string) => Promise<unknown>;
   archiveWorkspace: (workspaceId: string, requestId: string) => Promise<unknown>;
   cleanupFailedCreate?: (input: {
@@ -182,14 +187,18 @@ export class DaemonExecutions implements HubExecutionAgents {
     let createdWorktree: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
     let result: Awaited<ReturnType<BoundCreateAgentCommand>>;
+    let prepared: Awaited<ReturnType<NonNullable<DaemonExecutionsOptions["prepareWorkspace"]>>> | undefined;
     try {
+      prepared = await this.options.prepareWorkspace?.(input);
+      this.requireAuthority(authorityGeneration);
       result = await this.createAgentCommand({
         kind: "mcp",
         provider: input.model ? `${input.provider}/${input.model}` : input.provider,
         title: input.prompt,
         initialPrompt: input.prompt,
         promptFailure: "throw",
-        cwd: input.cwd,
+        cwd: prepared?.cwd ?? input.cwd,
+        workspaceId: prepared?.workspaceId,
         mode: input.modeId,
         thinking: input.thinkingOptionId,
         env: input.env,
@@ -202,7 +211,7 @@ export class DaemonExecutions implements HubExecutionAgents {
               },
             }
           : {}),
-        worktree: toCreateAgentWorktree(input.worktree),
+        worktree: prepared ? undefined : toCreateAgentWorktree(input.worktree),
         notifyOnFinish: false,
         owner,
         onWorktreeCreated: (worktree) => {
@@ -233,6 +242,7 @@ export class DaemonExecutions implements HubExecutionAgents {
           if (createdAgentId) {
             await this.agentStorage.remove(createdAgentId);
           }
+          await prepared?.cleanup?.();
         }
       }
       throw error;

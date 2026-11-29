@@ -168,13 +168,14 @@ export interface HubRelationshipControllerOptions {
   clock?: HubRelationshipClock;
   retryPolicy?: HubRelationshipRetryPolicy;
   createDaemonId?: () => string;
+  permissionCeiling?: readonly DaemonPermission[];
   attachSocket: (
     socket: WebSocketLike,
     options: {
       daemonId: string;
       principalId: string;
       permissions: readonly DaemonPermission[];
-      agents: HubExecutionAgents;
+      agents?: HubExecutionAgents;
       sessionProtocol: "legacy" | "session-v1";
     },
   ) => Promise<void>;
@@ -182,7 +183,7 @@ export interface HubRelationshipControllerOptions {
     principalId: string,
     permissions: readonly DaemonPermission[],
   ) => void;
-  createExecutionAgents: (daemonId: string) => HubExecutionAgents;
+  createExecutionAgents?: (daemonId: string) => HubExecutionAgents;
 }
 
 const systemClock: HubRelationshipClock = {
@@ -246,6 +247,16 @@ export class HubRelationshipController implements HubRelationshipManagement {
   }
 
   async start(): Promise<void> {
+    if (
+      (this.record?.state === "active" || this.record?.state === "pending") &&
+      !this.withinPermissionCeiling(this.record.relationship.permissions)
+    ) {
+      this.lastError =
+        this.record.state === "active"
+          ? "Hub transport is paused. Revoke permissions other than hub.execute to resume."
+          : "Hub enrollment is paused. Disconnect and enroll again with only hub.execute or no permissions.";
+      return;
+    }
     if (this.record?.state === "active") this.openSocket(false);
     if (this.record?.state === "pending") {
       const enrollmentGeneration = this.beginEnrollmentAttempt();
@@ -286,7 +297,9 @@ export class HubRelationshipController implements HubRelationshipManagement {
     permissions: readonly string[];
   }): Promise<HubRelationshipStatus> {
     const permissions = parseDaemonPermissions(input.permissions);
+    this.requirePermissionsWithinCeiling(permissions);
     if (this.record?.state === "pending") {
+      this.requirePermissionsWithinCeiling(this.record.relationship.permissions);
       if (normalizeHubUrl(input.hubUrl) !== this.record.relationship.hubOrigin) {
         throw new Error("A pending Hub enrollment already exists for a different Hub");
       }
@@ -330,7 +343,11 @@ export class HubRelationshipController implements HubRelationshipManagement {
     if (!this.record || this.record.state !== "active") {
       throw new Error("This daemon is not connected to a Hub");
     }
+    const record = this.record;
+    const generation = this.generation;
+    const wasPaused = !this.withinPermissionCeiling(record.relationship.permissions);
     const grant = parseDaemonPermissions(input.grant);
+    this.requirePermissionsWithinCeiling(grant);
     const revoke = parseDaemonPermissions(input.revoke);
     const permissions = parseDaemonPermissions([
       ...this.record.relationship.permissions.filter((permission) => !revoke.includes(permission)),
@@ -345,12 +362,16 @@ export class HubRelationshipController implements HubRelationshipManagement {
     if (!samePermissions(result.permissions, permissions)) {
       throw new Error("Hub permission response did not match the local grant");
     }
+    if (this.record !== record) throw new Error("The Hub relationship changed during permission update");
     this.record = {
       ...this.record,
       relationship: { ...this.record.relationship, permissions },
     };
     this.persist(this.record);
     this.options.updateAttachedPermissions(hubPrincipalId(this.record), permissions);
+    if (wasPaused && generation === this.generation && this.withinPermissionCeiling(permissions)) {
+      this.openSocket(false);
+    }
     return this.status();
   }
 
@@ -499,11 +520,23 @@ export class HubRelationshipController implements HubRelationshipManagement {
     });
   }
 
-  private executionAgentsFor(daemonId: string): HubExecutionAgents {
+  private executionAgentsFor(daemonId: string): HubExecutionAgents | undefined {
     if (this.executionAgents?.daemonId === daemonId) return this.executionAgents.value;
-    const value = this.options.createExecutionAgents(daemonId);
+    const value = this.options.createExecutionAgents?.(daemonId);
+    if (!value) return;
     this.executionAgents = { daemonId, value };
     return value;
+  }
+
+  private withinPermissionCeiling(permissions: readonly DaemonPermission[]): boolean {
+    const ceiling = this.options.permissionCeiling;
+    return !ceiling || permissions.every((permission) => ceiling.includes(permission));
+  }
+
+  private requirePermissionsWithinCeiling(permissions: readonly DaemonPermission[]): void {
+    if (!this.withinPermissionCeiling(permissions)) {
+      throw new Error("Requested Hub permissions exceed this daemon's permission ceiling");
+    }
   }
 
   private retireExecutionAgents(): Promise<void> {

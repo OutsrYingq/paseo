@@ -60,6 +60,7 @@ import { RemoteVoiceEvents, RemoteVoiceOperations, remoteVoiceResults } from "./
 import { RemoteBrowserEvents, RemoteBrowserOperations, remoteBrowserResults } from "./remote-browser-protocol.js";
 import { RemotePushOperationSchema, remotePushResults } from "./remote-push.js";
 import { SpeechModelsOperationSchema, speechModelsResult } from "./remote-speech-models.js";
+import { RemoteHubEvents, RemoteHubOperations, remoteHubResults } from "./remote-hub-protocol.js";
 
 export const PUSH_HEADER = "x-paseo-push";
 export const PUSH_VERSION = "1";
@@ -99,6 +100,7 @@ const processId = z.uuid();
 const provider = z.enum(["codex", "omp"]);
 const fileTarget = { cwd: z.string().min(1), path: z.string().min(1) };
 export const WorkerOperationSchema = z.discriminatedUnion("kind", [
+  ...RemoteHubOperations,
   ...RemoteTerminalOperationSchema.options,
   RemotePluginOperationSchema,
   z.strictObject({ kind: z.literal("restartRuntime"), keepTerminals: z.boolean() }),
@@ -215,6 +217,7 @@ export const ExecutionRequestSchema = z.discriminatedUnion("kind", [
 ]);
 
 const WorkerEventSchema = z.discriminatedUnion("type", [
+  ...RemoteHubEvents,
   ...RemoteTerminalEventSchema.options,
   RemotePluginEventSchema,
   ...RemoteDiffEventSchema.options,
@@ -250,6 +253,7 @@ export const ExecutionResponseSchema = z.discriminatedUnion("kind", [
     nativeVoice: z.literal(true).optional(),
     push: z.literal(true).optional(),
     browser: z.literal(true).optional(),
+    hub: z.literal(true).optional(),
   }),
   z.strictObject({
     kind: z.literal("result"),
@@ -302,6 +306,7 @@ export const operationResults = {
   ...remoteDictationResults,
   ...remoteVoiceResults,
   ...remoteBrowserResults,
+  ...remoteHubResults,
   ...remotePushResults,
   ...remoteTerminalOperationResults,
   speechModels: speechModelsResult,

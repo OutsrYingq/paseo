@@ -9,7 +9,7 @@ import path from "node:path";
 import pino from "pino";
 import { afterEach, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { DaemonClient, type WebSocketLike } from "@getpaseo/client/internal/daemon-client";
 import { AgentStorage } from "../agent/agent-storage.js";
 import { acquirePidLock, getPidLockInfo, releasePidLock } from "../pid-lock.js";
@@ -443,10 +443,11 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
   }
   let schedulingAllowed = true;
   let schedulerRevoked = false;
+  let hubAllowed = true;
   const central = await startRemoteCentral({
     authority: {
       async listScheduleHosts() {
-        return schedulingAllowed ? ["owner.paseo.test"] : [];
+        return schedulingAllowed || hubAllowed ? ["owner.paseo.test"] : [];
       },
       async admitSchedule(hostname) {
         const target = targets.get(hostname);
@@ -455,6 +456,14 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
           target, hostname, leaseId: randomUUID(), principalId: "scheduler",
           scope: ["daemon.read", "workspace.read", "workspace.write", "workspace.manage", "automation.manage"],
           expiresAt: Date.now() + 4_000,
+        } };
+      },
+      async admitHub(hostname) {
+        const target = targets.get(hostname);
+        if (!hubAllowed || !target || target.workerId !== "owner") return { kind: "unavailable" };
+        return { kind: "allowed", grant: {
+          target, hostname, leaseId: randomUUID(), principalId: "hub-activation",
+          scope: ["hub.execute"], expiresAt: Date.now() + 4_000,
         } };
       },
       async admit(hostname, credential) {
@@ -476,6 +485,11 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
         };
       },
       async renew(grant) {
+        if (grant.principalId === "hub-activation") {
+          return hubAllowed
+            ? { kind: "allowed", grant: { ...grant, expiresAt: Date.now() + 4_000 } }
+            : { kind: "revoked" };
+        }
         if (grant.principalId === "scheduler") {
           if (!schedulingAllowed) {
             schedulerRevoked = true;
@@ -752,6 +766,95 @@ it("imports and rewinds an OMP history through the public SDK", async () => {
   await reconnected.scheduleDelete({ id: blockedId });
   await reconnected.scheduleDelete({ id: scheduled.schedule.id });
   expect(await readdir(path.dirname(scheduleFile))).toEqual([]);
+
+  const hubSockets = new WebSocketServer({ noServer: true });
+  const enrollment = Promise.withResolvers<{ serverId: string; permissions: string[] }>();
+  const hubHttp = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/api/daemons/enroll" ||
+        req.headers.authorization !== "Bearer hub-fixture") {
+      res.writeHead(404).end();
+      return;
+    }
+    const body = [];
+    for await (const chunk of req) body.push(chunk);
+    const { daemonId, serverId, permissions } = JSON.parse(Buffer.concat(body).toString());
+    enrollment.resolve({ serverId, permissions });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      daemonId, permissions, webSocketUrl: `ws://${req.headers.host}/hub`,
+    }));
+  });
+  let legacy = false;
+  hubSockets.on("headers", (headers) => {
+    if (!legacy) headers.push("x-paseo-session-protocol: 1");
+  });
+  hubHttp.on("upgrade", (request, socket, head) =>
+    hubSockets.handleUpgrade(request, socket, head, (peer) => hubSockets.emit("connection", peer)),
+  );
+  cleanups.push(() => new Promise<void>((resolve) => {
+    for (const peer of hubSockets.clients) peer.terminate();
+    hubSockets.close();
+    hubHttp.close(() => resolve());
+  }));
+  const hubPeer = Promise.withResolvers<WebSocket>();
+  const legacyPeer = Promise.withResolvers<WebSocket>();
+  const hubMessages: Array<Record<string, unknown>> = [];
+  hubSockets.on("connection", (peer: WebSocket) => {
+    peer.on("message", (raw) => {
+      const wire = JSON.parse(raw.toString());
+      if (wire.type === "session") hubMessages.push(wire.message);
+    });
+    if (legacy) {
+      legacyPeer.resolve(peer);
+      return;
+    }
+    peer.send(JSON.stringify({ type: "hello", clientId: "hub-fixture", clientType: "hub", protocolVersion: 1 }));
+    hubPeer.resolve(peer);
+  });
+  hubHttp.listen(0, "127.0.0.1");
+  await once(hubHttp, "listening");
+  const hubAddress = hubHttp.address();
+  if (!hubAddress || typeof hubAddress === "string") throw new Error("Missing Hub fixture address");
+  await expect.poll(async () => {
+    try { return (await reconnected.getHubStatus()).status.state; } catch { return "starting"; }
+  }).toBe("not_connected");
+  await reconnected.connectHub(`http://127.0.0.1:${hubAddress.port}`, "hub-fixture", ["hub.execute"]);
+  expect(await enrollment.promise).toEqual({ serverId: "srv_owner", permissions: ["hub.execute"] });
+  const hub = await hubPeer.promise;
+  await expect.poll(() => hubMessages.find((message) => message.type === "status")).toMatchObject({
+    payload: { status: "server_info", serverId: "srv_owner", permissions: ["hub.execute"], features: { hubAgentRpc: true } },
+  });
+  await reconnected.close();
+  const promptLog = path.join(cwd, "prompts");
+  const promptsBeforeHub = await readFile(promptLog, "utf8");
+  hub.send(JSON.stringify({ type: "session", message: {
+    type: "send_agent_message_request", requestId: "hub-prompt", messageId: "hub-prompt",
+    agentId: imported.id, text: "Run from Hub with the owner client offline",
+  } }));
+  await expect.poll(() => hubMessages.find((message) => message.type === "send_agent_message_response"))
+    .toMatchObject({ payload: { requestId: "hub-prompt", error: null } });
+  await expect.poll(() => readFile(promptLog, "utf8")).toBe(promptsBeforeHub + "prompt\n");
+  expect((await other.fetchAgents({})).entries).toEqual([]);
+  const relationship = path.join(cwd, "hub-relationship.json");
+  expect(JSON.parse(await readFile(relationship, "utf8")).state).toBe("active");
+  legacy = true;
+  hub.close();
+  const oldHub = await legacyPeer.promise;
+  await expect.poll(() => hubMessages.filter((message) => message.type === "status").length).toBe(2);
+  oldHub.send(JSON.stringify({ type: "session", message: {
+    type: "hub.execution.agent.create.request", requestId: "legacy-creation", executionId: "fixture-execution",
+    cwd, provider: "omp", model: "fixture/test", prompt: "Run from an older Hub",
+  } }));
+  await expect.poll(() => hubMessages.find((message) => message.type === "hub.execution.agent.create.response"))
+    .toMatchObject({ payload: { requestId: "legacy-creation", success: true, error: null } });
+  await expect.poll(() => readFile(promptLog, "utf8")).toBe(promptsBeforeHub + "prompt\nprompt\n");
+  const hubClosed = once(oldHub, "close");
+  hubAllowed = false;
+  await hubClosed;
+  expect(JSON.parse(await readFile(relationship, "utf8")).state).toBe("active");
+  const afterHub = openClient(central.port, "owner.paseo.test", "owner");
+  await afterHub.connect();
+  expect((await afterHub.fetchAgent(imported.id))?.agent?.id).toBe(imported.id);
 }, 60_000);
 
 it("uses the unchanged SDK against two mTLS residents and isolated native and download paths", async () => {

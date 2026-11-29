@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
 import { NATIVE_VOICE_HEADER, VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
+import { HUB_EVENT_TYPES, HUB_HEADER, HUB_OPERATION_KINDS, HUB_VERSION } from "./remote-hub-protocol.js";
 import { createWorkerTlsAgent, type WorkerTlsClientOptions } from "./worker-tls.js";
 import { WebSocket } from "ws";
 import { sameWorkerBinding, type ActiveWorkerTarget } from "./leases.js";
@@ -63,6 +64,11 @@ export class WorkerConnection {
   private nativeVoice = false;
   private push = false;
   private browser = false;
+  private hub = false;
+
+  get supportsHub() {
+    return this.hub;
+  }
 
   get supportsBrowser() {
     return this.browser;
@@ -127,6 +133,7 @@ export class WorkerConnection {
         [NATIVE_VOICE_HEADER]: VOICE_VERSION,
         [PUSH_HEADER]: PUSH_VERSION,
         [BROWSER_HEADER]: BROWSER_VERSION,
+        [HUB_HEADER]: HUB_VERSION,
       },
       followRedirects: false,
       handshakeTimeout: 5_000,
@@ -167,6 +174,7 @@ export class WorkerConnection {
           this.nativeVoice = message.nativeVoice === true;
           this.push = message.push === true;
           this.browser = message.browser === true;
+          this.hub = message.hub === true;
           bound = true;
           clearTimeout(timer);
           resolve();
@@ -174,6 +182,7 @@ export class WorkerConnection {
         }
         if (message.kind === "bound") return this.close();
         if (message.kind === "event") {
+          if (!this.hub && HUB_EVENT_TYPES.has(message.event.type)) return this.close();
           this.onEvent(message.event);
           return;
         }
@@ -202,6 +211,9 @@ export class WorkerConnection {
   ): Promise<WorkerResult<K>> {
     await this.ready();
     const request: WorkerOperation = operation;
+    if (HUB_OPERATION_KINDS.has(operation.kind) && !this.hub) {
+      throw new WorkerOperationError("worker_hub_unsupported");
+    }
     if (VOICE_OPERATION_KINDS.has(operation.kind) && !this.voice) {
       throw new WorkerOperationError("worker_voice_unsupported");
     }

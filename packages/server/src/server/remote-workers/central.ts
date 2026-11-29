@@ -83,8 +83,15 @@ import { createCentralBrowserTools } from "./remote-browser-tools.js";
 import type { RemoteBrowserEvent, RemoteBrowserResult } from "./remote-browser-protocol.js";
 import { createBrowserToolCatalogFactory } from "./remote-browser-catalog.js";
 import { createCentralSchedules } from "./central-schedules.js";
-import { startScheduledWorkers } from "./scheduled-workers.js";
+import { startBackgroundWorkers } from "./scheduled-workers.js";
 import { ScheduleSession } from "../session/schedule/schedule-session.js";
+import {
+  createCentralHub,
+  createCentralHubExecutions,
+  type CentralSessionSocket,
+  type HubSessionAdmission,
+} from "./central-hub.js";
+import { isHubManagementRequest } from "./remote-hub-protocol.js";
 type HostSettingsEvent = Extract<SessionOutboundMessage, { type: "status" }>;
 
 export interface CentralOptions {
@@ -113,6 +120,7 @@ type WorkerScope = Awaited<ReturnType<typeof openCentralAgents>> & {
   notifications: ReturnType<typeof createCentralNotifications>;
   browserBroker: BrowserToolsBroker;
   schedules?: ReturnType<typeof createCentralSchedules>;
+  hub: ReturnType<typeof createCentralHub>;
 };
 const connectionLostEvent = Symbol("connection lost");
 type TimelineSubscriptions = Map<string, ReadonlySet<string>>;
@@ -183,8 +191,12 @@ export async function startRemoteCentral(options: CentralOptions) {
     const scripts = createRemoteScripts(connection);
     const setupObservation = new WorkspaceSetupObservation();
     const voice = createCentralVoice(connection, options.logger);
+    const hub = createCentralHub(connection, (socket, admission) =>
+      accept(socket, admission.lease.grant.hostname, undefined, admission), options.logger);
     const browserBroker = new BrowserToolsBroker({});
     connection.setEventHandler((event) => {
+      if (event.type === "hubOpened" || event.type === "hubMessage" ||
+          event.type === "hubPermissions" || event.type === "hubClosed") return hub.deliver(event);
       if ("processId" in event) providers.onEvent(event);
       else if (event.type === "plugin") plugins.onEvent(event);
       else if (event.type === "fileVersion") fileObserver.deliver(event);
@@ -402,6 +414,7 @@ export async function startRemoteCentral(options: CentralOptions) {
         notifications,
         directory: workerDirectory,
         schedules,
+        hub,
       });
     });
     scopeByTarget.set(execution, scope);
@@ -477,7 +490,12 @@ export async function startRemoteCentral(options: CentralOptions) {
     return json(response, 404, { error: "Route unavailable" });
   }
 
-  function accept(socket: WebSocket, request: IncomingMessage, hostname: string): void {
+  function accept(
+    socket: CentralSessionSocket,
+    hostname: string,
+    request?: IncomingMessage,
+    hub?: HubSessionAdmission,
+  ): void {
     let starts = false;
     let cleanup = () => {};
     const timer = setTimeout(() => socket.close(4008, "Hello timeout"), 10_000);
@@ -487,8 +505,8 @@ export async function startRemoteCentral(options: CentralOptions) {
       cleanup();
     });
     const token =
-      extractHttpBearerToken(request.headers.authorization) ??
-      extractWsBearerToken(extractWsBearerProtocol(request.headers["sec-websocket-protocol"]));
+      extractHttpBearerToken(request?.headers.authorization) ??
+      extractWsBearerToken(extractWsBearerProtocol(request?.headers["sec-websocket-protocol"]));
     function send(message: WSOutboundMessage): void {
       if (socket.readyState !== WebSocket.OPEN) return;
       const wire = JSON.stringify(message);
@@ -567,9 +585,13 @@ export async function startRemoteCentral(options: CentralOptions) {
     }
 
     async function hello(message: WSHelloMessage): Promise<void> {
-      const lease = await admitHello(message);
+      if (hub && (message.protocolVersion !== 1 || message.clientType !== "hub")) {
+        socket.close(4003, "Incompatible Hub session");
+        return;
+      }
+      const lease = hub?.lease ?? await admitHello(message);
       if (!lease) return;
-      const granted = lease.grant.scope === "owner" ? OWNER_PERMISSIONS : lease.grant.scope;
+      const granted = hub?.permissions ?? (lease.grant.scope === "owner" ? OWNER_PERMISSIONS : lease.grant.scope);
       const requested = message.sessionPermissions;
       const authorization = new SessionAuthorization(
         requested === undefined
@@ -587,6 +609,13 @@ export async function startRemoteCentral(options: CentralOptions) {
               preview.issue(lease, scope.connection.signal, workspaceId, scriptName))
           : outbound);
       };
+      const hubExecutions = hub && createCentralHubExecutions({
+        daemonId: hub.daemonId,
+        agents: scope,
+        directory: scope.directory,
+        send: sendAuthorized,
+        logger: options.logger,
+      });
       const dictationEnabled =
         scope.connection.supportsDictation && authorization.allowsPermission("workspace.write");
       let dictationSource: string | undefined;
@@ -622,8 +651,8 @@ export async function startRemoteCentral(options: CentralOptions) {
         sendBinary,
         setUploadPaused(paused) {
           if (socket.readyState !== WebSocket.OPEN) return;
-          if (paused) socket.pause();
-          else socket.resume();
+          if (paused) socket.pause?.();
+          else socket.resume?.();
         },
       });
       const terminalSession = createRemoteTerminalSession({
@@ -686,6 +715,13 @@ export async function startRemoteCentral(options: CentralOptions) {
       };
       const subscriptions: TimelineSubscriptions = new Map();
       const eventSubscriptions = new Map<string, Set<string>>();
+      function refreshHubObservation() {
+        if (!hubExecutions) return;
+        const legacy = message.capabilities?.[CLIENT_CAPS.explicitEventSubscriptions] !== true;
+        hubExecutions.controller.setObserving(authorization.allowsPermission("hub.execute") &&
+          (legacy || [...eventSubscriptions.values()].some((events) =>
+            events.has("hub.execution.agent.update") || events.has("hub.execution.agent.stream"))));
+      }
       const notificationSubscriptions = new Set<string>();
       const notificationSession = scope.notifications.attach({
         authorization,
@@ -939,6 +975,9 @@ export async function startRemoteCentral(options: CentralOptions) {
       cleanup = () => {
         sessionClosed = true;
         socketLifetime.abort();
+        void hubExecutions?.close().catch((err) =>
+          options.logger.warn({ err }, "Worker Hub execution cleanup failed"),
+        );
         for (const stop of creationSubscriptions.values()) stop();
         creationSubscriptions.clear();
         directory.close();
@@ -1071,6 +1110,7 @@ export async function startRemoteCentral(options: CentralOptions) {
         plugin: message.capabilities?.[CLIENT_CAPS.pluginTimelineItems] === true,
       };
       const handleOperation = async (operation: SessionInboundMessage) => {
+        if (sessionClosed || lease.signal.aborted || lease.grant.expiresAt <= Date.now()) return;
         if (!authorization.allowsInbound(operation)) {
           if ("requestId" in operation && typeof operation.requestId === "string")
             sendSession({
@@ -1082,6 +1122,20 @@ export async function startRemoteCentral(options: CentralOptions) {
               },
             });
           return;
+        }
+        if (isHubManagementRequest(operation)) {
+          if (hub || !scope.connection.supportsHub) throw new WorkerOperationError("worker_hub_unsupported");
+          return sendAuthorized(await scope.hub.manage(operation));
+        }
+        if (hubExecutions) {
+          switch (operation.type) {
+            case "hub.execution.agent.create.request":
+              return hubExecutions.controller.createAgent(operation);
+            case "hub.execution.agent.validate.request":
+              return hubExecutions.controller.validateAgent(operation);
+            case "hub.execution.control.request":
+              return hubExecutions.controller.controlExecution(operation);
+          }
         }
         const schedule = scheduleSession?.dispatch(operation);
         if (schedule) return schedule;
@@ -1131,6 +1185,7 @@ export async function startRemoteCentral(options: CentralOptions) {
         if (operation.type === "subscription.release.request") {
           subscriptions.delete(operation.subscriptionId);
           eventSubscriptions.delete(operation.subscriptionId);
+          refreshHubObservation();
           notificationSubscriptions.delete(operation.subscriptionId);
           directory.release(operation.subscriptionId);
           await labelsDelivery.request(socket, operation, () => labelsDelivery.release(operation.subscriptionId));
@@ -1151,6 +1206,7 @@ export async function startRemoteCentral(options: CentralOptions) {
             throw new WorkerOperationError("worker_subscription_limit");
           const subscriptionId = randomUUID();
           eventSubscriptions.set(subscriptionId, new Set(operation.events));
+          refreshHubObservation();
           if (operation.notifications) notificationSubscriptions.add(subscriptionId);
           sendAuthorized({
             type: "session.events.set_subscription.response",
@@ -1247,6 +1303,11 @@ export async function startRemoteCentral(options: CentralOptions) {
         );
       };
       handle = async (operation) => {
+        if (hub) {
+          return runOperation(lease.execution, () =>
+            scope.connection.withScheduleDispatch(lease.signal, () => handleOperation(operation)),
+          );
+        }
         if (
           operation.type !== "restart_server_request" ||
           !authorization.allowsInbound(operation)
@@ -1330,6 +1391,10 @@ export async function startRemoteCentral(options: CentralOptions) {
           permissions: authorization.listPermissions(),
           features: {
             agentRequestReceipts: true,
+            ...(scope.connection.supportsHub && options.authority.admitHub && {
+              hubAgentRpc: true,
+              hubRelationship: true,
+            }),
             workspaceRequestReceipts: true,
             creationLifecycle: true,
             agentMessageProvenance: true,
@@ -1407,10 +1472,17 @@ export async function startRemoteCentral(options: CentralOptions) {
       if (!socketLifetime.signal.aborted) {
         sendServerInfo();
         serverInfoSent = true;
+        refreshHubObservation();
         if (authorization.allowsPermission("workspace.write")) {
           await browserSession.registerLegacy(socket, message.capabilities?.browser_host);
         }
       }
+    }
+    if (hub?.sessionProtocol === "legacy") {
+      starts = true;
+      void hello({
+        type: "hello", clientId: `hub:${hub.daemonId}`, clientType: "hub", protocolVersion: 1,
+      }).catch(() => socket.close(1013, "Worker unavailable"));
     }
   }
 
@@ -1439,7 +1511,7 @@ export async function startRemoteCentral(options: CentralOptions) {
       return void socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     }
     upgrades.handleUpgrade(request, socket, head, (connected) =>
-      accept(connected, request, hostname),
+      accept(connected, hostname, request),
     );
   });
   await new Promise<void>((resolve, reject) => {
@@ -1452,15 +1524,16 @@ export async function startRemoteCentral(options: CentralOptions) {
   server.on("error", (error) =>
     options.logger.error({ err: error }, "Remote Central listener failed"),
   );
-  const stopScheduledWorkers = startScheduledWorkers({
+  const stopBackgroundWorkers = startBackgroundWorkers({
     authority: options.authority,
     leases,
     logger: options.logger,
-    async start(target, authorization) {
-      const scope = await scopeFor(target);
+    async activate(lease, purpose, authorization) {
+      const scope = await scopeFor(lease.execution);
       const signal = AbortSignal.any([authorization, scope.connection.signal]);
       signal.throwIfAborted();
-      await scope.schedules?.start(signal);
+      if (purpose === "schedule") await scope.schedules?.start(signal);
+      else if (scope.connection.supportsHub) await scope.hub.start(lease, signal);
       return scope.connection.signal;
     },
   });
@@ -1498,7 +1571,7 @@ export async function startRemoteCentral(options: CentralOptions) {
     },
     async close() {
       closing = true;
-      stopScheduledWorkers();
+      stopBackgroundWorkers();
       const opened = [...scopeByTarget.values()];
       for (const client of upgrades.clients) client.terminate();
       leases.close();

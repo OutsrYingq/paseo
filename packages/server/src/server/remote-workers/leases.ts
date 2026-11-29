@@ -44,6 +44,7 @@ export interface WorkerAuthority {
   ): Promise<WorkerAdmission>;
   listScheduleHosts?(signal: AbortSignal): Promise<string[]>;
   admitSchedule?(hostname: string, signal: AbortSignal): Promise<WorkerAdmission>;
+  admitHub?(hostname: string, signal: AbortSignal): Promise<WorkerAdmission>;
   renew(
     grant: WorkerGrant,
     signal: AbortSignal,
@@ -169,6 +170,20 @@ export class WorkerLeases {
       if (!result) return { kind: "unavailable" };
       if (result.kind === "allowed" &&
           (result.grant.scope === "owner" || !result.grant.scope.includes("automation.manage"))) {
+        return { kind: "unauthorized" };
+      }
+      return result;
+    });
+  }
+
+  admitHub(hostname: string) {
+    return this.enqueueAdmission(hostname, async (signal) => {
+      const result = await this.authority.admitHub?.(hostname, signal);
+      if (!result) return { kind: "unavailable" };
+      if (result.kind === "allowed" &&
+          (result.grant.scope === "owner" ||
+            result.grant.scope.length !== 1 ||
+            result.grant.scope[0] !== "hub.execute")) {
         return { kind: "unauthorized" };
       }
       return result;

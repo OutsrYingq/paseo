@@ -37,6 +37,7 @@ import { WorkerBindingSchema, sameWorkerBinding, type WorkerBinding } from "./le
 import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
 import { NATIVE_VOICE_HEADER, VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
+import { HUB_EVENT_TYPES, HUB_HEADER, HUB_OPERATION_KINDS, HUB_VERSION } from "./remote-hub-protocol.js";
 import { readResidentPreview, type ResidentScriptPreview } from "./resident-preview.js";
 import { SCRIPT_PREVIEW_HEADER } from "./script-preview-proxy.js";
 
@@ -50,6 +51,7 @@ export interface ResidentRuntime {
   nativeVoice?: true;
   push?: true;
   browser?: true;
+  hub?: true;
   preview?: ResidentScriptPreview;
   close(): Promise<void>;
 }
@@ -159,6 +161,7 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
         request.headers[NATIVE_VOICE_HEADER] === VOICE_VERSION,
         request.headers[PUSH_HEADER] === PUSH_VERSION,
         request.headers[BROWSER_HEADER] === BROWSER_VERSION,
+        request.headers[HUB_HEADER] === HUB_VERSION,
       )
         .catch((error: unknown) => {
           // Stay fenced until the host stops this resident, even if no client is connected.
@@ -228,6 +231,7 @@ async function handleChannel(
   negotiateNativeVoice: boolean,
   negotiatePush: boolean,
   negotiateBrowser: boolean,
+  negotiateHub: boolean,
 ): Promise<void> {
   const lifetime = new AbortController();
   const inflight = new Map<string, Promise<void>>();
@@ -276,6 +280,7 @@ async function handleChannel(
           if (!admitted) return;
           if (event.type === "plugin" && event.event.type === "pluginNotification" && !(negotiatePush && admitted.push)) return;
           if (event.type === "browserAction" && !(negotiateBrowser && admitted.browser)) return;
+          if (HUB_EVENT_TYPES.has(event.type) && !(negotiateHub && admitted.hub)) return;
           send({ kind: "event", event });
         },
         lifetime.signal,
@@ -300,6 +305,7 @@ async function handleChannel(
             ...(negotiateVoice && negotiateNativeVoice && opened.nativeVoice ? { nativeVoice: true } : {}),
             ...(negotiatePush && opened.push ? { push: true } : {}),
             ...(negotiateBrowser && opened.browser ? { browser: true } : {}),
+            ...(negotiateHub && opened.hub ? { hub: true } : {}),
           });
         },
         () => socket.terminate(),
@@ -328,6 +334,10 @@ async function handleChannel(
     }
     if (BROWSER_OPERATION_KINDS.has(operation.kind) && !(negotiateBrowser && admitted.browser)) {
       send({ kind: "error", id, code: "worker_browser_unsupported" });
+      return;
+    }
+    if (HUB_OPERATION_KINDS.has(operation.kind) && !(negotiateHub && admitted.hub)) {
+      send({ kind: "error", id, code: "worker_hub_unsupported" });
       return;
     }
     if (reset && operation.kind !== "voiceAgentResult") {

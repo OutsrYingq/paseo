@@ -696,6 +696,15 @@ export function createCentralDirectory(
     input: { cwd: string; firstAgentContext: NonNullable<WorkspaceCreateRequest["firstAgentContext"]> },
     isolation: "local" | "worktree",
   ) {
+    return createAutomationWorkspace(input, isolation === "worktree"
+      ? { kind: "worktree", action: "branch-off" }
+      : { kind: "directory", path: input.cwd });
+  }
+
+  async function createAutomationWorkspace(
+    input: { cwd: string; firstAgentContext: NonNullable<WorkspaceCreateRequest["firstAgentContext"]> },
+    source: WorkspaceCreateRequest["source"],
+  ) {
     const registration = await connection.call({ kind: "inspectProject", cwd: input.cwd });
     if (!registration) throw new WorkerOperationError("directory_not_found");
     connection.assertScheduleDispatchAuthorized();
@@ -705,9 +714,7 @@ export function createCentralDirectory(
       type: "workspace.create.request",
       requestId: workspaceId,
       firstAgentContext: input.firstAgentContext,
-      source: isolation === "worktree"
-        ? { kind: "worktree", cwd: input.cwd, projectId: project.projectId, action: "branch-off" }
-        : { kind: "directory", path: input.cwd, projectId: project.projectId },
+      source: { ...source, projectId: project.projectId },
     });
     return (await prepared.provision(workspaceId)).record;
   }
@@ -720,6 +727,7 @@ export function createCentralDirectory(
     projectForWorkspace,
     prepareWorkspace,
     createScheduleWorkspace,
+    createAutomationWorkspace,
     updateCheckoutBranch,
     workspaceRegistry,
     workspaceLabels,

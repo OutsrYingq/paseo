@@ -72,6 +72,7 @@ import { openResidentBrowser } from "./resident-browser.js";
 import { ProviderOverrideSchema } from "../agent/provider-launch-config.js";
 import { createSpeechSettingsOwner } from "../speech/speech-settings.js";
 import { executeResidentSpeechModels } from "./remote-speech-models.js";
+import { openResidentHub } from "./resident-hub.js";
 
 interface OwnedProcess {
   child: ChildProcessWithoutNullStreams;
@@ -200,6 +201,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
     binding: WorkerBinding,
   ): Promise<ResidentRuntime> {
     if (stopped) return Promise.reject(new Error("worker_runtime_stopped"));
+    const hub = openResidentHub({ paseoHome: options.paseoHome, serverId: binding.serverId, logger, signal, publish });
     const ompImport = createResidentOmpImport(() =>
       resolveOmpSessionsDir({ runtimeSettings: providers.omp }),
     );
@@ -528,10 +530,17 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       nativeVoice: true,
       push: true,
       browser: true,
+      hub: true,
       async execute(operation) {
         signal.throwIfAborted();
         if ("processId" in operation) return executeProcess(operation);
         switch (operation.kind) {
+          case "hubStart":
+          case "hubStop":
+          case "hubManage":
+          case "hubSend":
+          case "hubClose":
+            return hub.execute(operation);
           case "plugin":
             return executePlugin(operation);
           case "hostSettingsReload":
@@ -714,6 +723,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
         }
       },
       async restartRuntime(keepTerminals) {
+        await hub.close();
         dictation.close();
         browser.close();
         await voice.close();
@@ -727,6 +737,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
         hostSettings = makeHostSettings();
       },
       async close() {
+        await hub.close();
         dictation.close();
         browser.close();
         await voice.close();
