@@ -242,6 +242,7 @@ export async function startRemoteCentral(options: CentralOptions) {
             return connection.call({ kind: "browserBind", agentId, provider });
           },
           paseoToolCatalogFactory: createBrowserToolCatalogFactory({
+            voice,
             readPolicy: () => connection.supportsBrowser
               ? connection.call({ kind: "browserPolicy", provider: "omp" })
               : Promise.resolve({ enabled: false }),

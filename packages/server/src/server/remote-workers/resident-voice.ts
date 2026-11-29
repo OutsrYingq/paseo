@@ -23,7 +23,8 @@ type VoiceSource = {
   voice: VoiceSession;
   transition: Promise<void>;
   closing?: Promise<void>;
-  speak?: { mcp: VoiceMcpBinding; lifetime: AbortController };
+  speak?: { mcp: VoiceMcpBinding; lifetime: AbortController; handler: VoiceSpeakHandler };
+  nativePlayback?: { id: string; cancel: AbortController };
 };
 
 export function openResidentVoice(
@@ -114,7 +115,7 @@ export function openResidentVoice(
                 : lifetime.signal,
             });
           };
-          source.speak = { lifetime, mcp: mcp.register(boundAgentId, scoped) };
+          source.speak = { lifetime, handler: scoped, mcp: mcp.register(boundAgentId, scoped) };
         },
         unregisterVoiceSpeakHandler() {
           revokeSpeak(source);
@@ -228,6 +229,30 @@ export function openResidentVoice(
       }
       const { source: sourceId } = operation;
       let source = sources.get(sourceId);
+      if (operation.kind === "voiceSpeak" || operation.kind === "voiceSpeakCancel") {
+        if (operation.kind === "voiceSpeakCancel") {
+          if (source?.agentId === operation.agentId && source.nativePlayback?.id === operation.id) {
+            source.nativePlayback.cancel.abort();
+          }
+          return null;
+        }
+        if (!source || source.agentId !== operation.agentId || source.closing || !source.speak) {
+          throw new WorkerOperationError("worker_voice_speak_unavailable");
+        }
+        if (source.nativePlayback) throw new WorkerOperationError("worker_voice_speak_busy");
+        const cancel = new AbortController();
+        source.nativePlayback = { id: operation.id, cancel };
+        try {
+          await source.speak.handler({
+            callerAgentId: source.agentId,
+            text: operation.text,
+            signal: cancel.signal,
+          });
+        } finally {
+          source.nativePlayback = undefined;
+        }
+        return null;
+      }
       const { message } = operation;
       if (message.type === "set_voice_mode") {
         if (!source && message.enabled) {

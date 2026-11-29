@@ -142,6 +142,22 @@ test("scoped MCP speak streams audio and waits for the owning source to acknowle
     const result = await playback;
     expect(result.status).toBe(200);
     expect(result.data).toContain('"structuredContent":{"ok":true}');
+
+    const target = { source, agentId, id: randomUUID() };
+    await expect(voice.execute({
+      kind: "voiceSpeak", ...target, agentId: randomUUID(), text: "Wrong agent",
+    })).rejects.toThrow("worker_voice_speak_unavailable");
+    const nativeFinished = vi.fn();
+    const nativePlayback = voice.execute({
+      kind: "voiceSpeak", ...target, text: "Native playback",
+    }).then(nativeFinished);
+    await vi.waitFor(() => expect(audio()).toHaveLength(2));
+    const nativeAck = { type: "audio_played" as const, id: audio()[1].id };
+    await voice.execute({ kind: "voiceInput", source: randomUUID(), message: nativeAck });
+    expect(nativeFinished).not.toHaveBeenCalled();
+    await voice.execute({ kind: "voiceInput", source, message: nativeAck });
+    await nativePlayback;
+    expect(nativeFinished).toHaveBeenCalledWith(null);
     await voice.execute({ kind: "voiceClose", source });
     expect(restored).toBe(true);
     expect((await call(`Bearer ${token}`)).status).toBe(401);

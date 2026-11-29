@@ -13,6 +13,7 @@ import {
 
 export const VOICE_HEADER = "x-paseo-voice";
 export const VOICE_VERSION = "1";
+export const NATIVE_VOICE_HEADER = "x-paseo-native-voice";
 
 export const VoiceInputSchema = z.discriminatedUnion("type", [
   SetVoiceModeMessageSchema,
@@ -64,6 +65,13 @@ export const RemoteVoiceOperations = [
     id: z.uuid(),
     result: VoiceAgentResultSchema,
   }),
+  // The result completes only after the source acknowledges playback.
+  z.strictObject({
+    kind: z.literal("voiceSpeak"),
+    ...agentTarget,
+    text: z.string().trim().min(1).max(4000),
+  }),
+  z.strictObject({ kind: z.literal("voiceSpeakCancel"), ...agentTarget }),
 ] as const;
 export type RemoteVoiceOperation = z.infer<(typeof RemoteVoiceOperations)[number]>;
 
@@ -83,6 +91,8 @@ export const remoteVoiceResults = {
   voiceInput: z.null(),
   voiceClose: z.null(),
   voiceAgentResult: z.null(),
+  voiceSpeak: z.null(),
+  voiceSpeakCancel: z.null(),
 };
 
 export const VOICE_OPERATION_KINDS = new Set<string>(Object.keys(remoteVoiceResults));

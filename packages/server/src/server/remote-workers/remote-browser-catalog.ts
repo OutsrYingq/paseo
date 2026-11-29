@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { isPaseoToolEnabled } from "../agent/paseo-tool-policy.js";
 import { PaseoToolInputError, type PaseoToolCatalogFactory, type PaseoToolDefinition } from "../agent/tools/types.js";
 import { visitRemoteBrowserTools } from "./remote-browser-tools.js";
@@ -12,10 +13,27 @@ interface BrowserPolicy {
 export function createBrowserToolCatalogFactory(options: {
   readPolicy(): Promise<BrowserPolicy>;
   execute(agentId: string, tool: string, input: unknown): Promise<RemoteBrowserResult>;
+  voice: {
+    canSpeak(agentId: string): boolean;
+    speak(agentId: string, text: string, signal?: AbortSignal): Promise<void>;
+  };
 }): PaseoToolCatalogFactory {
   return async ({ callerAgentId }) => {
     const tools = new Map<string, PaseoToolDefinition>();
     if (callerAgentId) {
+      if (options.voice.canSpeak(callerAgentId)) {
+        const inputSchema = z.object({ text: z.string().trim().min(1).max(4000) });
+        tools.set("speak", {
+          name: "speak",
+          title: "Speak",
+          description: "Speak text to the user via daemon-managed voice output. Blocks until playback completes.",
+          inputSchema,
+          async handler(input, context) {
+            await options.voice.speak(callerAgentId, inputSchema.parse(input).text, context.signal);
+            return { content: [], structuredContent: { ok: true } };
+          },
+        });
+      }
       const policy = await options.readPolicy();
       if (policy.enabled) {
         visitRemoteBrowserTools((name, config) => {

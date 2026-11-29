@@ -16,14 +16,35 @@ export function isVoiceInput(message: SessionInboundMessage): message is VoiceIn
 
 export function createCentralVoice(connection: WorkerConnection, logger: Logger) {
   const sources = new Map<string, (event: VoiceEvent) => void>();
-  const agentOwners = new Map<string, string>();
+  const agentOwners = new Map<string, { source: string; speaking: boolean }>();
 
   return {
+    canSpeak(agentId: string) {
+      return connection.supportsNativeVoice && agentOwners.get(agentId)?.speaking === true;
+    },
+    async speak(agentId: string, text: string, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const owner = agentOwners.get(agentId);
+      if (!owner?.speaking) throw new Error("Voice source is closed");
+      const target = { source: owner.source, agentId, id: randomUUID() };
+      const cancel = () => {
+        void connection.call({ kind: "voiceSpeakCancel", ...target }).catch((err) =>
+          logger.debug({ err }, "Could not cancel voice playback"),
+        );
+      };
+      try {
+        const result = connection.call({ kind: "voiceSpeak", ...target, text });
+        signal?.addEventListener("abort", cancel, { once: true });
+        await result;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+      }
+    },
     deliver(event: VoiceEvent) {
       sources.get(event.source)?.(event);
     },
     attach(agents: AgentOperations, signal: AbortSignal, emit: (message: SessionOutboundMessage) => void) {
-      let active: { source: string; agentId: string } | undefined;
+      let active: { source: string; agentId: string; speaking: boolean } | undefined;
       let closing = false;
       let modeTail = Promise.resolve();
       let modeRejected = false;
@@ -31,6 +52,7 @@ export function createCentralVoice(connection: WorkerConnection, logger: Logger)
       async function release() {
         const session = active;
         if (!session) return;
+        session.speaking = false;
         closing = true;
         try {
           if (!connection.signal.aborted) await connection.call({ kind: "voiceClose", source: session.source });
@@ -54,8 +76,10 @@ export function createCentralVoice(connection: WorkerConnection, logger: Logger)
             ((closing || signal.aborted) && !restoring)) {
             throw new Error("Voice source is closed");
           }
+          if (event.action.kind === "reload") active.speaking = !restoring;
           result = { ok: true, value: await agents.executeVoiceAction(event.agentId, event.action, restoring ? undefined : signal) };
         } catch (error) {
+          if (event.action.kind === "reload" && active?.source === event.source) active.speaking = false;
           result = { ok: false, error: error instanceof Error ? error.message : "Voice action failed" };
         }
         await connection.call({ kind: "voiceAgentResult", source: event.source, id: event.id, result });
@@ -84,8 +108,8 @@ export function createCentralVoice(connection: WorkerConnection, logger: Logger)
             signal.throwIfAborted();
             if (agentOwners.has(agentId)) throw new Error("Voice mode is already active for this agent");
             const source = randomUUID();
-            active = { source, agentId };
-            agentOwners.set(agentId, source);
+            active = { source, agentId, speaking: false };
+            agentOwners.set(agentId, active);
             sources.set(source, receive);
           }
         } else if (!active) {

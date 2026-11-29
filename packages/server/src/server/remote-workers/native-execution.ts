@@ -509,6 +509,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
       preview: scriptChannel.preview,
       dictation: true,
       voice: true,
+      nativeVoice: true,
       push: true,
       browser: true,
       async execute(operation) {
@@ -537,6 +538,8 @@ export function createNativeExecution(options: NativeExecutionOptions) {
           case "voiceInput":
           case "voiceClose":
           case "voiceAgentResult":
+          case "voiceSpeak":
+          case "voiceSpeakCancel":
             return voice.execute(operation);
           case "speechModels":
             return executeResidentSpeechModels(operation.request, getSpeech());

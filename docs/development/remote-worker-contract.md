@@ -39,7 +39,7 @@ Central authorizes public requests and binds subscriptions to their client socke
 - Chat search and the prompt index use the same timeline queries as standalone, against the admitted worker's agent history.
 - Provider subagent timelines and background work use the same handlers as standalone. Central projects updates for each authorized subscription.
 - Dictation runs the stock stream manager and configured speech provider on the resident. The execution handshake negotiates dictation separately, and the Central socket that started the recording owns its events and cleanup.
-- Voice mode uses the same worker speech service. Central binds each voice source to one agent. The resident's loopback `speak` capability is injected into the provider launch only and revoked when the source closes.
+- Voice mode uses the worker speech service. Central binds each voice source to one agent. Codex uses a launch-only loopback MCP capability. Remote OMP negotiates native `speak` support and uses its host tool channel. Both wait for audio acknowledgement from the owning client and revoke access when the source closes.
 - Agent, terminal, and plugin notifications use the standalone presence and preference rules. The worker stores its own device tokens and delivers pushes with its original `serverId`.
 - Browser tools use one broker per worker. Agent tool calls use Codex's resident MCP connection or OMP's native host tool channel. The resident stores browser tool policy, and Central rejects ambiguous workspace IDs before sending a command to Desktop.
 - Speech settings and model management run on the resident. Central receives the redacted configuration view, and operator-managed speech credentials stay on the resident.

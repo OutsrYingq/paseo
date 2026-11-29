@@ -230,6 +230,7 @@ export const ExecutionResponseSchema = z.discriminatedUnion("kind", [
     workspaceOperations: z.literal(true).optional(),
     dictation: z.literal(true).optional(),
     voice: z.literal(true).optional(),
+    nativeVoice: z.literal(true).optional(),
     push: z.literal(true).optional(),
     browser: z.literal(true).optional(),
   }),

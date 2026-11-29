@@ -32,7 +32,7 @@ import {
 } from "./execution-protocol.js";
 import { WorkerBindingSchema, sameWorkerBinding, type WorkerBinding } from "./leases.js";
 import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
-import { VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
+import { NATIVE_VOICE_HEADER, VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
 import { readResidentPreview, type ResidentScriptPreview } from "./resident-preview.js";
 import { SCRIPT_PREVIEW_HEADER } from "./script-preview-proxy.js";
@@ -43,6 +43,7 @@ export interface ResidentRuntime {
   workspaceOperations?: true;
   dictation?: true;
   voice?: true;
+  nativeVoice?: true;
   push?: true;
   browser?: true;
   preview?: ResidentScriptPreview;
@@ -150,6 +151,7 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
         request.headers[WORKSPACE_OPERATIONS_HEADER] === WORKSPACE_OPERATIONS_VERSION,
         request.headers[DICTATION_HEADER] === DICTATION_VERSION,
         request.headers[VOICE_HEADER] === VOICE_VERSION,
+        request.headers[NATIVE_VOICE_HEADER] === VOICE_VERSION,
         request.headers[PUSH_HEADER] === PUSH_VERSION,
         request.headers[BROWSER_HEADER] === BROWSER_VERSION,
       )
@@ -217,6 +219,7 @@ async function handleChannel(
   negotiateWorkspaceOperations: boolean,
   negotiateDictation: boolean,
   negotiateVoice: boolean,
+  negotiateNativeVoice: boolean,
   negotiatePush: boolean,
   negotiateBrowser: boolean,
 ): Promise<void> {
@@ -287,6 +290,7 @@ async function handleChannel(
               : {}),
             ...(negotiateDictation && opened.dictation ? { dictation: true } : {}),
             ...(negotiateVoice && opened.voice ? { voice: true } : {}),
+            ...(negotiateVoice && negotiateNativeVoice && opened.nativeVoice ? { nativeVoice: true } : {}),
             ...(negotiatePush && opened.push ? { push: true } : {}),
             ...(negotiateBrowser && opened.browser ? { browser: true } : {}),
           });
@@ -300,6 +304,11 @@ async function handleChannel(
     const { operation, id } = message;
     if (VOICE_OPERATION_KINDS.has(operation.kind) && !(negotiateVoice && admitted.voice)) {
       send({ kind: "error", id, code: "worker_voice_unsupported" });
+      return;
+    }
+    if ((operation.kind === "voiceSpeak" || operation.kind === "voiceSpeakCancel") &&
+        !(negotiateNativeVoice && admitted.nativeVoice)) {
+      send({ kind: "error", id, code: "worker_native_voice_unsupported" });
       return;
     }
     if (PUSH_OPERATION_KINDS.has(operation.kind) && !(negotiatePush && admitted.push)) {
