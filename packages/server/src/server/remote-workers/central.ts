@@ -361,9 +361,14 @@ export async function startRemoteCentral(options: CentralOptions) {
       if (event.type === "providersChanged") void refreshPlugins();
       else if (event.type === "pluginNotification") notifications.plugin(event.notification);
     });
-    const scope = opened.then(async (value) => {
-      await Promise.all([terminals.initialize(), refreshPlugins()]);
-      const workerDirectory = await directory;
+    const scope = Promise.all([
+      opened.then(async (value) => {
+        await Promise.all([terminals.initialize(), refreshPlugins()]);
+        return value;
+      }),
+      directory,
+      browser,
+    ]).then(([value, workerDirectory]) => {
       const schedules = scheduling && connection.supportsScheduleStorage
         ? createCentralSchedules({ connection, directory: workerDirectory, agents: value, logger })
         : undefined;
