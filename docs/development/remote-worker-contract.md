@@ -20,7 +20,7 @@ The history query searches and pages within the selected worker. Permission requ
 
 ## Shared session behavior
 
-Standalone and Central share command discovery, agent configuration, workspace settings, and subscription delivery. Central resolves draft command paths against the worker's home. Each worker's provider snapshot manager uses the standalone background refresh interval.
+Standalone and Central share command discovery, agent configuration, workspace settings, and subscription delivery. Central advertises provider option controls so current SDKs send creation options directly. Central resolves draft command paths against the worker's home. Each worker's provider snapshot manager uses the standalone background refresh interval.
 
 Central authorizes public requests and binds subscriptions to their client socket. Files, Git, scripts, and provider operations run through typed requests on the admitted resident connection. Update the calls, results, and events in the corresponding domain protocol together. The private connection negotiates workspace operation support before Central sends new operations or advertises their public features.
 

@@ -1320,6 +1320,7 @@ export async function startRemoteCentral(options: CentralOptions) {
             workspaceTerminals: true,
             projectList: true,
             agentThinkingUpdate: true,
+            providerOptionControls: true,
             agentForkContext: true,
             agentForkContextCursor: true,
             providerSubagents: true,
