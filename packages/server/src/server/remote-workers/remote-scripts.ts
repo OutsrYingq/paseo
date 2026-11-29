@@ -55,3 +55,51 @@ export function createRemoteScripts(connection: WorkerConnection) {
     },
   };
 }
+
+export function projectRemoteScriptPreviews(
+  message: SessionOutboundMessage,
+  issue: (workspaceId: string, scriptName: string) => string | null,
+): SessionOutboundMessage {
+  function script(workspaceId: string, value: WorkspaceScriptPayload): WorkspaceScriptPayload {
+    if (value.type !== "service" || value.lifecycle !== "running" || value.port === null) return value;
+    const url = issue(workspaceId, value.scriptName);
+    return url ? { ...value, localProxyUrl: null, publicProxyUrl: url, proxyUrl: url } : value;
+  }
+
+  function workspace<T extends { id: string; scripts?: WorkspaceScriptPayload[] }>(value: T): T {
+    return value.scripts?.length
+      ? { ...value, scripts: value.scripts.map((entry) => script(value.id, entry)) }
+      : value;
+  }
+
+  function list<T extends { workspaceId: string; scripts?: WorkspaceScriptPayload[] }>(payload: T): T {
+    return payload.scripts?.length
+      ? { ...payload, scripts: payload.scripts.map((entry) => script(payload.workspaceId, entry)) }
+      : payload;
+  }
+
+  switch (message.type) {
+    case "workspace.script.list.response":
+      return { ...message, payload: list(message.payload) };
+    case "script_status_update":
+      return { ...message, payload: list(message.payload) };
+    case "workspace.script.start.response":
+    case "workspace.script.stop.response": {
+      const { payload } = message;
+      return { ...message, payload: {
+        ...payload, script: payload.script && script(payload.workspaceId, payload.script),
+      } };
+    }
+    case "fetch_workspaces_response":
+      return { ...message, payload: { ...message.payload, entries: message.payload.entries.map(workspace) } };
+    case "workspace_update":
+      if (message.payload.kind !== "upsert") return message;
+      return { ...message, payload: { ...message.payload, workspace: workspace(message.payload.workspace) } };
+    case "open_project_response":
+      return { ...message, payload: {
+        ...message.payload, workspace: message.payload.workspace && workspace(message.payload.workspace),
+      } };
+    default:
+      return message;
+  }
+}

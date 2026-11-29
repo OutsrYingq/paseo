@@ -506,6 +506,7 @@ export function createNativeExecution(options: NativeExecutionOptions) {
 
     return Promise.resolve({
       workspaceOperations: true,
+      preview: scriptChannel.preview,
       dictation: true,
       voice: true,
       push: true,

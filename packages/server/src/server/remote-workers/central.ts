@@ -46,9 +46,10 @@ import { RemotePluginClient } from "./remote-plugins-client.js";
 import { createRemotePluginSession } from "./remote-plugin-session.js";
 import { attachWorkerPluginSocket } from "./remote-plugin-socket.js";
 import { RemoteDownloads } from "./remote-downloads.js";
+import { createCentralPreview } from "./central-preview.js";
 import { createCentralDirectory, createDirectorySubscriptions } from "./central-directory.js";
 import { describeProject } from "../project-descriptor.js";
-import { createRemoteScripts } from "./remote-scripts.js";
+import { createRemoteScripts, projectRemoteScriptPreviews } from "./remote-scripts.js";
 import { createRemoteFileTransfer } from "./remote-file-transfer.js";
 import { isWorkspaceFileMutation } from "../session/files/workspace-file-mutations.js";
 import { createCentralCheckout } from "./central-checkout.js";
@@ -87,6 +88,7 @@ export interface CentralOptions {
   authority: WorkerAuthority;
   workerTls: WorkerTlsClientOptions;
   listen: { host: string; port: number };
+  previewBaseUrl?: string;
   allowedOrigins?: ReadonlySet<string>;
   version: string;
   logger: Logger;
@@ -119,6 +121,9 @@ type Delivery = (
 ) => void;
 
 export async function startRemoteCentral(options: CentralOptions) {
+  const preview = options.previewBaseUrl === undefined
+    ? null
+    : createCentralPreview(options.previewBaseUrl, options.workerTls);
   const verifiedConnections = new WeakMap<ActiveWorkerTarget, WorkerConnection>();
   const leases = new WorkerLeases(options.authority, async (candidate) => {
     // AP's per-worker Service has one live writer. Binding verifies that the signed candidate still serves it.
@@ -565,7 +570,11 @@ export async function startRemoteCentral(options: CentralOptions) {
         return socket.close(1013, "Worker unavailable");
       clearTimeout(timer);
       const sendAuthorized = (outbound: SessionOutboundMessage) => {
-        if (!lease.signal.aborted && authorization.allowsOutbound(outbound)) sendSession(outbound);
+        if (lease.signal.aborted || !authorization.allowsOutbound(outbound)) return;
+        sendSession(preview && authorization.allowsPermission("workspace.read")
+          ? projectRemoteScriptPreviews(outbound, (workspaceId, scriptName) =>
+              preview.issue(lease, scope.connection.signal, workspaceId, scriptName))
+          : outbound);
       };
       const dictationEnabled =
         scope.connection.supportsDictation && authorization.allowsPermission("workspace.write");
@@ -1386,12 +1395,15 @@ export async function startRemoteCentral(options: CentralOptions) {
   }
 
   const server = createServer((request, response) => {
-    void http(request, response).catch(() => {
+    void Promise.resolve().then(() => {
+      if (!preview?.handle(request, { response })) return http(request, response);
+    }).catch(() => {
       if (!response.headersSent) json(response, 503, { error: "Worker unavailable" });
       else response.destroy();
     });
   });
   server.on("upgrade", (request, socket, head) => {
+    if (preview?.handle(request, { socket, head })) return;
     const hostname = workerHost(request);
     if (!hostname) return void socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
     if (

@@ -1,4 +1,5 @@
 import { createServer, type ServerOptions } from "node:https";
+import type { IncomingMessage } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { TLSSocket } from "node:tls";
@@ -33,6 +34,8 @@ import { WorkerBindingSchema, sameWorkerBinding, type WorkerBinding } from "./le
 import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
 import { VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
+import { readResidentPreview, type ResidentScriptPreview } from "./resident-preview.js";
+import { SCRIPT_PREVIEW_HEADER } from "./script-preview-proxy.js";
 
 export interface ResidentRuntime {
   execute(operation: Exclude<WorkerOperation, { kind: "restartRuntime" }>): Promise<unknown>;
@@ -42,6 +45,7 @@ export interface ResidentRuntime {
   voice?: true;
   push?: true;
   browser?: true;
+  preview?: ResidentScriptPreview;
   close(): Promise<void>;
 }
 
@@ -63,10 +67,29 @@ export interface ResidentExecutionOptions {
 export async function startResidentExecution(options: ResidentExecutionOptions) {
   const ownBinding = WorkerBindingSchema.parse(options.binding);
   const { paseoHome } = options;
+  let preview: ResidentScriptPreview | undefined;
+  let executionPeer: string | undefined;
+  function centralFingerprint(request: IncomingMessage): string | undefined {
+    if (!(request.socket instanceof TLSSocket) || !request.socket.authorized) return;
+    const fingerprint = request.socket.getPeerCertificate().fingerprint256;
+    if (fingerprint && options.authorizeCentral(fingerprint, ownBinding)) return fingerprint;
+  }
+  function previewTarget(request: IncomingMessage) {
+    if (!preview || !executionPeer || centralFingerprint(request) !== executionPeer) return null;
+    return readResidentPreview(request, ownBinding);
+  }
   const server = createServer(
     { ...options.tls, requestCert: true, rejectUnauthorized: true },
-    (_req, res) => {
-      res.writeHead(404).end();
+    (request, response) => {
+      const target = previewTarget(request);
+      if (!preview || !target) {
+        response.writeHead(404).end();
+        return;
+      }
+      void preview(target, request, { response }).catch(() => {
+        if (!response.headersSent) response.writeHead(502).end();
+        else response.destroy();
+      });
     },
   );
   const upgrades = new WebSocketServer({
@@ -82,6 +105,7 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
   function stopListening() {
     if (!listeningStopped) {
       shutdown.abort();
+      preview = undefined;
       socket?.terminate();
       listeningStopped = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
@@ -89,9 +113,17 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
     return listeningStopped;
   }
   server.on("upgrade", (request, stream, head) => {
-    const peer = request.socket instanceof TLSSocket ? request.socket : undefined;
-    const fingerprint = peer?.getPeerCertificate().fingerprint256;
-    if (!peer?.authorized || !fingerprint || !options.authorizeCentral(fingerprint, ownBinding)) {
+    if (request.headers[SCRIPT_PREVIEW_HEADER] !== undefined) {
+      const target = previewTarget(request);
+      if (!preview || !target) {
+        stream.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      void preview(target, request, { socket: stream, head }).catch(() => stream.destroy());
+      return;
+    }
+    const fingerprint = centralFingerprint(request);
+    if (!fingerprint) {
       stream.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -108,10 +140,12 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
     }
     upgrades.handleUpgrade(request, stream, head, (connected) => {
       socket = connected;
+      executionPeer = fingerprint;
       active = handleChannel(
         connected,
         ownBinding,
         options,
+        (handler) => { preview = handler; },
         request.headers[EXECUTION_FEATURES_HEADER] === RUNTIME_RESTART_FEATURE,
         request.headers[WORKSPACE_OPERATIONS_HEADER] === WORKSPACE_OPERATIONS_VERSION,
         request.headers[DICTATION_HEADER] === DICTATION_VERSION,
@@ -125,6 +159,8 @@ export async function startResidentExecution(options: ResidentExecutionOptions) 
           options.onError(error);
         })
         .finally(() => {
+          preview = undefined;
+          executionPeer = undefined;
           active = undefined;
           socket = undefined;
         });
@@ -176,6 +212,7 @@ async function handleChannel(
   socket: WebSocket,
   binding: WorkerBinding,
   options: ResidentExecutionOptions,
+  setPreview: (preview: ResidentScriptPreview | undefined) => void,
   negotiateRestart: boolean,
   negotiateWorkspaceOperations: boolean,
   negotiateDictation: boolean,
@@ -203,6 +240,7 @@ async function handleChannel(
       clearInterval(heartbeat);
       clearTimeout(timer);
       lifetime.abort();
+      setPreview(undefined);
       resolve();
     }),
   );
@@ -236,7 +274,9 @@ async function handleChannel(
       );
       void runtime.then(
         (opened) => {
+          if (lifetime.signal.aborted) return;
           admitted = opened;
+          setPreview(opened.preview);
           clearTimeout(timer);
           return send({
             kind: "bound",
@@ -279,6 +319,7 @@ async function handleChannel(
         send({ kind: "error", id, code: "worker_restart_unsupported" });
         return;
       }
+      setPreview(undefined);
       const restart = admitted.restartRuntime.bind(admitted);
       reset = Promise.allSettled(inflight.values()).then(() =>
         lifetime.signal.aborted ? undefined : restart(operation.keepTerminals),

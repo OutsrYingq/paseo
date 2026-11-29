@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DICTATION_HEADER, DICTATION_VERSION } from "./remote-dictation-protocol.js";
 import { VOICE_HEADER, VOICE_VERSION, VOICE_OPERATION_KINDS } from "./remote-voice-protocol.js";
 import { BROWSER_HEADER, BROWSER_OPERATION_KINDS, BROWSER_VERSION } from "./remote-browser-protocol.js";
-import { Agent as HttpsAgent } from "node:https";
-import { checkServerIdentity, type ConnectionOptions, type PeerCertificate } from "node:tls";
+import { createWorkerTlsAgent, type WorkerTlsClientOptions } from "./worker-tls.js";
 import { WebSocket } from "ws";
 import { sameWorkerBinding, type ActiveWorkerTarget } from "./leases.js";
 import {
@@ -40,10 +39,7 @@ const pluginSourceActions: ReadonlySet<RemotePluginAction["action"]> = new Set([
   "usageLegacy",
 ]);
 
-export type WorkerTlsClientOptions = Pick<
-  ConnectionOptions,
-  "cert" | "key" | "ca" | "pfx" | "passphrase"
->;
+export type { WorkerTlsClientOptions } from "./worker-tls.js";
 
 export class WorkerConnection {
   private readonly socket: WebSocket;
@@ -96,17 +92,7 @@ export class WorkerConnection {
     if (endpoint.username || endpoint.password || endpoint.hash || endpoint.search)
       throw new Error("invalid_worker_endpoint");
     if (lease.signal.aborted) throw new Error("worker_unavailable");
-    const fingerprint = lease.target.certFingerprint256;
-    const agent = new HttpsAgent({
-      ...tls,
-      rejectUnauthorized: true,
-
-      checkServerIdentity(hostname: string, cert: PeerCertificate) {
-        const err = checkServerIdentity(hostname, cert);
-        if (err) return err;
-        if (cert.fingerprint256 !== fingerprint) return new Error("worker_certificate_mismatch");
-      },
-    });
+    const agent = createWorkerTlsAgent(tls, lease.target.certFingerprint256);
     this.socket = new WebSocket(endpoint, EXECUTION_PROTOCOL, {
       agent,
       headers: {

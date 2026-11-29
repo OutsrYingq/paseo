@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { X509Certificate, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
@@ -194,6 +195,108 @@ function get(port: number, host: string, route: string, password?: string) {
     req.end();
   });
 }
+
+it("serves SDK workspace script previews over bound mTLS and revokes the preview on lease loss", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "paseo-script-preview-"));
+  cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 8 }));
+  const cwd = path.join(home, "workspace");
+  const workspaceId = "preview-workspace";
+  const hostname = "worker.paseo.test";
+  const tls = testTls();
+  const logger = pino({ level: "silent" });
+  const now = new Date().toISOString();
+  const binding = { workerId: "preview-worker", podUid: "preview-pod", serverId: "srv_preview" };
+  await mkdir(cwd);
+  await mkdir(path.join(home, "projects"));
+  await Promise.all([
+    writeFile(path.join(home, "server-id"), `${binding.serverId}\n`),
+    writeFile(path.join(home, "projects", "projects.json"), JSON.stringify([{
+      projectId: "preview-project", rootPath: cwd, kind: "non_git",
+      displayName: "Preview", createdAt: now, updatedAt: now, archivedAt: null,
+    }])),
+    writeFile(path.join(home, "projects", "workspaces.json"), JSON.stringify([{
+      workspaceId, projectId: "preview-project", cwd, kind: "directory",
+      displayName: "Preview", createdAt: now, updatedAt: now, archivedAt: null,
+    }])),
+    writeFile(path.join(cwd, "paseo.json"), JSON.stringify({
+      scripts: { web: { type: "service", command: "node preview.cjs" } },
+    })),
+    writeFile(path.join(cwd, "preview.cjs"), `
+      const { createServer } = require("node:http");
+      const { WebSocketServer } = require(${JSON.stringify(createRequire(import.meta.url).resolve("ws"))});
+      const server = createServer((req, res) => {
+        res.end(JSON.stringify([req.url, req.headers.host, req.headers["x-forwarded-proto"],
+          req.headers.authorization ?? null, req.headers["x-paseo-script-preview"] ?? null]));
+      });
+      new WebSocketServer({ server }).on("connection", (socket, req) =>
+        socket.on("message", (data) => socket.send(req.headers.host + ":" + data.toString())));
+      server.listen(Number(process.env.PASEO_PORT), "127.0.0.1");
+    `),
+  ]);
+  const native = createNativeExecution({ paseoHome: home, workspaceRoots: [home], providers: {}, logger });
+  const runtimeFailure = Promise.withResolvers<never>();
+  const resident = await startResidentExecution({
+    binding, paseoHome: home, listen: { host: "127.0.0.1", port: 0 }, tls,
+    authorizeCentral: (fingerprint) => fingerprint === tls.fingerprint,
+    openRuntime: native.openRuntime, shutdownRuntime: native.close, onError: runtimeFailure.reject,
+  });
+  cleanups.push(() => resident.close());
+  const target = {
+    ...binding, endpoint: `wss://127.0.0.1:${resident.port}/execute`, certFingerprint256: tls.fingerprint,
+  };
+  let revoked = false;
+  const central = await startRemoteCentral({
+    previewBaseUrl: "https://preview.example.test",
+    authority: {
+      async admit(host, credential) {
+        if (host !== hostname || credential.kind !== "password" || credential.password !== "fixture") {
+          return { kind: "unauthorized" };
+        }
+        return { kind: "allowed", grant: {
+          target, hostname, leaseId: "preview-lease", principalId: "fixture", scope: "owner",
+          expiresAt: Date.now() + 4_000,
+        } };
+      },
+      async renew(grant) {
+        return revoked ? { kind: "unauthorized" } :
+          { kind: "allowed", grant: { ...grant, expiresAt: Date.now() + 4_000 } };
+      },
+    },
+    workerTls: tls, listen: { host: "127.0.0.1", port: 0 }, version: "0.18.0", logger,
+  });
+  cleanups.push(() => central.close());
+  const client = openClient(central.port, hostname, "fixture");
+  await Promise.race([client.connect(), runtimeFailure.promise]);
+  expect((await client.listWorkspaceScripts(workspaceId)).scripts[0]?.proxyUrl).toBeNull();
+  const started = await client.startWorkspaceScriptWithStatus(workspaceId, "web");
+  expect(started.error).toBeNull();
+  const url = started.script?.proxyUrl;
+  expect(url).toMatch(/^https:\/\/[a-f0-9]{32}\.preview\.example\.test$/);
+  const host = new URL(url!).host;
+  const snapshot = await client.listWorkspaceScripts(workspaceId);
+  expect(snapshot.scripts[0]?.publicProxyUrl).toBe(url);
+  const fetchPreview = () => get(central.port, host, "/status?fixture=1", "not-forwarded");
+  await expect.poll(async () => (await fetchPreview()).status, { timeout: 8_000 }).toBe(200);
+  const response = await fetchPreview();
+  expect(JSON.parse(response.body)).toEqual(["/status?fixture=1", host, "https", null, null]);
+  expect((await get(central.port, `wrong-${host}`, "/status")).status).toBe(404);
+  expect((await get(central.port, `${host}:443`, "/status")).status).toBe(404);
+  await expect(client.stopWorkspaceScript(workspaceId, "web")).resolves.toMatchObject({ error: null });
+  expect((await fetchPreview()).status).toBe(404);
+  await expect(client.startWorkspaceScriptWithStatus(workspaceId, "web")).resolves.toMatchObject({ error: null });
+  await expect.poll(async () => (await fetchPreview()).status, { timeout: 8_000 }).toBe(200);
+
+  const socket = new WebSocket(`ws://127.0.0.1:${central.port}/hot-reload`, { headers: { host } });
+  cleanups.push(() => socket.terminate());
+  const reply = once(socket, "message");
+  await once(socket, "open");
+  socket.send("refresh");
+  expect((await reply)[0].toString()).toBe(`${host}:refresh`);
+  const closed = once(socket, "close");
+  revoked = true;
+  await closed;
+  expect((await fetchPreview()).status).toBe(404);
+});
 
 it("shares the standalone writer lock and releases it on resident shutdown", async () => {
   const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-resident-lock-"));

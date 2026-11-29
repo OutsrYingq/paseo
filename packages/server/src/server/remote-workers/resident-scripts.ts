@@ -14,6 +14,7 @@ import { spawnWorkspaceScript } from "../worktree-bootstrap.js";
 import { WorkerOperationError } from "./execution-protocol.js";
 import type { RemoteScriptEvent, RemoteScriptOperation } from "./remote-scripts-protocol.js";
 import { resolveResidentWorkspacePath } from "./resident-projects.js";
+import { createResidentPreview } from "./resident-preview.js";
 
 const workspacesFile = "projects/workspaces.json";
 const projectsFile = "projects/projects.json";
@@ -100,15 +101,19 @@ export function createResidentScripts(options: ResidentScriptsOptions) {
       signal.throwIfAborted();
       if (disposed || publish) throw new WorkerOperationError("worker_script_channel_unavailable");
       publish = deliver;
+      const previewLifetime = new AbortController();
       let closed = false;
       function close() {
         if (closed) return;
         closed = true;
+        previewLifetime.abort();
         signal.removeEventListener("abort", close);
         if (publish === deliver) publish = undefined;
       }
       signal.addEventListener("abort", close, { once: true });
       return {
+        preview: createResidentPreview(serviceProxy, async (workspaceId) =>
+          !disposed && !closed && (await getWorkspaceRecord(workspaceId)) !== null, previewLifetime.signal),
         async execute(operation: RemoteScriptOperation) {
           signal.throwIfAborted();
           if (disposed || closed) {
