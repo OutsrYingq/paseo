@@ -196,6 +196,55 @@ function get(port: number, host: string, route: string, password?: string) {
   });
 }
 
+it("keeps Central available when a background worker connection fails during startup", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "paseo-background-start-"));
+  cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 8 }));
+  const hostname = "cold.paseo.test";
+  const binding = { workerId: "cold", podUid: "cold-pod", serverId: "srv_cold" };
+  const tls = testTls();
+  let acceptWorker = false;
+  let rejected = false;
+  const logger = pino({ level: "silent" });
+  await writeFile(path.join(home, "server-id"), `${binding.serverId}\n`);
+  const native = createNativeExecution({ paseoHome: home, workspaceRoots: [home], providers: {}, logger });
+  const resident = await startResidentExecution({
+    binding, paseoHome: home, listen: { host: "127.0.0.1", port: 0 }, tls,
+    authorizeCentral(fingerprint) {
+      if (!acceptWorker) rejected = true;
+      return acceptWorker && fingerprint === tls.fingerprint;
+    },
+    openRuntime: native.openRuntime, shutdownRuntime: native.close,
+    onError(error) { throw error; },
+  });
+  cleanups.push(() => resident.close());
+  const target = {
+    ...binding, endpoint: `wss://127.0.0.1:${resident.port}/execute`, certFingerprint256: tls.fingerprint,
+  };
+  const central = await startRemoteCentral({
+    authority: {
+      async listScheduleHosts() { return [hostname]; },
+      async admitHub() { return admit(["hub.execute"]); },
+      async admit() { return admit("owner"); },
+      async renew(grant) {
+        return { kind: "allowed", grant: { ...grant, expiresAt: Date.now() + 10_000 } };
+      },
+    },
+    workerTls: tls, listen: { host: "127.0.0.1", port: 0 }, version: "0.18.0", logger,
+  });
+  cleanups.push(() => central.close());
+  function admit(scope: WorkerGrant["scope"]) {
+    return { kind: "allowed" as const, grant: {
+      target, hostname, leaseId: randomUUID(), principalId: "fixture",
+      scope, expiresAt: Date.now() + 10_000,
+    } };
+  }
+  await expect.poll(() => rejected).toBe(true);
+  acceptWorker = true;
+  const client = openClient(central.port, hostname, "fixture");
+  await client.connect();
+  expect((await client.fetchAgents()).entries).toEqual([]);
+});
+
 it("serves SDK workspace script previews over bound mTLS and revokes the preview on lease loss", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "paseo-script-preview-"));
   cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 8 }));
