@@ -11,6 +11,7 @@ import { loadPersistedConfig } from "./persisted-config.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
@@ -22,11 +23,12 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
+  private workerRuntime?: WorkerHostRuntime;
 
   constructor(
     readonly identity: LogicalHostConfig,
     home: string,
-    logger: Logger,
+    private readonly logger: Logger,
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -62,6 +64,16 @@ export class LogicalHost {
       join(this.home, "projects", "workspaces.json"),
       logger,
     );
+  }
+
+  getWorkerRuntime(): WorkerHostRuntime | undefined {
+    const target = this.identity.workerBridge;
+    if (target) this.workerRuntime ??= createWorkerHostRuntime(this, target, this.logger);
+    return this.workerRuntime;
+  }
+
+  async close(): Promise<void> {
+    await this.workerRuntime?.close();
   }
 
   patchConfig(patch: MutableDaemonConfigPatch) {

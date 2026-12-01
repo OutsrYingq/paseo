@@ -83,6 +83,44 @@ test("loads archived records for history and active records with the interactive
   }
 });
 
+test("concurrent loads of the same stored agent ID use their own manager and record", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-hosts-"));
+  const logger = createTestLogger();
+  const agentId = "00000000-0000-4000-8000-000000000402";
+  const hosts = ["a", "b"].map((scope) => {
+    const cwd = path.join(root, scope);
+    const agentStorage = new AgentStorage(path.join(cwd, "agents"), logger);
+    const agentManager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+      logger,
+    });
+    return { scope, cwd, agentStorage, agentManager, logger };
+  });
+
+  try {
+    await Promise.all(
+      hosts.map(async ({ scope, cwd, agentManager }) => {
+        await mkdir(cwd);
+        await agentManager.createAgent({ provider: "codex", cwd }, agentId, { workspaceId: scope });
+        await agentManager.closeAgent(agentId);
+      }),
+    );
+
+    const loaded = await Promise.all(hosts.map((host) => ensureAgentLoaded(agentId, host)));
+    expect(loaded.map((agent) => agent.cwd)).toEqual(hosts.map((host) => host.cwd));
+  } finally {
+    await Promise.all(
+      hosts.map(async ({ agentManager, agentStorage }) => {
+        await agentManager.closeAgent(agentId);
+        await agentManager.flush();
+        await agentStorage.flush();
+      }),
+    );
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("resuming a stored agent keeps its unread flag and its last-activity time", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agent-loading-resume-"));
   const logger = createTestLogger();

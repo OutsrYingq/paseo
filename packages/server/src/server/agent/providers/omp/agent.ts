@@ -116,6 +116,9 @@ import {
 } from "./tool-call-detail.js";
 import { mapOmpAvailableCommandsUpdate, mapOmpRuntimeSlashCommands } from "./commands.js";
 import { readOmpHistoryTodoState, streamOmpHistory } from "./history.js";
+import { OmpHistoryMapper } from "./message-history.js";
+import { OMP_HISTORY_MAPPER_HOOKS } from "./history-hooks.js";
+import type { WorkerBridgeProcess, WorkerLaunch } from "../../../worker-bridge-process.js";
 import { mapOmpTodoReminderEvent, mapOmpTodoState, mapOmpTodoToolResult } from "./todo-mapper.js";
 import { mapOmpRuntimeEventToTimelineItem } from "./event-mapper.js";
 import { mapOmpAdvisorMessageToToolCall } from "./advisor-message.js";
@@ -151,6 +154,7 @@ export interface OmpAgentClientOptions {
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
   runtime?: OmpRuntime;
+  launchWorker?: (launch: WorkerLaunch) => WorkerBridgeProcess;
   providerIdleScheduler?: OmpProviderIdleScheduler;
   noTurnScheduler?: OmpNoTurnScheduler;
   usagePollScheduler?: OmpUsagePollScheduler;
@@ -216,6 +220,7 @@ interface StartTurnResult {
 
 interface OmpAgentSessionOptions {
   runtimeSession: OmpRuntimeSession;
+  worker?: boolean;
   hostTools?: OmpHostToolRouter;
   restartRuntime: (
     sessionFile: string | null,
@@ -751,6 +756,7 @@ export class OmpAgentSession implements AgentSession {
   private runtimeDead = false;
   private canStopBackgroundJobs: boolean;
   private replacingRuntime: Promise<void> | null = null;
+  private closePromise: Promise<void> | null = null;
   private unsubscribeRuntime: (() => void) | null = null;
   private readonly providerIdleScheduler: OmpProviderIdleScheduler;
   private readonly providerIdleDeadlineMs: number;
@@ -763,6 +769,7 @@ export class OmpAgentSession implements AgentSession {
   );
   private closed = false;
   private live: boolean;
+  private readonly worker: boolean;
   private lastProviderActivityAt = Date.now();
   private readonly extensionUiWaiters = new Set<() => void>();
   private readonly emittedUserMessageIds = new Set<string>();
@@ -776,7 +783,7 @@ export class OmpAgentSession implements AgentSession {
 
   usageSession() {
     const env = this.runtimeSession.environment;
-    if (this.closed) return null;
+    if (this.closed || this.worker) return null;
     return {
       provider: "omp",
       model: modelToId(this.state.model) ?? undefined,
@@ -787,6 +794,7 @@ export class OmpAgentSession implements AgentSession {
 
   constructor(options: OmpAgentSessionOptions) {
     this.runtimeSession = options.runtimeSession;
+    this.worker = options.worker === true;
     this.hostTools = options.hostTools;
     this.canStopBackgroundJobs = options.canStopBackgroundJobs;
     this.restartRuntime = options.restartRuntime;
@@ -1081,6 +1089,13 @@ export class OmpAgentSession implements AgentSession {
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
+    if (this.worker) {
+      const mapper = new OmpHistoryMapper(this.provider, [], OMP_HISTORY_MAPPER_HOOKS);
+      for (const message of await this.runtimeSession.getMessages()) {
+        for (const event of mapper.mapMessages([message])) yield event;
+      }
+      return;
+    }
     const replay = yield* streamOmpHistory({
       sessionFile: this.state.sessionFile,
       runtimeSession: this.runtimeSession,
@@ -1376,10 +1391,12 @@ export class OmpAgentSession implements AgentSession {
     return isOmpSessionSettled(await this.runtimeSession.getState());
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  close(): Promise<void> {
+    this.closePromise ??= this.closeRuntime();
+    return this.closePromise;
+  }
+
+  private async closeRuntime(): Promise<void> {
     this.closed = true;
     this.unsubscribeRuntime?.();
     this.usagePoller.close();
@@ -2617,6 +2634,7 @@ export class OmpAgentClient implements AgentClient {
   private readonly usagePollScheduler?: OmpUsagePollScheduler;
   private readonly providerIdleDeadlineMs?: number;
   private readonly runtime?: OmpRuntime;
+  private readonly launchWorker?: OmpAgentClientOptions["launchWorker"];
 
   constructor(options: OmpAgentClientOptions) {
     const runtimeSettings = mergeOmpRuntimeSettings(
@@ -2636,6 +2654,7 @@ export class OmpAgentClient implements AgentClient {
     this.usagePollScheduler = options.usagePollScheduler;
     this.providerIdleDeadlineMs = options.providerIdleDeadlineMs;
     this.runtime = options.runtime;
+    this.launchWorker = options.launchWorker;
   }
 
   private async configureNativePaseoTools(
@@ -2644,6 +2663,12 @@ export class OmpAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launch: Pick<OmpStartSessionInput, "env" | "wrap">,
   ): Promise<OmpHostToolRouter | undefined> {
+    if (this.launchWorker) {
+      if (catalog || Object.keys(config.mcpServers ?? {}).length) {
+        throw new Error("Central MCP servers are unavailable for Worker OMP");
+      }
+      return;
+    }
     if (!catalog && !config.mcpServers) {
       return;
     }
@@ -2690,6 +2715,7 @@ export class OmpAgentClient implements AgentClient {
       noSession: config.internal === true,
       modeId: launchMode.modeId,
       extraArgs: launchMode.extraArgs,
+      modelRoles: launchMode.modelRoles,
       systemPrompt: composeSystemPromptParts(
         config.systemPrompt,
         config.daemonAppendSystemPrompt,
@@ -2716,6 +2742,7 @@ export class OmpAgentClient implements AgentClient {
       );
       return new OmpAgentSession({
         runtimeSession,
+        worker: this.launchWorker !== undefined,
         hostTools,
         restartRuntime: this.buildRestartRuntime(startInput, config, launchContext),
         config,
@@ -2749,7 +2776,7 @@ export class OmpAgentClient implements AgentClient {
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
     const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
 
-    if (options?.purpose === "history") {
+    if (options?.purpose === "history" && !this.launchWorker) {
       return new OmpHistorySession(
         handle,
         resumeConfig,
@@ -2769,6 +2796,7 @@ export class OmpAgentClient implements AgentClient {
       launchContext,
       launchMode,
     });
+    startInput.modelRoles = launchMode.modelRoles;
     const runtimeSession = await this.resolveRuntime(
       resumeConfig.config.providerOptions,
     ).startSession(startInput);
@@ -2788,6 +2816,7 @@ export class OmpAgentClient implements AgentClient {
       const initialState = await this.restoreFastMode(runtimeSession, config, resumedState);
       return new OmpAgentSession({
         runtimeSession,
+        worker: this.launchWorker !== undefined,
         hostTools,
         restartRuntime: this.buildRestartRuntime(startInput, config, launchContext),
         config,
@@ -2850,6 +2879,7 @@ export class OmpAgentClient implements AgentClient {
         thinkingOptionId: normalizeOmpThinkingOption(config.thinkingOptionId) ?? undefined,
         modeId: launchMode.modeId,
         extraArgs: launchMode.extraArgs,
+        modelRoles: launchMode.modelRoles,
         ...(!startInput.noSession && sessionFile ? { session: sessionFile } : {}),
       });
       let hostTools: OmpHostToolRouter | undefined;
@@ -2877,6 +2907,7 @@ export class OmpAgentClient implements AgentClient {
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
     const launchMode = this.resolveLaunchMode(undefined, options.providerOptions);
+    const catalogRoot = this.launchWorker ? "/workspace" : homedir();
     let runtimeSession: OmpRuntimeSession | undefined;
     let closePromise: Promise<void> | undefined;
     const closeSession = () => {
@@ -2889,14 +2920,18 @@ export class OmpAgentClient implements AgentClient {
     try {
       await runProviderRefreshActivity(context, "runtime.start", async () => {
         runtimeSession = await this.resolveRuntime(options.providerOptions).startSession({
-          cwd: options.scope === "global" ? homedir() : options.cwd,
+          cwd: options.scope === "global" ? catalogRoot : options.cwd,
           protocolMode: "rpc-ui",
           modeId: launchMode.modeId,
           // Catalogue sessions only answer get_available_models. --no-skills stops OMP's
           // startup routing-hint compression calls, which the close would cancel every
           // refresh. Never add --no-tools: it skips provider extensions, and
           // get_available_models then never answers.
-          extraArgs: [...launchMode.extraArgs, "--no-skills", "--no-session", "--no-title"],
+          ...(this.launchWorker
+            ? { noSession: true, modelRoles: launchMode.modelRoles }
+            : {
+                extraArgs: [...launchMode.extraArgs, "--no-skills", "--no-session", "--no-title"],
+              }),
           signal: context?.signal,
         });
         if (context?.signal.aborted) await closeSession();
@@ -2922,6 +2957,7 @@ export class OmpAgentClient implements AgentClient {
   async listImportableSessions(
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
+    if (this.launchWorker) throw new Error("Worker OMP native session import is unavailable");
     return await listOmpImportableSessions({
       ...options,
       sessionDir: resolveOmpProviderOptions(options?.providerOptions).runtimeOptions.sessionDir,
@@ -2930,6 +2966,7 @@ export class OmpAgentClient implements AgentClient {
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
+    if (this.launchWorker) throw new Error("Worker OMP native session import is unavailable");
     const descriptorOptions = {
       sessionDir: resolveOmpProviderOptions(context.config.providerOptions).runtimeOptions
         .sessionDir,
@@ -2949,6 +2986,7 @@ export class OmpAgentClient implements AgentClient {
   }
 
   async isAvailable(): Promise<boolean> {
+    if (this.launchWorker) return true;
     try {
       const launch = await this.resolveOmpLaunch();
       const availability = await checkProviderLaunchAvailable(launch);
@@ -2959,6 +2997,7 @@ export class OmpAgentClient implements AgentClient {
   }
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
+    if (this.launchWorker) return { diagnostic: "OMP runs on the configured Worker" };
     try {
       const launch = await this.resolveOmpLaunch();
       const availability = await checkProviderLaunchAvailable(launch);
@@ -3013,12 +3052,22 @@ export class OmpAgentClient implements AgentClient {
   ): {
     modeId: string;
     extraArgs: string[];
+    modelRoles: OmpStartSessionInput["modelRoles"];
   } {
-    return resolveOmpLaunchMode(modeId, resolveOmpProviderOptions(providerOptions).modelRoles);
+    const { modelRoles } = resolveOmpProviderOptions(providerOptions);
+    return { ...resolveOmpLaunchMode(modeId, modelRoles), modelRoles };
   }
 
   private resolveRuntime(providerOptions: Record<string, unknown> | undefined): OmpRuntime {
     const { runtimeOptions } = resolveOmpProviderOptions(providerOptions);
+    if (this.launchWorker) {
+      return new OmpCliRuntime({
+        logger: this.logger,
+        launchWorker: this.launchWorker,
+        readyTimeoutMs: runtimeOptions.readyTimeoutMs,
+        requestTimeoutMs: runtimeOptions.rpcTimeoutMs,
+      });
+    }
     return this.runtime ?? createRuntime(this.logger, this.runtimeSettings, runtimeOptions);
   }
 

@@ -23,7 +23,10 @@ interface PendingAgentInitialization {
   options: { broadcastTimeline: boolean };
 }
 
-const pendingAgentInitializations = new Map<string, PendingAgentInitialization>();
+const pendingInitializationsByManager = new WeakMap<
+  AgentLoaderManager,
+  Map<string, PendingAgentInitialization>
+>();
 
 export type AgentLoaderManager = Pick<
   AgentManager,
@@ -41,6 +44,7 @@ export interface EnsureAgentLoadedDeps {
   validProviders?: Iterable<AgentProvider>;
   broadcastTimeline?: boolean;
   purpose?: "history" | "interactive";
+  workspaceCwd?: string;
   logger: Logger;
 }
 
@@ -71,6 +75,11 @@ export async function ensureAgentLoaded(
   agentId: string,
   deps: EnsureAgentLoadedDeps,
 ): Promise<ManagedAgent> {
+  let pendingAgentInitializations = pendingInitializationsByManager.get(deps.agentManager);
+  if (!pendingAgentInitializations) {
+    pendingAgentInitializations = new Map();
+    pendingInitializationsByManager.set(deps.agentManager, pendingAgentInitializations);
+  }
   await deps.agentManager.waitForAgentClose?.(agentId);
 
   const inflight = pendingAgentInitializations.get(agentId);
@@ -115,7 +124,9 @@ export async function ensureAgentLoaded(
     if (handle) {
       snapshot = await deps.agentManager.resumeAgentFromPersistence(
         handle,
-        buildConfigOverrides(record),
+        deps.workspaceCwd
+          ? { ...buildConfigOverrides(record), cwd: deps.workspaceCwd }
+          : buildConfigOverrides(record),
         agentId,
         { ...extractTimestamps(record), attention: extractAttention(record) },
         deps.purpose ? { purpose: deps.purpose } : undefined,

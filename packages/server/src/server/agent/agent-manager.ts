@@ -427,6 +427,8 @@ export interface AgentManagerOptions {
   providerDefinitions?: ProviderEnabledMap;
   idFactory?: () => string;
   registry?: AgentStorage;
+  /** Worker START supplies the remote directory check; Central cannot stat it. */
+  workerWorkspacePaths?: boolean;
   onAgentAttention?: AgentAttentionCallback;
   onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   timelineStore?: InMemoryAgentTimelineStore;
@@ -1011,9 +1013,11 @@ export class AgentManager {
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
+  private readonly workerWorkspacePaths: boolean;
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
+    this.workerWorkspacePaths = options.workerWorkspacePaths === true;
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -6658,7 +6662,7 @@ export class AgentManager {
     const normalized: AgentSessionConfig = { ...this.withConvertedOptions(config) };
 
     // Always resolve cwd to absolute path for consistent history file lookup
-    if (normalized.cwd) {
+    if (normalized.cwd && !this.workerWorkspacePaths) {
       normalized.cwd = resolve(normalized.cwd);
       // Only a session that will run in the directory needs it to still be there. Reading
       // an archived agent's history runs nothing, and must survive the worktree it ran in
@@ -6674,7 +6678,7 @@ export class AgentManager {
     }
 
     const shouldResolveDefaultModel = options.resolveDefaultModel ?? true;
-    if (shouldResolveDefaultModel && !normalized.model) {
+    if (shouldResolveDefaultModel && !normalized.model && !this.workerWorkspacePaths) {
       const defaultModelId = await this.resolveDefaultModelId(normalized);
       if (defaultModelId) {
         normalized.model = defaultModelId;

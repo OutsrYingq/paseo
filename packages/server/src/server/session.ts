@@ -20,7 +20,7 @@ import type {
   ProviderUsage,
 } from "@getpaseo/protocol/messages";
 import { relative } from "node:path";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix } from "node:path";
 import { CreationService, type CreatedAgent } from "./creation/index.js";
 import type {
   AgentActiveTurnBehavior,
@@ -117,6 +117,7 @@ import {
 } from "./lifecycle-reasons.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import {
+  assertWorkspaceAutomationAllowed,
   assertWorkspaceAutomationAllowedForWorkspace,
   clearWorkspaceAutomationBlock,
   formatWorkspaceAutomationBlockedMessage,
@@ -519,6 +520,29 @@ const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>
   "session.events.set_subscription.request": true,
   "subscription.release.request": true,
 };
+
+const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  "agent.create.request": true,
+  "creation.subscribe.request": true,
+  create_agent_request: true,
+  send_agent_message_request: true,
+  wait_for_finish_request: true,
+  cancel_agent_request: true,
+  agent_permission_response: true,
+  resume_agent_request: true,
+  fetch_agent_timeline_request: true,
+  "agent.timeline.set_subscription.request": true,
+  list_provider_models_request: true,
+  list_provider_modes_request: true,
+  get_providers_snapshot_request: true,
+  refresh_providers_snapshot_request: true,
+};
+
+const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
+  "agent_permission_request",
+  "agent_permission_resolved",
+  "providers_snapshot_update",
+]);
 
 export interface SessionOptions {
   logicalHost?: LogicalHost;
@@ -1223,6 +1247,7 @@ export class Session {
         listDraftControls: (config) => this.agentManager.listDraftControls(config),
       },
       providerSnapshotManager,
+      resolveWorkerCwd: this.workerCatalogCwdResolver(),
       logger: this.sessionLogger,
     });
     this.usageSession = new UsageSession({
@@ -1487,16 +1512,40 @@ export class Session {
     this.sessionLogger.trace({}, "agent.session.lifecycle.created");
   }
 
+  private get workerHost(): boolean {
+    return this.logicalHost?.identity.workerBridge !== undefined;
+  }
+
+  private get recordOnlyHost(): boolean {
+    return this.logicalHost !== undefined && !this.workerHost;
+  }
+
+  private workerCatalogCwdResolver() {
+    if (!this.workerHost) return undefined;
+    return async (cwd: string) => {
+      if (!posix.isAbsolute(cwd)) {
+        throw new Error("Worker catalog requires a registered POSIX workspace path");
+      }
+      const normalized = posix.normalize(cwd);
+      const workspaces = await this.workspaceRegistry.listAll();
+      return this.workerWorkspacePath(
+        workspaces.find(
+          (workspace) => !workspace.archivedAt && posix.normalize(workspace.cwd) === normalized,
+        ) ?? null,
+      );
+    };
+  }
+
   private createAgentDirectory(): AgentDirectory {
     return new AgentDirectory({
-      manager: this.logicalHost ? undefined : this.agentManager,
+      manager: this.recordOnlyHost ? undefined : this.agentManager,
       storage: this.agentStorage,
       workspaces: this.workspaceRegistry,
       projectLive: (agent) => this.buildAgentPayload(agent),
       projectStored: (record) => this.buildStoredAgentPayload(record),
       isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
       isStoredProviderAvailable: (record) =>
-        this.logicalHost !== undefined ||
+        this.recordOnlyHost ||
         isStoredAgentProviderAvailable(
           record,
           new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
@@ -1505,6 +1554,7 @@ export class Session {
   }
 
   private subscribeToLogicalAgentRecords(): (() => void) | undefined {
+    if (!this.recordOnlyHost) return undefined;
     return this.logicalHost?.onAgentChange((record) => {
       void this.agentUpdates.forwardStoredAgent(record).catch((err) => {
         this.sessionLogger.error(
@@ -2008,13 +2058,14 @@ export class Session {
       this.wantsEvent("agent_permission_resolved") ||
       this.wantsEvent("agent.provider_subagents.update") ||
       this.wantsEvent("agent.background_work.update");
-    if (agents && !this.logicalHost && !this.unsubscribeAgentEvents) this.subscribeToAgentEvents();
+    if (agents && !this.recordOnlyHost && !this.unsubscribeAgentEvents)
+      this.subscribeToAgentEvents();
     if (!agents) {
       this.unsubscribeAgentEvents?.();
       this.unsubscribeAgentEvents = null;
     }
     this.refreshWorkspaceProducers(workspaces);
-    if (!this.logicalHost) this.refreshCatalogProducers(legacy);
+    if (!this.recordOnlyHost) this.refreshCatalogProducers(legacy);
   }
 
   private refreshWorkspaceProducers(observing: boolean): void {
@@ -2518,7 +2569,7 @@ export class Session {
     record: StoredAgentRecord,
     registeredProviderIds?: ReadonlySet<string>,
   ): AgentSnapshotPayload {
-    if (this.logicalHost) {
+    if (this.recordOnlyHost) {
       const payload = buildStoredAgentPayload(record, [], (_provider, options) => options ?? {});
       // A persisted status from a Worker does not establish liveness on this connection.
       payload.status = record.lastStatus === "error" ? "error" : "closed";
@@ -2619,7 +2670,11 @@ export class Session {
         }
         return;
       }
-      if (this.logicalHost && !Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type)) {
+      if (
+        this.logicalHost &&
+        !Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) &&
+        !(this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type))
+      ) {
         const requestId = sessionRequestId(msg);
         if (requestId) {
           this.emit({
@@ -2627,7 +2682,9 @@ export class Session {
             payload: {
               requestId,
               requestType: msg.type,
-              error: `${msg.type} is unavailable on a logical Host without an attached Worker`,
+              error: this.recordOnlyHost
+                ? `${msg.type} is unavailable on a logical Host without an attached Worker`
+                : `${msg.type} is unavailable on this logical Host`,
               code: "unavailable",
             },
           });
@@ -3372,7 +3429,10 @@ export class Session {
       case "session.events.set_subscription.request": {
         const events = this.logicalHost
           ? msg.events.filter(
-              (event) => event === "status.server_info" || event === "status.daemon_config_changed",
+              (event) =>
+                event === "status.server_info" ||
+                event === "status.daemon_config_changed" ||
+                (this.workerHost && WORKER_HOST_EVENTS.has(event)),
             )
           : msg.events;
         const owner = this.delivery.begin("events", undefined, async (id) => {
@@ -4158,6 +4218,7 @@ export class Session {
     record: StoredAgentRecord;
     didUnarchive: boolean;
     originalArchivedAt: string | null;
+    workerCwd?: string;
   } | null> {
     const records = await this.agentStorage.listByProviderSession(
       handle.provider,
@@ -4178,6 +4239,11 @@ export class Session {
     if (!matched) {
       return null;
     }
+    let workerCwd: string | undefined;
+    if (this.workerHost) {
+      if (matched.internal || !matched.workspaceId || !matched.persistence) return null;
+      workerCwd = this.workerWorkspacePath(await this.workspaceRegistry.get(matched.workspaceId));
+    }
     const didUnarchive = await unarchiveAgentState(
       this.agentStorage,
       this.agentManager,
@@ -4187,6 +4253,7 @@ export class Session {
       record: matched,
       didUnarchive,
       originalArchivedAt: matched.archivedAt ?? null,
+      workerCwd,
     };
   }
 
@@ -4207,9 +4274,13 @@ export class Session {
     );
 
     try {
-      const result = this.logicalHost
-        ? await this.logicalHost.updateAgent(agentId, name, labels)
-        : await updateAgentCommand({ agentManager: this.agentManager }, { agentId, name, labels });
+      const result =
+        this.logicalHost && this.recordOnlyHost
+          ? await this.logicalHost.updateAgent(agentId, name, labels)
+          : await updateAgentCommand(
+              { agentManager: this.agentManager },
+              { agentId, name, labels },
+            );
 
       if (!result.accepted) {
         this.emit({
@@ -5146,6 +5217,30 @@ export class Session {
       throw new Error(
         "Public internal agents were removed; create a background workspace instead.",
       );
+    if (this.workerHost) {
+      if (!request.workspaceId) throw new Error("A Worker agent requires a registered workspaceId");
+      if (
+        request.worktree ||
+        request.callerAgentId ||
+        request.autoArchive ||
+        request.env ||
+        request.images?.length ||
+        request.attachments?.length ||
+        Object.keys(request.config.mcpServers ?? {}).length
+      ) {
+        throw new Error(
+          "Worker agents do not support local worktree, attachment, MCP, or launch overrides",
+        );
+      }
+    }
+  }
+
+  private workerWorkspacePath(workspace: PersistedWorkspaceRecord | null): string {
+    if (!workspace || workspace.archivedAt) throw new Error("Worker workspace not found");
+    assertWorkspaceAutomationAllowed(workspace.untrustedSource);
+    if (!posix.isAbsolute(workspace.cwd))
+      throw new Error("Worker workspace path must be POSIX absolute");
+    return posix.normalize(workspace.cwd);
   }
 
   private async createSessionAgent(
@@ -5175,12 +5270,12 @@ export class Session {
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
     try {
-      const requestedCwd = resolve(config.cwd);
+      this.validatePublicAgentWorkspaceIntent(msg);
+      const requestedCwd = this.workerHost ? config.cwd : resolve(config.cwd);
       const needsRequestedDirectory = Boolean(worktree) || (!msg.workspaceId && !msg.callerAgentId);
       if (needsRequestedDirectory && !(await this.filesystem.isDirectory(requestedCwd))) {
         throw new Error(`Working directory does not exist or is not a directory: ${requestedCwd}`);
       }
-      this.validatePublicAgentWorkspaceIntent(msg);
       const trimmedPrompt = initialPrompt?.trim();
       const { provisionalTitle } = resolveCreateAgentTitles({
         configTitle: config.title,
@@ -5192,21 +5287,27 @@ export class Session {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       };
       const workspacePromptTitle = resolveFirstAgentPromptTitle(firstAgentContext);
-      const createdWorktree = await this.createAgentLifecycleDispatch.createWorktreeForRequest({
-        cwd: config.cwd,
-        target: worktree,
-        firstAgentContext,
-        ...(await this.workspaceBackgroundIntent(msg.background, msg.callerAgentId)),
-      });
+      const createdWorktree = this.workerHost
+        ? null
+        : await this.createAgentLifecycleDispatch.createWorktreeForRequest({
+            cwd: config.cwd,
+            target: worktree,
+            firstAgentContext,
+            ...(await this.workspaceBackgroundIntent(msg.background, msg.callerAgentId)),
+          });
       createdWorktreeForCleanup = createdWorktree;
       const resolvedIntent = await this.resolveSessionCreateAgentIntent({
         request: msg,
         createdWorktree,
         workspacePromptTitle,
       });
-      const resolvedCwd = resolve(resolvedIntent.config.cwd);
-      if (!(await this.filesystem.isDirectory(resolvedCwd))) {
-        throw new Error(`Working directory does not exist or is not a directory: ${resolvedCwd}`);
+      if (
+        !this.workerHost &&
+        !(await this.filesystem.isDirectory(resolve(resolvedIntent.config.cwd)))
+      ) {
+        throw new Error(
+          `Working directory does not exist or is not a directory: ${resolvedIntent.config.cwd}`,
+        );
       }
 
       const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
@@ -5299,7 +5400,10 @@ export class Session {
         if (!workspace || workspace.archivedAt) {
           throw new Error(`Workspace ${workspaceId} not found`);
         }
-        return { workspaceId, cwd: workspace.cwd };
+        return {
+          workspaceId,
+          cwd: this.workerHost ? this.workerWorkspacePath(workspace) : workspace.cwd,
+        };
       },
       createWorkspace: async () => ({
         workspaceId: await this.workspaceProvisioning.resolveOrCreateWorkspaceIdForCreateAgent({
@@ -5356,17 +5460,27 @@ export class Session {
     );
     try {
       const matched = await this.unarchiveAgentByHandle(handle);
-      const effectiveOverrides = matched
-        ? { ...buildConfigOverrides(matched.record), ...overrides }
-        : overrides;
+      if (this.workerHost && !matched) {
+        throw new Error("No saved agent for this native session on the Worker Host");
+      }
       let snapshot: ManagedAgent;
       try {
-        snapshot = await this.agentManager.resumeAgentFromPersistence(
-          handle,
-          effectiveOverrides,
-          undefined,
-          { workspaceId: matched?.record.workspaceId },
-        );
+        if (matched?.workerCwd) {
+          snapshot = await ensureAgentLoaded(matched.record.id, {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            workspaceCwd: matched.workerCwd,
+            purpose: "interactive",
+            logger: this.sessionLogger,
+          });
+        } else {
+          snapshot = await this.agentManager.resumeAgentFromPersistence(
+            handle,
+            matched ? { ...buildConfigOverrides(matched.record), ...overrides } : overrides,
+            undefined,
+            { workspaceId: matched?.record.workspaceId },
+          );
+        }
       } catch (error) {
         if (matched?.didUnarchive && matched.originalArchivedAt) {
           await this.agentManager.archiveSnapshot(matched.record.id, matched.originalArchivedAt);
@@ -5374,7 +5488,7 @@ export class Session {
         throw error;
       }
       await unarchiveAgentState(this.agentStorage, this.agentManager, snapshot.id);
-      await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
+      if (!matched?.workerCwd) await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
       await this.agentUpdates.forwardLiveAgent(snapshot);
       const timelineSize = this.agentManager.getTimeline(snapshot.id).length;
       if (requestId) {
@@ -6138,7 +6252,7 @@ export class Session {
     // id and nothing else: the caller that created it holds the id, and no
     // listing ever includes it.
     if (
-      !this.logicalHost &&
+      !this.recordOnlyHost &&
       (this.agentManager.getAgent(trimmed) || this.agentManager.getRetiredInternalAgent(trimmed))
     ) {
       return { ok: true, agentId: trimmed };
@@ -6151,7 +6265,7 @@ export class Session {
     for (const record of storedRecords) {
       knownIds.add(record.id);
     }
-    if (!this.logicalHost) {
+    if (!this.recordOnlyHost) {
       for (const agent of this.agentManager.listAgents()) knownIds.add(agent.id);
     }
 
@@ -6206,7 +6320,7 @@ export class Session {
   private async readSettledAgent(
     agentId: string,
   ): Promise<{ record: StoredAgentRecord; lastMessage: string | null } | null> {
-    const retired = this.logicalHost ? null : this.agentManager.getRetiredInternalAgent(agentId);
+    const retired = this.recordOnlyHost ? null : this.agentManager.getRetiredInternalAgent(agentId);
     if (retired) {
       return { record: retired.record, lastMessage: retired.lastMessage };
     }
@@ -6216,14 +6330,14 @@ export class Session {
     }
     return {
       record,
-      lastMessage: this.logicalHost
+      lastMessage: this.recordOnlyHost
         ? null
         : await this.agentManager.getLastAssistantMessage(agentId),
     };
   }
 
   private async getAgentPayloadById(agentId: string): Promise<AgentSnapshotPayload | null> {
-    const live = this.logicalHost ? null : this.agentManager.getAgent(agentId);
+    const live = this.recordOnlyHost ? null : this.agentManager.getAgent(agentId);
     if (live) {
       const payload = await this.buildAgentPayload(live);
       return this.isProviderVisibleToClient(payload.provider) ? payload : null;
@@ -9625,6 +9739,15 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
+      if (
+        this.workerHost &&
+        (msg.images?.length ||
+          msg.attachments?.length ||
+          msg.sourceAgentId ||
+          msg.sourceAgentServerId)
+      ) {
+        throw new Error("Worker agents accept text prompts from the active Host only");
+      }
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,

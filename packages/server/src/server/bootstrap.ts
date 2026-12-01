@@ -2100,6 +2100,10 @@ export async function createPaseoDaemon(
     }
   };
 
+  const closeLogicalHosts = async () => {
+    if (logicalHosts) await Promise.all([...logicalHosts.values()].map((host) => host.close()));
+  };
+
   const stop = async (options?: { keepTerminals?: boolean }) => {
     const keepTerminals = options?.keepTerminals === true;
     let terminalShutdownError: unknown = null;
@@ -2118,6 +2122,7 @@ export async function createPaseoDaemon(
     await idleRuntimeCleanup.close();
     // Freeze both ingress and registration before taking the agent closure snapshot.
     wsServer?.prepareForShutdown();
+    await closeLogicalHosts();
     await changeRequestWatches.close();
     await finishSubscriptions.close();
     await wsServer?.agentMessages.close();
