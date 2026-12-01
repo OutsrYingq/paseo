@@ -301,13 +301,27 @@ export class AgentStorage {
     await this.queueRecordWrite(record);
   }
 
+  async update(
+    id: string,
+    apply: (record: StoredAgentRecord) => StoredAgentRecord,
+  ): Promise<StoredAgentRecord | null> {
+    await this.load();
+    let updated: StoredAgentRecord | null = null;
+    await this.queueRecordMutation(id, (current) => {
+      if (!current || current.internal) return null;
+      updated = apply(current);
+      return updated;
+    });
+    return updated;
+  }
+
   private queueRecordWrite(record: StoredAgentRecord): Promise<void> {
     return this.queueRecordMutation(record.id, () => record);
   }
 
   private queueRecordMutation(
     agentId: string,
-    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord,
+    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord | null,
   ): Promise<void> {
     const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
     const next = prev.then(async () => {
@@ -316,7 +330,7 @@ export class AgentStorage {
       }
 
       const record = mutate(this.cache.get(agentId) ?? null);
-      await this.writeRecord(record);
+      if (record) await this.writeRecord(record);
       return undefined;
     });
 

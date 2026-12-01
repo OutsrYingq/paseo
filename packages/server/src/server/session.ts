@@ -108,6 +108,7 @@ import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-uti
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
+import type { LogicalHost } from "./logical-hosts.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import {
@@ -506,7 +507,21 @@ const nodeSessionFileSystem: SessionFileSystem = {
 // Stub types for features under development (modules not yet available)
 type AgentMcpTransportFactory = () => Promise<unknown>;
 
+const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  get_daemon_config_request: true,
+  set_daemon_config_request: true,
+  fetch_agents_request: true,
+  fetch_agent_request: true,
+  fetch_agent_history_request: true,
+  fetch_workspaces_request: true,
+  update_agent_request: true,
+  "workspace.title.set.request": true,
+  "session.events.set_subscription.request": true,
+  "subscription.release.request": true,
+};
+
 export interface SessionOptions {
+  logicalHost?: LogicalHost;
   connectedHosts?: ConnectedHosts;
   tunnelManager?: TunnelManager;
   sourceId?: string;
@@ -879,6 +894,7 @@ export class Session {
   }
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
   private unsubscribeAgentEvents: (() => void) | null = null;
+  private readonly unsubscribeLogicalAgentRecords?: () => void;
   private unsubscribeProjectMutations: (() => void) | null = null;
   private unsubscribePluginChanges: (() => void) | null = null;
   private unsubscribeUsageReports: (() => void) | null = null;
@@ -946,8 +962,10 @@ export class Session {
   private readonly agentMessages: AgentMessageDelivery;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
+  readonly logicalHost: LogicalHost | undefined;
 
   constructor(options: SessionOptions) {
+    this.logicalHost = options.logicalHost;
     const {
       clientId,
       permissions,
@@ -1311,19 +1329,7 @@ export class Session {
         this.scriptRuntimeStore?.subscribe(listener) ?? (() => {}),
       getClientBufferedAmount: (source) => this.getTransportBufferedAmount(source),
     });
-    this.agentDirectory = new AgentDirectory({
-      manager: this.agentManager,
-      storage: this.agentStorage,
-      workspaces: this.workspaceRegistry,
-      projectLive: (agent) => this.buildAgentPayload(agent),
-      projectStored: (record) => this.buildStoredAgentPayload(record),
-      isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
-      isStoredProviderAvailable: (record) =>
-        isStoredAgentProviderAvailable(
-          record,
-          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
-        ),
-    });
+    this.agentDirectory = this.createAgentDirectory();
     this.agentUpdates = createAgentUpdatesService({
       includesWorkspace: (agent, backgroundVisibility) =>
         this.agentDirectory.includes(agent, backgroundVisibility),
@@ -1345,6 +1351,7 @@ export class Session {
         ),
       logger: this.sessionLogger,
     });
+    this.unsubscribeLogicalAgentRecords = this.subscribeToLogicalAgentRecords();
     this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
     this.createAgentLifecycleDispatch = new CreateAgentLifecycleDispatch({
       lifecycle: this.commandLifecycle,
@@ -1429,7 +1436,8 @@ export class Session {
         this.listAgentPayloads({ workspaceIds, includeBackground: true, includeAncestors: true }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
-      listProviderSubagentActivity: async () => this.agentManager.listProviderSubagentActivity(),
+      listProviderSubagentActivity: async () =>
+        this.logicalHost ? [] : this.agentManager.listProviderSubagentActivity(),
       listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
@@ -1477,6 +1485,34 @@ export class Session {
     );
 
     this.sessionLogger.trace({}, "agent.session.lifecycle.created");
+  }
+
+  private createAgentDirectory(): AgentDirectory {
+    return new AgentDirectory({
+      manager: this.logicalHost ? undefined : this.agentManager,
+      storage: this.agentStorage,
+      workspaces: this.workspaceRegistry,
+      projectLive: (agent) => this.buildAgentPayload(agent),
+      projectStored: (record) => this.buildStoredAgentPayload(record),
+      isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
+      isStoredProviderAvailable: (record) =>
+        this.logicalHost !== undefined ||
+        isStoredAgentProviderAvailable(
+          record,
+          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+        ),
+    });
+  }
+
+  private subscribeToLogicalAgentRecords(): (() => void) | undefined {
+    return this.logicalHost?.onAgentChange((record) => {
+      void this.agentUpdates.forwardStoredAgent(record).catch((err) => {
+        this.sessionLogger.error(
+          { err, agentId: record.id },
+          "Failed to publish logical agent record",
+        );
+      });
+    });
   }
 
   updateAppVersion(appVersion: string | null): void {
@@ -1710,6 +1746,7 @@ export class Session {
   }
 
   async syncWorkspaceGitObserverForWorkspace(workspace: PersistedWorkspaceRecord): Promise<void> {
+    if (this.logicalHost) return;
     if (this.workspaceUpdatesSubscriptions.size === 0 && !this.wantsEvent("checkout_status_update"))
       return;
     const descriptor = await this.describeWorkspaceRecord(workspace);
@@ -1971,13 +2008,13 @@ export class Session {
       this.wantsEvent("agent_permission_resolved") ||
       this.wantsEvent("agent.provider_subagents.update") ||
       this.wantsEvent("agent.background_work.update");
-    if (agents && !this.unsubscribeAgentEvents) this.subscribeToAgentEvents();
+    if (agents && !this.logicalHost && !this.unsubscribeAgentEvents) this.subscribeToAgentEvents();
     if (!agents) {
       this.unsubscribeAgentEvents?.();
       this.unsubscribeAgentEvents = null;
     }
     this.refreshWorkspaceProducers(workspaces);
-    this.refreshCatalogProducers(legacy);
+    if (!this.logicalHost) this.refreshCatalogProducers(legacy);
   }
 
   private refreshWorkspaceProducers(observing: boolean): void {
@@ -2081,6 +2118,7 @@ export class Session {
   }
 
   private async syncWorkspaceMutationObserver(mutation: WorkspaceMutation): Promise<void> {
+    if (this.logicalHost) return;
     if (
       !mutation.workspace ||
       (this.workspaceUpdatesSubscriptions.size === 0 && !this.wantsEvent("checkout_status_update"))
@@ -2478,11 +2516,17 @@ export class Session {
 
   private buildStoredAgentPayload(
     record: StoredAgentRecord,
-    registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+    registeredProviderIds?: ReadonlySet<string>,
   ): AgentSnapshotPayload {
+    if (this.logicalHost) {
+      const payload = buildStoredAgentPayload(record, [], (_provider, options) => options ?? {});
+      // A persisted status from a Worker does not establish liveness on this connection.
+      payload.status = record.lastStatus === "error" ? "error" : "closed";
+      return payload;
+    }
     return buildStoredAgentPayload(
       record,
-      registeredProviderIds,
+      registeredProviderIds ?? new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
       (provider, own) => this.agentManager.effectiveOptionsFor(provider, own),
       this.agentManager.getAgentBackgroundWorkSummary(record.id),
     );
@@ -2510,7 +2554,7 @@ export class Session {
     if (!project) {
       throw new Error(`Project not found for workspace ${workspace.workspaceId}`);
     }
-    const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
+    const snapshot = this.logicalHost ? undefined : this.workspaceRuntimeStore.get(workspace.cwd);
     const checkout = checkoutFromPersistedWorkspacePlacement({
       workspace,
       // COMPAT(workspacePlacementBackfill): added in v0.1.107, remove after 2027-01-15.
@@ -2570,6 +2614,21 @@ export class Session {
               requestType: msg.type,
               error: `Session is not authorized for ${msg.type}`,
               code: msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied",
+            },
+          });
+        }
+        return;
+      }
+      if (this.logicalHost && !Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type)) {
+        const requestId = sessionRequestId(msg);
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              error: `${msg.type} is unavailable on a logical Host without an attached Worker`,
+              code: "unavailable",
             },
           });
         }
@@ -3311,15 +3370,20 @@ export class Session {
       case "agent.provider_subagents.timeline.get.request":
         return this.handleProviderSubagentTimelineRequest(msg, source);
       case "session.events.set_subscription.request": {
+        const events = this.logicalHost
+          ? msg.events.filter(
+              (event) => event === "status.server_info" || event === "status.daemon_config_changed",
+            )
+          : msg.events;
         const owner = this.delivery.begin("events", undefined, async (id) => {
           this.eventSubscriptions.delete(id);
           this.refreshObservationProducers();
-          if (msg.events.includes("checkout_status_update"))
+          if (events.includes("checkout_status_update"))
             await this.reconcileWorkspaceGitObservers();
         });
         this.eventSubscriptions.set(owner.id, {
           owner,
-          events: new Set(msg.events),
+          events: new Set(events),
           notifications: msg.notifications === true,
         });
         this.emitForSource(
@@ -3330,7 +3394,7 @@ export class Session {
           source,
         );
         this.refreshObservationProducers();
-        if (!msg.events.includes("checkout_status_update")) return undefined;
+        if (!events.includes("checkout_status_update")) return undefined;
         return this.reconcileWorkspaceGitObservers().catch(async (error) => {
           await owner.release();
           throw error;
@@ -3443,8 +3507,11 @@ export class Session {
           },
         });
         return undefined;
-      case "set_daemon_config_request":
-        return this.daemonConfigStore.patch(msg.config).then((config) => {
+      case "set_daemon_config_request": {
+        const patched = this.logicalHost
+          ? this.logicalHost.patchConfig(msg.config)
+          : this.daemonConfigStore.patch(msg.config);
+        return patched.then((config) => {
           return this.emit({
             type: "set_daemon_config_response",
             payload: {
@@ -3453,6 +3520,7 @@ export class Session {
             },
           });
         });
+      }
       case "read_project_config_request":
         return this.projectConfigSession.handleReadProjectConfigRequest(msg);
       case "write_project_config_request":
@@ -3811,6 +3879,7 @@ export class Session {
   }
 
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
+    if (this.logicalHost) return;
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
       return;
@@ -4138,10 +4207,9 @@ export class Session {
     );
 
     try {
-      const result = await updateAgentCommand(
-        { agentManager: this.agentManager },
-        { agentId, name, labels },
-      );
+      const result = this.logicalHost
+        ? await this.logicalHost.updateAgent(agentId, name, labels)
+        : await updateAgentCommand({ agentManager: this.agentManager }, { agentId, name, labels });
 
       if (!result.accepted) {
         this.emit({
@@ -4471,7 +4539,8 @@ export class Session {
         },
       });
 
-      await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
+      // Logical sessions, including peers, observe the scoped registry's committed update.
+      if (!this.logicalHost) await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
     } catch (error) {
       this.sessionLogger.error(
         { err: error, workspaceId, requestId },
@@ -6068,7 +6137,10 @@ export class Session {
     // An internal agent, live or recently archived, is addressable by its exact
     // id and nothing else: the caller that created it holds the id, and no
     // listing ever includes it.
-    if (this.agentManager.getAgent(trimmed) || this.agentManager.getRetiredInternalAgent(trimmed)) {
+    if (
+      !this.logicalHost &&
+      (this.agentManager.getAgent(trimmed) || this.agentManager.getRetiredInternalAgent(trimmed))
+    ) {
       return { ok: true, agentId: trimmed };
     }
 
@@ -6079,8 +6151,8 @@ export class Session {
     for (const record of storedRecords) {
       knownIds.add(record.id);
     }
-    for (const agent of this.agentManager.listAgents()) {
-      knownIds.add(agent.id);
+    if (!this.logicalHost) {
+      for (const agent of this.agentManager.listAgents()) knownIds.add(agent.id);
     }
 
     if (knownIds.has(trimmed)) {
@@ -6134,7 +6206,7 @@ export class Session {
   private async readSettledAgent(
     agentId: string,
   ): Promise<{ record: StoredAgentRecord; lastMessage: string | null } | null> {
-    const retired = this.agentManager.getRetiredInternalAgent(agentId);
+    const retired = this.logicalHost ? null : this.agentManager.getRetiredInternalAgent(agentId);
     if (retired) {
       return { record: retired.record, lastMessage: retired.lastMessage };
     }
@@ -6142,11 +6214,16 @@ export class Session {
     if (!record || record.internal) {
       return null;
     }
-    return { record, lastMessage: await this.agentManager.getLastAssistantMessage(agentId) };
+    return {
+      record,
+      lastMessage: this.logicalHost
+        ? null
+        : await this.agentManager.getLastAssistantMessage(agentId),
+    };
   }
 
   private async getAgentPayloadById(agentId: string): Promise<AgentSnapshotPayload | null> {
-    const live = this.agentManager.getAgent(agentId);
+    const live = this.logicalHost ? null : this.agentManager.getAgent(agentId);
     if (live) {
       const payload = await this.buildAgentPayload(live);
       return this.isProviderVisibleToClient(payload.provider) ? payload : null;
@@ -6412,11 +6489,7 @@ export class Session {
     const resolvedProjectRecord =
       projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
 
-    let diffStat: { additions: number; deletions: number } | null = null;
-    const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
-    if (snapshot?.git.diffStat) {
-      diffStat = snapshot.git.diffStat;
-    }
+    const runtime = await this.describeWorkspaceRuntime(workspace, resolvedProjectRecord);
 
     const worktreeSlug =
       workspace.isPaseoOwnedWorktree && workspace.worktreeRoot
@@ -6433,7 +6506,6 @@ export class Session {
       projectCustomIconRevision: resolvedProjectRecord?.customIconRevision ?? null,
       projectRootPath: resolvedProjectRecord?.rootPath ?? workspace.cwd,
       workspaceDirectory: workspace.cwd,
-      setupStatus: this.workspaceSetupObservation.status(workspace),
       worktreeSlug,
       projectKind: (resolvedProjectRecord?.kind ?? "directory") === "git" ? "git" : "non_git",
       workspaceKind: workspace.kind,
@@ -6449,13 +6521,26 @@ export class Session {
       statusEnteredAt: null,
       activityAt: null,
       createdAt: workspace.createdAt,
-      diffStat,
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      ...runtime,
       ...(resolvedProjectRecord
         ? {
             project: await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord),
           }
         : {}),
+    };
+  }
+
+  private async describeWorkspaceRuntime(
+    workspace: PersistedWorkspaceRecord,
+    project: PersistedProjectRecord | null,
+  ): Promise<Pick<WorkspaceDescriptorPayload, "diffStat" | "setupStatus" | "scripts">> {
+    if (this.logicalHost) {
+      return { diffStat: null, setupStatus: null, scripts: [] };
+    }
+    return {
+      diffStat: this.workspaceRuntimeStore.get(workspace.cwd)?.git.diffStat ?? null,
+      setupStatus: this.workspaceSetupObservation.status(workspace),
+      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, project),
     };
   }
 
@@ -6569,7 +6654,7 @@ export class Session {
     if (workspace.title != null) {
       return workspace.title;
     }
-    if (options.includeGitData && workspace.kind !== "directory") {
+    if (!this.logicalHost && options.includeGitData && workspace.kind !== "directory") {
       const snapshot =
         options.snapshot !== undefined
           ? options.snapshot
@@ -6588,7 +6673,7 @@ export class Session {
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
   }): Promise<WorkspaceDescriptorPayload> {
-    if (input.includeGitData && input.workspace.kind !== "directory") {
+    if (!this.logicalHost && input.includeGitData && input.workspace.kind !== "directory") {
       return this.describeWorkspaceRecordWithGitData(input.workspace, input.projectRecord);
     }
     return this.describeWorkspaceRecord(input.workspace, input.projectRecord);
@@ -7802,6 +7887,7 @@ export class Session {
   }
 
   private async reconcileWorkspaceGitObservers(): Promise<void> {
+    if (this.logicalHost) return;
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
@@ -10007,6 +10093,7 @@ export class Session {
   public async cleanup(): Promise<void> {
     this.sessionLogger.trace({}, "agent.session.lifecycle.cleanup");
     this.isCleanedUp = true;
+    this.unsubscribeLogicalAgentRecords?.();
     this.unsubscribeSetupObservation();
     await this.delivery.close();
 

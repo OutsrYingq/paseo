@@ -508,3 +508,32 @@ Agent and terminal environments are unchanged. System proxy settings and SOCKS-o
 1. **Local daemon** (default): `paseo daemon start` on `127.0.0.1:6767`
 2. **Managed desktop**: Electron uses the server package’s local-instance lifecycle capability for sanitized launch, published readiness, and captured-PID stop. Only Desktop's own launch writes `desktopManaged: true` to `paseo.pid`. The CLI launch path removes the flag. While Desktop manages the built-in daemon, an app update or a version mismatch replaces any `desktopManaged` daemon, including one that an earlier Desktop session left running. Bundled CLIs before v0.9.0 exported the flag, so a daemon that one of them started also carries it and is replaced. Quit, Settings, and host removal stop only a daemon that the current session launched, matched by `{pid, startedAt}`. A daemon that the user started through the CLI is attach-only. Explicit attached Stop requires a confirmation naming the captured home/PID. Ordinary Restart uses the worker RPC on every app platform.
 3. **Remote + relay**: Daemon behind firewall, relay bridges with E2E encryption
+
+### Central logical Hosts
+
+Set `PASEO_LOGICAL_HOSTS` on a deployment supervisor to opt in. It is a JSON array of entries:
+
+```json
+[
+  {
+    "host": "worker-a.example.invalid",
+    "scope": "worker-a",
+    "serverId": "srv_original_a",
+    "hostname": "Worker A",
+    "passwordEnv": "WORKER_A_PASSWORD"
+  },
+  {
+    "host": "worker-b.example.invalid",
+    "scope": "worker-b",
+    "serverId": "srv_original_b",
+    "hostname": "Worker B",
+    "passwordEnv": "WORKER_B_PASSWORD"
+  }
+]
+```
+
+Use a single TCP listener on a private network reachable only through the trusted ingress. Preserve the original `Host` authority and the existing WebSocket transport; a port in the incoming authority must also be in the configured `host`. The comparison is case-insensitive and exact, without suffix matching or forwarded-header overrides. A match selects the credentials and records to use; a password authenticates the connection. Inject each distinct password through its referenced secret environment variable. Use the original `serverId` for a saved direct Desktop connection. Changing a `scope` selects a different record directory.
+
+One process serves every configured Host. Each scope owns `config.json`, `agents/` and `projects/` under `$PASEO_HOME/logical-hosts/host-<scope>/`. Populate recorded projects, workspaces and agents in those directories before launch; there is no remote import or Worker discovery. Existing config RPCs read and write agent profiles and provider preferences/tool policy. Directory subscriptions read scoped records and observe committed record edits. Reconnecting within the grace period can reuse a Session only for the same scope, principal and client ID. A daemon restart keeps records and Host IDs, not live Session objects.
+
+There is no Agent execution, live history, provider discovery, terminal, file/Git, Browser Use, relay, Connected Hosts, or plugin runtime for these domains. The TCP listener exposes `/ws` and a process-only `/api/health`; other HTTP endpoints are unavailable. Provider policy is stored, not applied to a running Worker. Profile read/write works via the original SDK. Desktop's Profile editor also requires `agentConfigApply`, which this mode does not advertise; saved direct Desktop connections can still reconnect. With `PASEO_LOGICAL_HOSTS` unset, the usual single-Host behavior applies.
