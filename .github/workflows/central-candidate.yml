@@ -1,0 +1,106 @@
+name: Central candidate image
+
+on:
+  push:
+    branches: [ap-develop]
+    paths:
+      - ".github/workflows/central-candidate.yml"
+      - ".dockerignore"
+      - ".npmrc"
+      - "docker/base/**"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig*.json"
+      - "patches/**"
+      - "scripts/postinstall-patches.mjs"
+      - "scripts/is-main-module.mjs"
+      - "scripts/trace-daemon.mjs"
+      - "scripts/build-daemon-web-ui.mjs"
+      - "scripts/clean-package-dist.mjs"
+      - "packages/*/package.json"
+      - "packages/app/**"
+      - "packages/cli/**"
+      - "packages/client/**"
+      - "packages/expo-two-way-audio/**"
+      - "packages/highlight/**"
+      - "packages/plugin/**"
+      - "packages/protocol/**"
+      - "packages/react-native-enriched-markdown/**"
+      - "packages/relay/**"
+      - "packages/server/**"
+      - "plugins/**"
+      - "skills/**"
+      - "!**/*.test.*"
+      - "!**/e2e/**"
+
+concurrency:
+  group: central-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    if: github.repository == 'OutsrYingq/paseo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/outsryingq/paseo-central:sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build Central image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/base/Dockerfile
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          load: true
+          cache-from: type=gha,scope=paseo-central
+          cache-to: type=gha,scope=paseo-central,mode=max
+
+      - name: Smoke Central startup
+        env:
+          PASEO_LOGICAL_HOSTS: >-
+            [{"host":"central-smoke.invalid","scope":"smoke","serverId":"central-smoke","hostname":"Central smoke","passwordEnv":"CENTRAL_SMOKE_PASSWORD"}]
+          CENTRAL_SMOKE_PASSWORD: central-ci-smoke
+          PASEO_RELAY_ENABLED: "false"
+        run: |
+          container=$(docker run -d --network none \
+            -e PASEO_LOGICAL_HOSTS -e CENTRAL_SMOKE_PASSWORD -e PASEO_RELAY_ENABLED "$IMAGE")
+          trap 'docker rm -fv "$container" >/dev/null' EXIT
+          deadline=$((SECONDS + 30))
+          while (( SECONDS < deadline )); do
+            if docker exec "$container" curl -fsS --max-time 1 http://127.0.0.1:6767/api/health 2>/dev/null \
+              | jq -e '.status == "ok"' >/dev/null; then
+              exit 0
+            fi
+            [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || break
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image and report its digest
+        run: |
+          docker push "$IMAGE"
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Central image `%s@%s` from commit `%s`\n' \
+            "${IMAGE%:*}" "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
