@@ -68,8 +68,15 @@ export class LogicalHost {
   }
 
   getWorkerRuntime(): WorkerHostRuntime | undefined {
-    const target = this.identity.workerBridge;
-    if (target) this.workerRuntime ??= createWorkerHostRuntime(this, target, this.logger);
+    const { workerBridge, workerBridgeTargetFile } = this.identity;
+    if (workerBridge) {
+      this.workerRuntime ??= createWorkerHostRuntime(
+        this,
+        workerBridge,
+        workerBridgeTargetFile,
+        this.logger,
+      );
+    }
     return this.workerRuntime;
   }
 

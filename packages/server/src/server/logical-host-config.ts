@@ -1,3 +1,6 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { hashDaemonPassword } from "./auth.js";
 
@@ -15,6 +18,45 @@ const WorkerBridgeSchema = z.strictObject({
 
 export type WorkerBridgeTarget = Readonly<z.infer<typeof WorkerBridgeSchema>>;
 
+const WorkerBridgeTargetFileSchema = z.strictObject({ target: WorkerBridgeSchema.nullable() });
+const MAX_TARGET_FILE_BYTES = 32 * 1024;
+
+export async function readWorkerBridgeTarget(file: string): Promise<WorkerBridgeTarget> {
+  let text: string;
+  try {
+    // Read one inode even if the publisher replaces the path during this launch.
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > MAX_TARGET_FILE_BYTES) throw new Error();
+      const bytes = Buffer.allocUnsafe(stat.size);
+      for (let offset = 0; offset < bytes.length; ) {
+        const { bytesRead: count } = await handle.read(bytes, offset, bytes.length - offset, null);
+        if (count === 0) throw new Error();
+        offset += count;
+      }
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    throw new Error(
+      "Worker bridge target unavailable: cannot read target file (expected a regular file up to 32 KiB)",
+    );
+  }
+
+  let input: unknown;
+  try {
+    input = JSON.parse(text);
+  } catch {
+    throw new Error("Worker bridge target unavailable: malformed target file JSON");
+  }
+  const parsed = WorkerBridgeTargetFileSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Worker bridge target unavailable: invalid target file");
+  if (parsed.data.target === null) throw new Error("Worker bridge target unavailable: no target");
+  return parsed.data.target;
+}
+
 const HostEntriesSchema = z
   .array(
     z.strictObject({
@@ -24,6 +66,7 @@ const HostEntriesSchema = z
       hostname: z.string().trim().min(1),
       passwordEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
       workerBridge: WorkerBridgeSchema.optional(),
+      workerBridgeTargetFile: z.string().refine(isAbsolute).optional(),
     }),
   )
   .min(1);
@@ -54,9 +97,22 @@ export function resolveLogicalHostConfigs(env: NodeJS.ProcessEnv): LogicalHostCo
   ) {
     throw new Error("PASEO_LOGICAL_HOSTS requires distinct Worker bridge bindings");
   }
+  const targetFiles = new Set<string>();
+  for (const { workerBridge, workerBridgeTargetFile } of parsed.data) {
+    if (workerBridgeTargetFile === undefined) continue;
+    if (!workerBridge) {
+      throw new Error("PASEO_LOGICAL_HOSTS workerBridgeTargetFile requires workerBridge");
+    }
+    const path = resolve(workerBridgeTargetFile);
+    const key = process.platform === "win32" ? path.toLowerCase() : path;
+    if (targetFiles.has(key)) {
+      throw new Error("PASEO_LOGICAL_HOSTS requires distinct Worker bridge target files");
+    }
+    targetFiles.add(key);
+  }
   const passwords = new Set<string>();
   const hosts: LogicalHostConfig[] = [];
-  for (const { host, scope, serverId, hostname, passwordEnv, workerBridge } of parsed.data) {
+  for (const { passwordEnv, ...entry } of parsed.data) {
     const password = env[passwordEnv]?.trim();
     // Bcrypt authenticates at most 72 bytes. A longer value could coincide with another host's.
     if (!password || Buffer.byteLength(password) > 72 || passwords.has(password)) {
@@ -64,12 +120,8 @@ export function resolveLogicalHostConfigs(env: NodeJS.ProcessEnv): LogicalHostCo
     }
     passwords.add(password);
     hosts.push({
-      host,
-      scope,
-      serverId,
-      hostname,
+      ...entry,
       passwordHash: hashDaemonPassword(password),
-      workerBridge,
     });
   }
   return hosts;
