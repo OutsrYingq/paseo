@@ -326,6 +326,10 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false') }}
     runs-on: windows-latest
+    env:
+      # Suites spawn their own daemons, Git processes, and plugin or terminal children.
+      # Serialize files so those subprocesses do not compete across Vitest workers.
+      VITEST_MAX_WORKERS: "1"
     steps:
       - *server_capacity
       - *server_checkout
