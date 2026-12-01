@@ -36,6 +36,12 @@ import {
 } from "../../file-explorer/service.js";
 import { workspaceFileObserver, type FileObserver } from "../../file-explorer/observer.js";
 import { getProjectIcon } from "../../../utils/project-icon.js";
+import type { WorkerBridgeTarget } from "../../logical-host-config.js";
+import {
+  listWorkerWorkspaceEntries,
+  readWorkerWorkspaceFile,
+} from "../../worker-workspace-reader.js";
+import type { WorkspaceRegistry } from "../../workspace-registry.js";
 
 /**
  * What a workspace file-access request reaches outside its own domain: the
@@ -373,6 +379,46 @@ export class WorkspaceFilesSession {
         source,
       );
     }
+  }
+
+  async handleWorkerFileExplorerRequest(
+    request: FileExplorerRequest,
+    {
+      target,
+      workspaces,
+      signal,
+    }: {
+      target: WorkerBridgeTarget | (() => Promise<WorkerBridgeTarget>) | undefined;
+      workspaces: Pick<WorkspaceRegistry, "listActive">;
+      signal: AbortSignal;
+    },
+    source?: object,
+  ): Promise<void> {
+    const { cwd, mode, requestId } = request;
+    const payload: Extract<SessionOutboundMessage, { type: "file_explorer_response" }>["payload"] =
+      { cwd, path: request.path ?? ".", mode, requestId, directory: null, file: null, error: null };
+    try {
+      if (signal.aborted) return;
+      const workspace = (await workspaces.listActive()).find((record) => record.cwd === cwd);
+      if (!workspace) throw new Error("Worker workspace not found");
+      const binding = typeof target === "function" ? await target() : target;
+      if (!binding) throw new Error("Worker bridge unavailable");
+
+      const location = { cwd: workspace.cwd, path: request.path ?? "", signal };
+      if (mode === "list") {
+        payload.directory = await listWorkerWorkspaceEntries(binding, location);
+        payload.path = payload.directory.path;
+      } else {
+        payload.file = await readWorkerWorkspaceFile(binding, {
+          ...location,
+          maxBytes: request.maxBytes,
+        });
+        payload.path = payload.file.path;
+      }
+    } catch (error) {
+      payload.error = getErrorMessage(error);
+    }
+    if (!signal.aborted) this.host.emit({ type: "file_explorer_response", payload }, source);
   }
 
   handleFileUploadRequest(request: FileUploadRequest, ownership: SessionDelivery): void {

@@ -537,6 +537,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   list_provider_modes_request: true,
   get_providers_snapshot_request: true,
   refresh_providers_snapshot_request: true,
+  file_explorer_request: true,
 };
 
 const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
@@ -3776,6 +3777,17 @@ export class Session {
   ): Promise<void> | undefined {
     switch (msg.type) {
       case "file_explorer_request":
+        if (this.logicalHost) {
+          return this.workspaceFilesSession.handleWorkerFileExplorerRequest(
+            msg,
+            {
+              target: this.logicalHost.getWorkerRuntime()?.resolveTarget,
+              workspaces: this.logicalHost.workspaces,
+              signal: this.delivery.requestSignal,
+            },
+            source,
+          );
+        }
         return this.workspaceFilesSession.handleFileExplorerRequest(msg, source);
       case "fs.file.subscribe.request":
         return this.workspaceFilesSession.handleFileSubscribeRequest(msg, this.delivery);
