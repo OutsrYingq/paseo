@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
 import { DaemonConfigStore } from "./daemon-config-store.js";
@@ -70,6 +71,19 @@ export class LogicalHost {
     const target = this.identity.workerBridge;
     if (target) this.workerRuntime ??= createWorkerHostRuntime(this, target, this.logger);
     return this.workerRuntime;
+  }
+
+  getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
+    const runtime = this.workerRuntime;
+    if (!runtime) return [];
+    const candidates = runtime.agentManager.getRuntimeCleanupCandidates();
+    for (const candidate of candidates) {
+      Object.assign(candidate, {
+        scope: this,
+        isProtected: () => runtime.agentMessages.hasPending(candidate.agentId),
+      });
+    }
+    return candidates;
   }
 
   async close(): Promise<void> {

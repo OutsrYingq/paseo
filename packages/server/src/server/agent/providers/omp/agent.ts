@@ -2775,6 +2775,10 @@ export class OmpAgentClient implements AgentClient {
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
     const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const requestedThinking = options?.workerOverrides?.thinkingOptionId;
+    if (requestedThinking && !isOmpThinkingLevel(requestedThinking)) {
+      throw new Error(`Unsupported Worker OMP thinking level '${requestedThinking}'`);
+    }
 
     if (options?.purpose === "history" && !this.launchWorker) {
       return new OmpHistorySession(
@@ -2808,7 +2812,20 @@ export class OmpAgentClient implements AgentClient {
         resumeConfig.config,
         startInput,
       );
-      const resumedState = await this.applyResumeModel(runtimeSession, resumeConfig.model);
+      let resumedState = await this.applyResumeModel(runtimeSession, resumeConfig.model);
+      if (options?.workerOverrides?.model && modelToId(resumedState.model) !== resumeConfig.model) {
+        throw new Error(`Unavailable Worker OMP model '${resumeConfig.model}'`);
+      }
+      if (
+        isOmpThinkingLevel(requestedThinking) &&
+        resumedState.thinkingLevel !== requestedThinking
+      ) {
+        await runtimeSession.setThinkingLevel(requestedThinking);
+        resumedState = await runtimeSession.getState();
+        if (resumedState.thinkingLevel !== requestedThinking) {
+          throw new Error(`Worker OMP did not apply thinking level '${requestedThinking}'`);
+        }
+      }
       const config = {
         ...resumeConfig.config,
         model: modelToId(resumedState.model) ?? resumeConfig.config.model,

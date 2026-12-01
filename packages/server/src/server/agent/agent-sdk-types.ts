@@ -735,6 +735,8 @@ export interface AgentResumeSessionOptions {
   purpose?: AgentResumePurpose;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
+  /** Explicit changes requested by a Worker Host caller, subject to native validation. */
+  workerOverrides?: Pick<Partial<AgentSessionConfig>, "model" | "modeId" | "thinkingOptionId">;
 }
 
 /**

@@ -215,3 +215,13 @@ AP v1 ends the process when the link is lost. After sending `START`, Central
 requires both stream EOFs and `FINISHED` before it reports a successful
 explicit close. The ordinary SDK receipt handles duplicate message IDs.
 A saved native session on the same Worker may be resumed in a new process.
+
+On a cold start, Central uses the workspace path currently registered for the
+Host. Archived workspaces and workspaces with automation blocked cannot start
+a remote session. A cold SDK `resumeAgent` can set the model, mode, or thinking
+level. An open or opening agent rejects these overrides. Command listings use
+an existing agent on the selected Host.
+
+The daemon's idle runtime cleanup setting also applies to Worker-backed agents.
+Cleanup uses the same hour-long idle interval, evaluates pending work within
+each Host, and keeps the registered agent available for a later resume.

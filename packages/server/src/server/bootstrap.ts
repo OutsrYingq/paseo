@@ -1598,11 +1598,16 @@ export async function createPaseoDaemon(
   });
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
-    enabled: !logicalHosts && daemonConfigStore.get().idleRuntimeCleanup !== false,
-    runtimes: () => agentManager.getRuntimeCleanupCandidates(),
-    isProtected: (agentId) =>
-      finishSubscriptions.hasPendingForCaller(agentId) ||
-      (wsServer?.agentMessages.hasPending(agentId) ?? false),
+    enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
+    runtimes: logicalHosts
+      ? () =>
+          Array.from(logicalHosts.values()).flatMap((host) => host.getRuntimeCleanupCandidates())
+      : () => agentManager.getRuntimeCleanupCandidates(),
+    isProtected: logicalHosts
+      ? undefined
+      : (agentId) =>
+          finishSubscriptions.hasPendingForCaller(agentId) ||
+          (wsServer?.agentMessages.hasPending(agentId) ?? false),
     logger,
   });
 

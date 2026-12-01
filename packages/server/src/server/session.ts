@@ -117,11 +117,11 @@ import {
 } from "./lifecycle-reasons.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import {
-  assertWorkspaceAutomationAllowed,
   assertWorkspaceAutomationAllowedForWorkspace,
   clearWorkspaceAutomationBlock,
   formatWorkspaceAutomationBlockedMessage,
   isCheckoutUntrusted,
+  requireWorkerWorkspacePath,
 } from "./workspace-automation-gate.js";
 import {
   WorkspaceLabelError,
@@ -532,6 +532,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   resume_agent_request: true,
   fetch_agent_timeline_request: true,
   "agent.timeline.set_subscription.request": true,
+  list_commands_request: true,
   list_provider_models_request: true,
   list_provider_modes_request: true,
   get_providers_snapshot_request: true,
@@ -1528,7 +1529,7 @@ export class Session {
       }
       const normalized = posix.normalize(cwd);
       const workspaces = await this.workspaceRegistry.listAll();
-      return this.workerWorkspacePath(
+      return requireWorkerWorkspacePath(
         workspaces.find(
           (workspace) => !workspace.archivedAt && posix.normalize(workspace.cwd) === normalized,
         ) ?? null,
@@ -4218,7 +4219,6 @@ export class Session {
     record: StoredAgentRecord;
     didUnarchive: boolean;
     originalArchivedAt: string | null;
-    workerCwd?: string;
   } | null> {
     const records = await this.agentStorage.listByProviderSession(
       handle.provider,
@@ -4239,10 +4239,8 @@ export class Session {
     if (!matched) {
       return null;
     }
-    let workerCwd: string | undefined;
-    if (this.workerHost) {
-      if (matched.internal || !matched.workspaceId || !matched.persistence) return null;
-      workerCwd = this.workerWorkspacePath(await this.workspaceRegistry.get(matched.workspaceId));
+    if (this.workerHost && (matched.internal || !matched.workspaceId || !matched.persistence)) {
+      return null;
     }
     const didUnarchive = await unarchiveAgentState(
       this.agentStorage,
@@ -4253,7 +4251,6 @@ export class Session {
       record: matched,
       didUnarchive,
       originalArchivedAt: matched.archivedAt ?? null,
-      workerCwd,
     };
   }
 
@@ -5235,14 +5232,6 @@ export class Session {
     }
   }
 
-  private workerWorkspacePath(workspace: PersistedWorkspaceRecord | null): string {
-    if (!workspace || workspace.archivedAt) throw new Error("Worker workspace not found");
-    assertWorkspaceAutomationAllowed(workspace.untrustedSource);
-    if (!posix.isAbsolute(workspace.cwd))
-      throw new Error("Worker workspace path must be POSIX absolute");
-    return posix.normalize(workspace.cwd);
-  }
-
   private async createSessionAgent(
     msg: CreateAgentRequestMessage,
     agentId?: string,
@@ -5402,7 +5391,7 @@ export class Session {
         }
         return {
           workspaceId,
-          cwd: this.workerHost ? this.workerWorkspacePath(workspace) : workspace.cwd,
+          cwd: this.workerHost ? requireWorkerWorkspacePath(workspace) : workspace.cwd,
         };
       },
       createWorkspace: async () => ({
@@ -5423,6 +5412,25 @@ export class Session {
       intent,
       background: inheritAgentBackground(request.background, callerAgent),
       createdDirectoryWorkspace: !createdWorktree && !request.workspaceId && !callerAgent,
+    };
+  }
+
+  private workerResumeOverrides(overrides: Partial<AgentSessionConfig> | undefined) {
+    const { cwd: _clientCwd, model, modeId, thinkingOptionId, ...unsupported } = overrides ?? {};
+    const [unsupportedKey] = Object.keys(unsupported);
+    if (unsupportedKey) throw new Error(`Unsupported Worker resume override: ${unsupportedKey}`);
+    for (const [key, value] of Object.entries({ model, modeId, thinkingOptionId })) {
+      if (value !== undefined && (!value.trim() || value !== value.trim() || value === "default")) {
+        throw new Error(`Invalid Worker resume override: ${key}`);
+      }
+    }
+    if (model === undefined && modeId === undefined && thinkingOptionId === undefined) {
+      return undefined;
+    }
+    return {
+      ...(model !== undefined && { model }),
+      ...(modeId !== undefined && { modeId }),
+      ...(thinkingOptionId !== undefined && { thinkingOptionId }),
     };
   }
 
@@ -5459,17 +5467,19 @@ export class Session {
       `Resuming agent ${handle.sessionId} (${handle.provider})`,
     );
     try {
+      const resumeOverrides = this.workerHost ? this.workerResumeOverrides(overrides) : undefined;
       const matched = await this.unarchiveAgentByHandle(handle);
       if (this.workerHost && !matched) {
         throw new Error("No saved agent for this native session on the Worker Host");
       }
       let snapshot: ManagedAgent;
       try {
-        if (matched?.workerCwd) {
+        if (this.workerHost && matched) {
           snapshot = await ensureAgentLoaded(matched.record.id, {
             agentManager: this.agentManager,
             agentStorage: this.agentStorage,
-            workspaceCwd: matched.workerCwd,
+            resumeOverrides,
+            requirePersistence: true,
             purpose: "interactive",
             logger: this.sessionLogger,
           });
@@ -5488,7 +5498,7 @@ export class Session {
         throw error;
       }
       await unarchiveAgentState(this.agentStorage, this.agentManager, snapshot.id);
-      if (!matched?.workerCwd) await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
+      if (!this.workerHost) await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
       await this.agentUpdates.forwardLiveAgent(snapshot);
       const timelineSize = this.agentManager.getTimeline(snapshot.id).length;
       if (requestId) {
@@ -5969,7 +5979,8 @@ export class Session {
       const existing = this.agentManager.getAgent(agentId);
       const stored = existing ? null : await this.agentStorage.get(agentId);
       const agent =
-        existing || (stored && !stored.archivedAt)
+        (existing && (!this.workerHost || !existing.internal)) ||
+        (stored && !stored.archivedAt && (!this.workerHost || !stored.internal))
           ? await ensureAgentLoaded(agentId, {
               agentManager: this.agentManager,
               agentStorage: this.agentStorage,
@@ -5992,6 +6003,7 @@ export class Session {
       }
 
       if (!agent && draftConfig) {
+        if (this.workerHost) throw new Error("Worker Hosts only list commands for existing agents");
         const sessionConfig: AgentSessionConfig = {
           provider: draftConfig.provider,
           cwd: expandTilde(draftConfig.cwd),
@@ -9199,6 +9211,7 @@ export class Session {
         agentStorage: this.agentStorage,
         logger: this.sessionLogger,
         purpose: "history",
+        requirePersistence: this.workerHost,
       });
       const agentPayload = await this.buildAgentPayload(snapshot);
 

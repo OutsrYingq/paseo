@@ -12,6 +12,7 @@ import type { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
+import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
 
 export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 
@@ -43,7 +44,8 @@ export function createWorkerHostRuntime(
   const agentManager = new AgentManager({
     ...providerSnapshotManager.getAgentManagerProviderState(),
     registry: host.agents,
-    workerWorkspacePaths: true,
+    resolveWorkerWorkspaceCwd: async (workspaceId) =>
+      requireWorkerWorkspacePath(workspaceId ? await host.workspaces.get(workspaceId) : null),
     paseoToolsEnabled: false,
     logger,
   });

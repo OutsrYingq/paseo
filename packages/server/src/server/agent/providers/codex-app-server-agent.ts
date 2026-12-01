@@ -50,7 +50,7 @@ import type { Logger } from "pino";
 
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import type { NativeRpcProcess } from "./native-rpc-process.js";
-import type { WorkerLaunch } from "../../worker-bridge-process.js";
+import { WorkerBridgeProcess, type WorkerLaunch } from "../../worker-bridge-process.js";
 import { randomUUID } from "node:crypto";
 import { Dirent } from "node:fs";
 import fs from "node:fs/promises";
@@ -3968,6 +3968,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     private readonly autoReviewEnabled: boolean = false,
     private readonly agentId?: string,
     private readonly initialResumePurpose: "interactive" | "history" = "interactive",
+    private readonly workerOverrides?: AgentResumeSessionOptions["workerOverrides"],
   ) {
     this.logger = logger.child({
       module: "agent",
@@ -4092,6 +4093,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
       this.speedModels =
         CodexModelListResponseSchema.parse(await client.request("model/list", {})).data ?? [];
+      this.validateWorkerResumeOptions();
       this.normalizeSpeed();
       await this.loadResolvedConfig();
       await this.loadCollaborationModes();
@@ -4293,6 +4295,29 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private hasPlanCollaborationMode(): boolean {
     return this.findCollaborationMode("plan") !== null;
+  }
+
+  private validateWorkerResumeOptions(): void {
+    const overrides = this.workerOverrides;
+    if (!overrides?.model && !overrides?.thinkingOptionId) return;
+    const model = this.config.model
+      ? this.speedModels.find(
+          (entry) => entry.id === this.config.model || entry.model === this.config.model,
+        )
+      : (this.speedModels.find((entry) => entry.isDefault) ?? this.speedModels[0]);
+    if (!model)
+      throw new Error(`Unavailable Worker Codex model '${this.config.model ?? "default"}'`);
+    if (
+      overrides.thinkingOptionId &&
+      !model.supportedReasoningEfforts?.some(
+        (entry) => entry.reasoningEffort === overrides.thinkingOptionId,
+      ) &&
+      model.defaultReasoningEffort !== overrides.thinkingOptionId
+    ) {
+      throw new Error(
+        `Unsupported Worker Codex thinking level '${overrides.thinkingOptionId}' for '${model.id}'`,
+      );
+    }
   }
 
   private resolveCollaborationMode(): {
@@ -4602,6 +4627,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       cwd: this.config.cwd ?? null,
       excludeTurns: true,
     };
+    if (this.workerOverrides?.model) params.model = this.config.model;
     if (this.deps.customCodexConfig) {
       // Resume otherwise prefers the provider stored on the thread, including
       // the unnamespaced key emitted by earlier Paseo versions.
@@ -8502,6 +8528,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       autoReviewEnabled,
       launchContext?.agentId,
       options?.purpose ?? "interactive",
+      options?.workerOverrides,
     );
     await session.connect();
     return session;
@@ -8516,9 +8543,12 @@ export class CodexAppServerAgentClient implements AgentClient {
     const { client } = await codexAppServerStartup.start({
       stateDirKey: codexStartupStateDirKey(environment),
       spawn,
-      createClient: (child) =>
-        ("pid" in child && this.deps._createCodexClient?.(child, this.logger, () => ({}))) ||
-        new CodexAppServerClient(child, this.logger),
+      createClient: (child) => {
+        if (!(child instanceof WorkerBridgeProcess) && this.deps._createCodexClient) {
+          return this.deps._createCodexClient(child, this.logger, () => ({}));
+        }
+        return new CodexAppServerClient(child, this.logger);
+      },
       initializeParams: buildCodexAppServerInitializeParams(),
       logger: this.logger,
     });

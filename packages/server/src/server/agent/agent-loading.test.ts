@@ -121,6 +121,53 @@ test("concurrent loads of the same stored agent ID use their own manager and rec
   }
 });
 
+test("explicit resume overrides cannot join an opening session or change a live one", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-resume-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClients().codex!;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const manager = new AgentManager({
+    registry: storage,
+    logger,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/registered",
+    clients: {
+      codex: {
+        provider: base.provider,
+        capabilities: base.capabilities,
+        createSession: base.createSession.bind(base),
+        fetchCatalog: base.fetchCatalog.bind(base),
+        isAvailable: base.isAvailable.bind(base),
+        resumeSession: async (...args) => {
+          entered.resolve();
+          await release.promise;
+          return base.resumeSession(...args);
+        },
+      },
+    },
+  });
+  const id = "00000000-0000-4000-8000-000000000404";
+  const deps = { agentManager: manager, agentStorage: storage, logger };
+  try {
+    await manager.createAgent({ provider: "codex", cwd: root }, id, { workspaceId: "workspace-a" });
+    await manager.closeAgent(id);
+    const opening = ensureAgentLoaded(id, deps);
+    await Promise.race([entered.promise, opening]);
+    const overrides = { ...deps, resumeOverrides: { thinkingOptionId: "high" } };
+    await expect(ensureAgentLoaded(id, overrides)).rejects.toThrow("agent is opening");
+    release.resolve();
+    await opening;
+    await expect(ensureAgentLoaded(id, overrides)).rejects.toThrow("open agent");
+  } finally {
+    release.resolve();
+    await manager.closeAgent(id);
+    await manager.flush();
+    await storage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("resuming a stored agent keeps its unread flag and its last-activity time", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agent-loading-resume-"));
   const logger = createTestLogger();
