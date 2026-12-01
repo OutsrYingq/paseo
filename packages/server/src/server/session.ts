@@ -530,6 +530,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   cancel_agent_request: true,
   agent_permission_response: true,
   resume_agent_request: true,
+  refresh_agent_request: true,
   fetch_agent_timeline_request: true,
   "agent.timeline.set_subscription.request": true,
   list_commands_request: true,
@@ -827,6 +828,8 @@ function resolveAgentSubscriptionSnapshotIds(
 
 // Connections on one daemon share refreshes; independent managers own independent agents.
 const pendingAgentRefreshes = new WeakMap<AgentManager, Map<string, Promise<ManagedAgent>>>();
+// Direct sends and held queue receipts aren't reported by delivery.hasPending().
+const pendingWorkerSends = new WeakMap<AgentManager, Map<string, number>>();
 
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
@@ -5628,7 +5631,7 @@ export class Session {
     this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);
 
     try {
-      await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
+      if (!this.workerHost) await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
       // Runtime replacement is serialized, but the reply also needs provider history.
       // Another replacement during hydration can remove the agent before that reply.
       // Share the whole reload and hydration across connections, including failures.
@@ -5687,6 +5690,14 @@ export class Session {
   }
 
   private async refreshAgentFromPersistence(agentId: string): Promise<ManagedAgent> {
+    if (this.workerHost) {
+      return this.agentManager.refreshWorkerAgentSession(
+        agentId,
+        () =>
+          pendingWorkerSends.get(this.agentManager)?.has(agentId) === true ||
+          this.agentMessages.hasPending(agentId),
+      );
+    }
     await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
     let snapshot: ManagedAgent;
     const existing = this.agentManager.getAgent(agentId);
@@ -9866,6 +9877,7 @@ export class Session {
             send,
           })
         : send(async () => {});
+      if (this.workerHost) this.trackWorkerSend(agentId, sent);
       void sent.catch((error) => {
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
@@ -9902,6 +9914,18 @@ export class Session {
         },
       });
     }
+  }
+
+  private trackWorkerSend(agentId: string, sent: Promise<unknown>): void {
+    const pending = pendingWorkerSends.get(this.agentManager) ?? new Map<string, number>();
+    pendingWorkerSends.set(this.agentManager, pending);
+    pending.set(agentId, (pending.get(agentId) ?? 0) + 1);
+    const release = () => {
+      const remaining = pending.get(agentId)! - 1;
+      if (remaining > 0) pending.set(agentId, remaining);
+      else pending.delete(agentId);
+    };
+    void sent.then(release, release);
   }
 
   private async handleWaitForFinish(

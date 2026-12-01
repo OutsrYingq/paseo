@@ -994,6 +994,7 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly collectingRuntimes = new Set<string>();
+  private readonly refreshingWorkerRuntimes = new Set<string>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -2135,10 +2136,89 @@ export class AgentManager {
     );
   }
 
+  /** Replace only an idle, persisted runtime already owned by this Worker Host. */
+  refreshWorkerAgentSession(
+    agentId: string,
+    hasPendingDelivery: () => boolean,
+  ): Promise<ManagedAgent> {
+    const requestedSession = this.agents.get(agentId)?.session;
+    return this.trackAgentRegistrationOperation(
+      this.runLifecycleMutation(agentId, async () => {
+        const existing = this.agents.get(agentId);
+        const handle = existing?.persistence;
+        if (
+          !this.resolveWorkerWorkspaceCwd ||
+          !existing?.workspaceId ||
+          existing.session !== requestedSession ||
+          existing.internal ||
+          existing.provider !== "codex" ||
+          handle?.provider !== "codex" ||
+          !handle.sessionId ||
+          this.historySessions.has(existing.session)
+        ) {
+          throw new Error(
+            `Agent is not a live, persisted Codex agent on this Worker Host: ${agentId}`,
+          );
+        }
+
+        const assertIdle = () => {
+          if (
+            !this.runtimeHasNoPendingWork(existing) ||
+            existing.activeTurnId !== null ||
+            existing.session.hasPendingWakeup?.() ||
+            existing.session.getPendingPermissions().length > 0 ||
+            hasPendingDelivery()
+          ) {
+            throw new Error(`Agent is busy or has pending work: ${agentId}`);
+          }
+        };
+        assertIdle();
+        await this.requireRegisteredWorkerCodex(agentId, existing.workspaceId, handle.sessionId);
+
+        assertIdle();
+        this.refreshingWorkerRuntimes.add(agentId);
+        try {
+          // Uses the existing connection only. An idle manager snapshot cannot rule out
+          // an exited process, an unobserved native turn, or detached Codex terminals.
+          if (!(await existing.session.canStopRuntime?.())) {
+            throw new Error(`Codex runtime is not confirmed idle: ${agentId}`);
+          }
+          const snapshot = await this.reloadAgentSessionInternal(agentId, undefined, {
+            rehydrateFromDisk: true,
+            assertIdleBeforeClose: assertIdle,
+          });
+          await this.hydrateTimelineFromProvider(agentId, { broadcast: true });
+          return snapshot;
+        } finally {
+          this.refreshingWorkerRuntimes.delete(agentId);
+        }
+      }),
+    );
+  }
+
+  private async requireRegisteredWorkerCodex(
+    agentId: string,
+    workspaceId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !record ||
+      record.archivedAt ||
+      record.internal ||
+      record.workspaceId !== workspaceId ||
+      record.provider !== "codex" ||
+      record.persistence?.provider !== "codex" ||
+      record.persistence.sessionId !== sessionId
+    ) {
+      throw new Error(`Agent is not registered and unarchived on this Worker Host: ${agentId}`);
+    }
+  }
+
   private reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
-    options?: { rehydrateFromDisk?: boolean },
+    options?: { rehydrateFromDisk?: boolean; assertIdleBeforeClose?: () => void },
   ): Promise<ManagedAgent> {
     return this.launchAgent(agentId, () => this.reopenAgentSession(agentId, overrides, options));
   }
@@ -2157,18 +2237,26 @@ export class AgentManager {
     }
   }
 
+  private async resolveAgentBeforeReload(
+    agentId: string,
+    assertIdleBeforeClose?: () => void,
+  ): Promise<ActiveManagedAgent> {
+    const existing = this.requireSessionAgent(agentId);
+    if (!assertIdleBeforeClose && this.hasInFlightRun(agentId)) {
+      await this.cancelAgentRunBefore(agentId, "reload");
+      return this.requireSessionAgent(agentId);
+    }
+    return existing;
+  }
+
   private async reopenAgentSession(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
-    options?: { rehydrateFromDisk?: boolean },
+    options?: { rehydrateFromDisk?: boolean; assertIdleBeforeClose?: () => void },
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
-    let existing = this.requireSessionAgent(agentId);
-    if (this.hasInFlightRun(agentId)) {
-      await this.cancelAgentRunBefore(agentId, "reload");
-      existing = this.requireSessionAgent(agentId);
-    }
-    const rehydrateFromDisk = options?.rehydrateFromDisk ?? false;
+    const { rehydrateFromDisk, assertIdleBeforeClose } = options ?? {};
+    const existing = await this.resolveAgentBeforeReload(agentId, assertIdleBeforeClose);
     const preservedHistoryPrimed = existing.historyPrimed;
     const preservedLastUsage = existing.lastUsage;
     const preservedSessionMetrics = existing.sessionMetrics;
@@ -2213,6 +2301,7 @@ export class AgentManager {
       launchConfig,
       launchContext,
     );
+    assertIdleBeforeClose?.();
 
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
@@ -2410,6 +2499,7 @@ export class AgentManager {
       const isEligible = () =>
         this.agents.get(agent.id) === agent &&
         agent.updatedAt === updatedAt &&
+        (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
         this.runtimeHasNoPendingWork(agent);
       candidates.push({
         identity,
@@ -2449,7 +2539,6 @@ export class AgentManager {
       !agent.pendingReplacement &&
       agent.pendingPermissions.size === 0 &&
       agent.inFlightPermissionResponses.size === 0 &&
-      (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
       !this.foregroundMutationTails.has(agent.id) &&
       !this.replacementMutationTails.has(agent.id) &&
       !this.sessionEventTails.has(agent.id) &&
@@ -3423,6 +3512,13 @@ export class AgentManager {
   ): Promise<boolean> {
     const agent = await this.findOutOfBandRecipient(agentId);
     if (!agent) return false;
+    if (
+      this.refreshingWorkerRuntimes.has(agentId) ||
+      (this.resolveWorkerWorkspaceCwd && this.agents.get(agentId) !== agent)
+    ) {
+      await this.waitForAgentClose(agentId);
+      return this.tryRunOutOfBand(agentId, prompt, options, onAccepted);
+    }
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
@@ -3696,7 +3792,11 @@ export class AgentManager {
     options?: AgentPromptSubmissionOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    if (
+      this.collectingRuntimes.has(agentId) ||
+      this.refreshingWorkerRuntimes.has(agentId) ||
+      (!this.agents.has(agentId) && this.registry)
+    )
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
