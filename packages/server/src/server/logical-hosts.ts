@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
 import { DaemonConfigStore } from "./daemon-config-store.js";
@@ -11,6 +12,7 @@ import { loadPersistedConfig } from "./persisted-config.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
@@ -22,11 +24,12 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
+  private workerRuntime?: WorkerHostRuntime;
 
   constructor(
     readonly identity: LogicalHostConfig,
     home: string,
-    logger: Logger,
+    private readonly logger: Logger,
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -62,6 +65,29 @@ export class LogicalHost {
       join(this.home, "projects", "workspaces.json"),
       logger,
     );
+  }
+
+  getWorkerRuntime(): WorkerHostRuntime | undefined {
+    const target = this.identity.workerBridge;
+    if (target) this.workerRuntime ??= createWorkerHostRuntime(this, target, this.logger);
+    return this.workerRuntime;
+  }
+
+  getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
+    const runtime = this.workerRuntime;
+    if (!runtime) return [];
+    const candidates = runtime.agentManager.getRuntimeCleanupCandidates();
+    for (const candidate of candidates) {
+      Object.assign(candidate, {
+        scope: this,
+        isProtected: () => runtime.agentMessages.hasPending(candidate.agentId),
+      });
+    }
+    return candidates;
+  }
+
+  async close(): Promise<void> {
+    await this.workerRuntime?.close();
   }
 
   patchConfig(patch: MutableDaemonConfigPatch) {

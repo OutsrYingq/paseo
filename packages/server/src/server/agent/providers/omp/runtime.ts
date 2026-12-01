@@ -45,6 +45,7 @@ export interface OmpStartSessionInput {
   noSession?: boolean;
   systemPrompt?: string;
   extraArgs?: string[];
+  modelRoles?: import("./provider-config.js").OmpModelRoles;
 }
 
 export interface OmpPromptInput {

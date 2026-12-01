@@ -427,6 +427,8 @@ export interface AgentManagerOptions {
   providerDefinitions?: ProviderEnabledMap;
   idFactory?: () => string;
   registry?: AgentStorage;
+  /** Resolve current placement inside the lifecycle lane before starting a Worker process. */
+  resolveWorkerWorkspaceCwd?: (workspaceId: string | null | undefined) => Promise<string>;
   onAgentAttention?: AgentAttentionCallback;
   onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   timelineStore?: InMemoryAgentTimelineStore;
@@ -1011,9 +1013,11 @@ export class AgentManager {
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
+  private readonly resolveWorkerWorkspaceCwd?: AgentManagerOptions["resolveWorkerWorkspaceCwd"];
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
+    this.resolveWorkerWorkspaceCwd = options.resolveWorkerWorkspaceCwd;
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -1761,6 +1765,9 @@ export class AgentManager {
     options: CreateAgentOptions,
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
+    if (this.resolveWorkerWorkspaceCwd) {
+      config = { ...config, cwd: await this.resolveWorkerWorkspaceCwd(options.workspaceId) };
+    }
     config = this.withConvertedOptions(config);
     if (this.pluginLifecycle && !config.internal) {
       const sent = exposeFeatureValuesToHook(config);
@@ -1889,6 +1896,22 @@ export class AgentManager {
     );
   }
 
+  private async prepareResumeOptions(
+    config: AgentSessionConfig,
+    workspaceId: string | undefined,
+    record: StoredAgentRecord | null,
+    options: AgentResumeSessionOptions | undefined,
+  ): Promise<AgentResumeSessionOptions & { purpose: AgentResumePurpose }> {
+    if (!this.resolveWorkerWorkspaceCwd) {
+      return { purpose: await resolveResumePurpose(record, options?.purpose, config.cwd) };
+    }
+    config.cwd = await this.resolveWorkerWorkspaceCwd(workspaceId);
+    return {
+      ...options,
+      purpose: record?.archivedAt ? "history" : (options?.purpose ?? "interactive"),
+    };
+  }
+
   private async resumeAgentSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
@@ -1922,11 +1945,16 @@ export class AgentManager {
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
-    const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
-    const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
+    const workspaceId = resolveResumeWorkspaceId({ options, record });
+    const currentResumeOptions = await this.prepareResumeOptions(
+      mergedConfig,
+      workspaceId,
+      record,
+      resumeOptions,
+    );
+    const { purpose } = currentResumeOptions;
 
     const launchEnv = record?.launchEnv;
-    const workspaceId = resolveResumeWorkspaceId({ options, record });
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       mergedConfig,
       resolvedAgentId,
@@ -2154,6 +2182,9 @@ export class AgentManager {
       ...overrides,
       provider,
     } as AgentSessionConfig;
+    if (this.resolveWorkerWorkspaceCwd) {
+      refreshConfig.cwd = await this.resolveWorkerWorkspaceCwd(existing.workspaceId);
+    }
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       refreshConfig,
       agentId,
@@ -2557,7 +2588,7 @@ export class AgentManager {
     const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
     await this.closeAgentRuntime(agentId);
-    await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
+    await this.syncNativeArchiveState(stored, "archive");
     this.discardRetainedAgentState(agentId);
 
     await this.cascadeArchiveChildren(archivedRecord);
@@ -3185,7 +3216,7 @@ export class AgentManager {
       updatedAt: archivedAt,
     });
 
-    await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
+    await this.syncNativeArchiveState(record, "archive");
 
     this.discardRetainedAgentState(agentId);
     if (!nextRecord.internal) this.dispatchStoredAgentState(nextRecord);
@@ -3225,7 +3256,7 @@ export class AgentManager {
 
     let nextRecord: StoredAgentRecord;
     try {
-      await this.syncNativeArchiveState(record.provider, record.persistence, "restore");
+      await this.syncNativeArchiveState(record, "restore");
 
       nextRecord = {
         ...record,
@@ -6658,7 +6689,7 @@ export class AgentManager {
     const normalized: AgentSessionConfig = { ...this.withConvertedOptions(config) };
 
     // Always resolve cwd to absolute path for consistent history file lookup
-    if (normalized.cwd) {
+    if (normalized.cwd && !this.resolveWorkerWorkspaceCwd) {
       normalized.cwd = resolve(normalized.cwd);
       // Only a session that will run in the directory needs it to still be there. Reading
       // an archived agent's history runs nothing, and must survive the worktree it ran in
@@ -6674,7 +6705,7 @@ export class AgentManager {
     }
 
     const shouldResolveDefaultModel = options.resolveDefaultModel ?? true;
-    if (shouldResolveDefaultModel && !normalized.model) {
+    if (shouldResolveDefaultModel && !normalized.model && !this.resolveWorkerWorkspaceCwd) {
       const defaultModelId = await this.resolveDefaultModelId(normalized);
       if (defaultModelId) {
         normalized.model = defaultModelId;
@@ -6951,21 +6982,29 @@ export class AgentManager {
   }
 
   private async syncNativeArchiveState(
-    provider: AgentProvider,
-    persistence: AgentPersistenceHandle | null | undefined,
+    record: StoredAgentRecord,
     state: "archive" | "restore",
   ): Promise<void> {
+    const { provider, persistence } = record;
     if (!persistence) return;
     const client = this.clients.get(provider);
     const sync =
       state === "archive" ? client?.archiveNativeSession : client?.unarchiveNativeSession;
     if (!sync) return;
+    const apply = async () => {
+      let handle = persistence;
+      if (this.resolveWorkerWorkspaceCwd) {
+        const cwd = await this.resolveWorkerWorkspaceCwd(record.workspaceId);
+        handle = { ...persistence, metadata: { ...persistence.metadata, cwd } };
+      }
+      await sync.call(client, handle);
+    };
     if (state === "restore") {
-      await sync.call(client, persistence);
+      await apply();
       return;
     }
     try {
-      await sync.call(client, persistence);
+      await apply();
     } catch (error) {
       this.logger.warn(
         { error, provider, sessionId: persistence.sessionId },

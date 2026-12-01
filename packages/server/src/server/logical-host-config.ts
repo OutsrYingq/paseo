@@ -1,6 +1,20 @@
 import { z } from "zod";
 import { hashDaemonPassword } from "./auth.js";
 
+const WorkerBridgeSchema = z.strictObject({
+  url: z
+    .string()
+    .url()
+    .regex(/^wss:\/\/[^/?#@\\\s]+\/v1\/process$/),
+  podUid: z.string().regex(/^[a-z0-9-]+$/),
+  tlsServerName: z.string().regex(/^[A-Za-z0-9.:-]+$/),
+  workerCaFile: z.string().min(1),
+  clientCertFile: z.string().min(1),
+  clientKeyFile: z.string().min(1),
+});
+
+export type WorkerBridgeTarget = Readonly<z.infer<typeof WorkerBridgeSchema>>;
+
 const HostEntriesSchema = z
   .array(
     z.strictObject({
@@ -9,6 +23,7 @@ const HostEntriesSchema = z
       scope: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
       hostname: z.string().trim().min(1),
       passwordEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
+      workerBridge: WorkerBridgeSchema.optional(),
     }),
   )
   .min(1);
@@ -32,14 +47,30 @@ export function resolveLogicalHostConfigs(env: NodeJS.ProcessEnv): LogicalHostCo
       throw new Error(`PASEO_LOGICAL_HOSTS requires unique ${key} values`);
     }
   }
+  const workers = parsed.data.flatMap((entry) => (entry.workerBridge ? [entry.workerBridge] : []));
+  if (
+    new Set(workers.map((worker) => worker.podUid)).size !== workers.length ||
+    new Set(workers.map((worker) => new URL(worker.url).href)).size !== workers.length
+  ) {
+    throw new Error("PASEO_LOGICAL_HOSTS requires distinct Worker bridge bindings");
+  }
   const passwords = new Set<string>();
-  return parsed.data.map(({ host, scope, serverId, hostname, passwordEnv }) => {
+  const hosts: LogicalHostConfig[] = [];
+  for (const { host, scope, serverId, hostname, passwordEnv, workerBridge } of parsed.data) {
     const password = env[passwordEnv]?.trim();
     // Bcrypt authenticates at most 72 bytes. A longer value could coincide with another host's.
     if (!password || Buffer.byteLength(password) > 72 || passwords.has(password)) {
       throw new Error(`Missing, duplicate or invalid logical Host credential: ${passwordEnv}`);
     }
     passwords.add(password);
-    return { host, scope, serverId, hostname, passwordHash: hashDaemonPassword(password) };
-  });
+    hosts.push({
+      host,
+      scope,
+      serverId,
+      hostname,
+      passwordHash: hashDaemonPassword(password),
+      workerBridge,
+    });
+  }
+  return hosts;
 }

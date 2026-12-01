@@ -1,0 +1,108 @@
+import { join } from "node:path";
+import type { Logger } from "pino";
+import { AgentManager } from "./agent/agent-manager.js";
+import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
+import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
+import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
+import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
+import { OmpAgentClient } from "./agent/providers/omp/agent.js";
+import { CreationService } from "./creation/index.js";
+import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import type { LogicalHost } from "./logical-hosts.js";
+import { MessageReceipts } from "./message-receipts/index.js";
+import { attachAgentStoragePersistence } from "./persistence-hooks.js";
+import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
+import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
+
+export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
+
+export function createWorkerHostRuntime(
+  host: LogicalHost,
+  target: WorkerBridgeTarget,
+  logger: Logger,
+) {
+  const processes = new Set<WorkerBridgeProcess>();
+  let stopping = false;
+  const launch = (input: WorkerLaunch) => {
+    if (stopping) throw new Error("Worker Host is shutting down");
+    const process = new WorkerBridgeProcess(target, input);
+    processes.add(process);
+    void process.closed.then(() => processes.delete(process));
+    return process;
+  };
+  const providerSnapshotManager = new ProviderSnapshotManager({
+    logger,
+    workerProvidersOnly: true,
+    providerOverrides: host.configStore.get().providers,
+    extraClients: {
+      codex: new CodexAppServerAgentClient(logger, undefined, {
+        workerBridge: { launch, startupKey: `worker:${host.home}` },
+      }),
+      omp: new OmpAgentClient({ logger, launchWorker: launch }),
+    },
+  });
+  const agentManager = new AgentManager({
+    ...providerSnapshotManager.getAgentManagerProviderState(),
+    registry: host.agents,
+    resolveWorkerWorkspaceCwd: async (workspaceId) =>
+      requireWorkerWorkspacePath(workspaceId ? await host.workspaces.get(workspaceId) : null),
+    paseoToolsEnabled: false,
+    logger,
+  });
+  const detachStorage = attachAgentStoragePersistence(logger, agentManager, host.agents);
+  const detachProviderConfig = attachMutableProviderConfigOwner({
+    store: host.configStore,
+    providerSnapshotManager,
+    updateProviderRegistry: (state) => agentManager.updateProviderRegistry(state),
+  });
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger);
+  const receipts = join(host.home, "agent-requests");
+  const creationService = new CreationService(
+    join(host.home, "creations"),
+    logger,
+    async (snapshot) => {
+      if (
+        snapshot.agentId &&
+        !agentManager.getAgent(snapshot.agentId) &&
+        !(await host.agents.get(snapshot.agentId))
+      ) {
+        throw new Error("Previously created agent no longer exists");
+      }
+    },
+    receipts,
+  );
+  return {
+    agentManager,
+    agentMessages,
+    creationService,
+    messageReceipts: new MessageReceipts(receipts),
+    providerSnapshotManager,
+    async close(): Promise<void> {
+      stopping = true;
+      agentManager.prepareForShutdown();
+      detachProviderConfig();
+      const results = await Promise.allSettled([
+        agentMessages.close(),
+        providerSnapshotManager.shutdown(),
+        ...[...processes].map((process) => process.terminate()),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          logger.warn({ err: result.reason }, "Failed to shut down Worker Host runtime");
+        }
+      }
+      await Promise.all(
+        agentManager.listAgents().map(async (agent) => {
+          try {
+            await agentManager.closeAgent(agent.id);
+          } catch (err) {
+            logger.warn({ err, agentId: agent.id }, "Failed to close Worker agent");
+          }
+        }),
+      );
+      await agentManager.flushForShutdown();
+      detachStorage();
+      await host.agents.flush();
+    },
+  };
+}

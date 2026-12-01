@@ -4,11 +4,13 @@ import { withTimeout } from "../../../utils/promise-timeout.js";
 /** A captured runtime capability. Its lifecycle owner revalidates before releasing it. */
 export interface RuntimeCleanupCandidate {
   readonly identity: object;
+  readonly scope?: object;
   readonly agentId: string;
   readonly parentAgentId: string | undefined;
   readonly provider: string;
   readonly sessionId: string | null;
   readonly lastActivityAt: number;
+  isProtected?(): boolean;
   isEligible(): boolean;
   canStopRuntime?(): Promise<boolean>;
   closeIfEligible(revalidate: () => boolean): Promise<boolean>;
@@ -46,13 +48,18 @@ export function createIdleRuntimeCleanup(options: Options) {
     const family = new Map([[root.agentId, root]]);
     for (const parent of family.values()) {
       for (const child of runtimes) {
-        if (child.parentAgentId === parent.agentId) family.set(child.agentId, child);
+        if (child.scope === root.scope && child.parentAgentId === parent.agentId) {
+          family.set(child.agentId, child);
+        }
       }
     }
     return [...family.values()];
   }
   function baselineAllows(family: readonly RuntimeCleanupCandidate[]) {
-    return family.every((runtime) => runtime.isEligible() && !isProtected(runtime.agentId));
+    return family.every(
+      (runtime) =>
+        runtime.isEligible() && !runtime.isProtected?.() && !isProtected(runtime.agentId),
+    );
   }
   async function providersAllow(
     family: readonly RuntimeCleanupCandidate[],

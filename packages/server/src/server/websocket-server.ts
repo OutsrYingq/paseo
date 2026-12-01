@@ -3,14 +3,8 @@ import {
   ChunkedTransportProtocolError,
 } from "@getpaseo/protocol/chunked-transport";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
-import {
-  createAgentMessageDelivery,
-  type AgentMessageDelivery,
-} from "./agent/agent-messages/index.js";
-import {
-  sendPreparedPromptToAgent,
-  waitForAgentRunStartWithTimeout,
-} from "./agent/agent-prompt.js";
+import type { AgentMessageDelivery } from "./agent/agent-messages/index.js";
+import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { createToolHosts } from "./agent/host-operations/index.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
@@ -786,58 +780,7 @@ export class VoiceAssistantWebSocketServer {
     this.orchestrationSkills = orchestrationSkills;
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
-    this.agentMessages = createAgentMessageDelivery({
-      tryRunOutOfBand: (request, onAccepted) =>
-        agentManager.tryRunOutOfBand(
-          request.recipientId,
-          request.prompt,
-          {
-            clientMessageId: request.messageIds[0],
-            ...(request.uploadedImages.length > 0
-              ? { uploadedImages: request.uploadedImages }
-              : {}),
-          },
-          onAccepted,
-        ),
-      isRunning: (agentId) => agentManager.hasInFlightRun(agentId),
-      canSteer: (agentId) => agentManager.canSteer(agentId),
-      hasPendingPermission: (agentId) => agentManager.hasPendingPermissions(agentId),
-      subscribe: (notify) =>
-        agentManager.subscribe(
-          (event) => {
-            if (event.type === "agent_state") notify(event.agent.id);
-          },
-          { replayState: false },
-        ),
-      onStop: (notify) => agentManager.onStop(notify),
-      dispatch: async (batch) => {
-        const dispatch = await sendPreparedPromptToAgent({
-          agentManager,
-          agentStorage,
-          agentId: batch.recipientId,
-          prompt: batch.prompt,
-          ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
-          activeTurnBehavior: batch.activeTurnBehavior,
-          idleOnly: batch.idleOnly,
-          admit: batch.admit,
-          sessionMode: batch.sessionMode,
-          clearPendingPermissions: batch.clearPendingPermissions,
-          unarchive: batch.unarchive,
-          runOptions: { clientMessageId: batch.messageIds[0] },
-          logger: this.logger,
-        });
-        if (dispatch.disposition === "turn_started")
-          await waitForAgentRunStartWithTimeout(agentManager, batch.recipientId, dispatch.started);
-        return dispatch.disposition;
-      },
-      awaitStart: (agentId, started) =>
-        waitForAgentRunStartWithTimeout(agentManager, agentId, started),
-      onError: (err, batch) =>
-        this.logger.error(
-          { err, agentId: batch.recipientId, messageIds: batch.messageIds },
-          "Agent message batch dispatch failed",
-        ),
-    });
+    this.agentMessages = createManagedAgentMessageDelivery(agentManager, agentStorage, this.logger);
     this.messageReceipts = new MessageReceipts(join(paseoHome, "agent-requests"));
     this.creationService = new CreationService(
       join(paseoHome, "creations"),
@@ -1832,7 +1775,20 @@ export class VoiceAssistantWebSocketServer {
     return connection;
   }
 
+  private socketAgentRuntime(host: LogicalHost | undefined) {
+    return (
+      host?.getWorkerRuntime() ?? {
+        agentManager: this.agentManager,
+        messageReceipts: this.messageReceipts,
+        agentMessages: this.agentMessages,
+        creationService: this.creationService,
+        providerSnapshotManager: this.providerSnapshotManager,
+      }
+    );
+  }
+
   private createSocketSession(options: SocketSessionOptions): Session {
+    const runtime = this.socketAgentRuntime(options.logicalHost);
     return new Session({
       ...this.sessionHostOptions(options.logicalHost),
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
@@ -1875,10 +1831,7 @@ export class VoiceAssistantWebSocketServer {
         }),
       pushNotifications: this.pushNotifications,
       worktreesRoot: this.worktreesRoot,
-      agentManager: this.agentManager,
-      messageReceipts: this.messageReceipts,
-      agentMessages: this.agentMessages,
-      creationService: this.creationService,
+      ...runtime,
       workspaceBaseBranch: this.workspaceBaseBranch,
       workspaceLabelService: this.workspaceLabelService ?? undefined,
       scheduleService: this.scheduleService,
@@ -1892,7 +1845,6 @@ export class VoiceAssistantWebSocketServer {
       sttLanguage: this.speech?.resolveSttLanguage() ?? "en",
       tts: () => this.speech?.resolveTts() ?? null,
       speechModels: this.speech,
-      providerSnapshotManager: this.providerSnapshotManager,
       hubExecutionAgents: options.hubExecutionAgents,
       hubRelationships: options.hubRelationships,
       serviceProxy: this.serviceProxy ?? undefined,
@@ -2237,6 +2189,9 @@ export class VoiceAssistantWebSocketServer {
         sourceId: session.getHostSourceId(),
         permissions: session.getPermissions(),
         features: {
+          ...(logicalHost.identity.workerBridge
+            ? { creationLifecycle: true, agentRequestReceipts: true }
+            : {}),
           agentProfiles: true,
           binaryChunkingV1: true,
           ownedSubscriptions: true,

@@ -83,6 +83,91 @@ test("loads archived records for history and active records with the interactive
   }
 });
 
+test("concurrent loads of the same stored agent ID use their own manager and record", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-hosts-"));
+  const logger = createTestLogger();
+  const agentId = "00000000-0000-4000-8000-000000000402";
+  const hosts = ["a", "b"].map((scope) => {
+    const cwd = path.join(root, scope);
+    const agentStorage = new AgentStorage(path.join(cwd, "agents"), logger);
+    const agentManager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+      logger,
+    });
+    return { scope, cwd, agentStorage, agentManager, logger };
+  });
+
+  try {
+    await Promise.all(
+      hosts.map(async ({ scope, cwd, agentManager }) => {
+        await mkdir(cwd);
+        await agentManager.createAgent({ provider: "codex", cwd }, agentId, { workspaceId: scope });
+        await agentManager.closeAgent(agentId);
+      }),
+    );
+
+    const loaded = await Promise.all(hosts.map((host) => ensureAgentLoaded(agentId, host)));
+    expect(loaded.map((agent) => agent.cwd)).toEqual(hosts.map((host) => host.cwd));
+  } finally {
+    await Promise.all(
+      hosts.map(async ({ agentManager, agentStorage }) => {
+        await agentManager.closeAgent(agentId);
+        await agentManager.flush();
+        await agentStorage.flush();
+      }),
+    );
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit resume overrides cannot join an opening session or change a live one", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-resume-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClients().codex!;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const manager = new AgentManager({
+    registry: storage,
+    logger,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/registered",
+    clients: {
+      codex: {
+        provider: base.provider,
+        capabilities: base.capabilities,
+        createSession: base.createSession.bind(base),
+        fetchCatalog: base.fetchCatalog.bind(base),
+        isAvailable: base.isAvailable.bind(base),
+        resumeSession: async (...args) => {
+          entered.resolve();
+          await release.promise;
+          return base.resumeSession(...args);
+        },
+      },
+    },
+  });
+  const id = "00000000-0000-4000-8000-000000000404";
+  const deps = { agentManager: manager, agentStorage: storage, logger };
+  try {
+    await manager.createAgent({ provider: "codex", cwd: root }, id, { workspaceId: "workspace-a" });
+    await manager.closeAgent(id);
+    const opening = ensureAgentLoaded(id, deps);
+    await Promise.race([entered.promise, opening]);
+    const overrides = { ...deps, resumeOverrides: { thinkingOptionId: "high" } };
+    await expect(ensureAgentLoaded(id, overrides)).rejects.toThrow("agent is opening");
+    release.resolve();
+    await opening;
+    await expect(ensureAgentLoaded(id, overrides)).rejects.toThrow("open agent");
+  } finally {
+    release.resolve();
+    await manager.closeAgent(id);
+    await manager.flush();
+    await storage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("resuming a stored agent keeps its unread flag and its last-activity time", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agent-loading-resume-"));
   const logger = createTestLogger();
