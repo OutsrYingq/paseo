@@ -14,7 +14,8 @@ import { join } from "node:path";
 import pino from "pino";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { parseStoredAgentRecord } from "./agent/agent-storage.js";
-import { LogicalHost, resolveLogicalHostConfigs } from "./logical-hosts.js";
+import { resolveLogicalHostConfigs } from "./logical-host-config.js";
+import { LogicalHost } from "./logical-hosts.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,

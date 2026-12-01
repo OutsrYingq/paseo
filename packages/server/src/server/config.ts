@@ -25,7 +25,7 @@ import { resolveSpeechConfig } from "./speech/speech-config-resolver.js";
 import { readSpeechSettings } from "./speech/speech-settings.js";
 import { mergeHostnames, parseHostnamesEnv, type HostnamesConfig } from "./hostnames.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
-import { resolveLogicalHostConfigs } from "./logical-hosts.js";
+import { resolveLogicalHostConfigs } from "./logical-host-config.js";
 
 export {
   loadPersistedConfig,

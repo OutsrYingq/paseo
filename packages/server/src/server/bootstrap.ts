@@ -116,7 +116,8 @@ import {
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
-import { LogicalHost, type LogicalHostConfig } from "./logical-hosts.js";
+import type { LogicalHostConfig } from "./logical-host-config.js";
+import { LogicalHost } from "./logical-hosts.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
