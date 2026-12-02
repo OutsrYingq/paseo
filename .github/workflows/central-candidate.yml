@@ -68,27 +68,104 @@ jobs:
           cache-from: type=gha,scope=paseo-central
           cache-to: type=gha,scope=paseo-central,mode=max
 
-      - name: Smoke Central startup
-        env:
-          PASEO_LOGICAL_HOSTS: >-
-            [{"host":"central-smoke.invalid","scope":"smoke","serverId":"central-smoke","hostname":"Central smoke","passwordEnv":"CENTRAL_SMOKE_PASSWORD"}]
-          CENTRAL_SMOKE_PASSWORD: central-ci-smoke
-          PASEO_RELAY_ENABLED: "false"
+      - name: Smoke Central CP admission
         run: |
+          tls=$(mktemp -d)
+          container=
+          trap 'if [[ -n "$container" ]]; then docker rm -fv "$container" >/dev/null; fi; rm -rf "$tls"' EXIT
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj /CN=fixture-ca -keyout "$tls/ca.key" -out "$tls/ca.crt" 2>/dev/null
+          issue() {
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -subj "/CN=$1" -addext "subjectAltName=$2" -addext "extendedKeyUsage=$3" \
+              -keyout "$tls/$1.key" -out "$tls/$1.csr" 2>/dev/null
+            openssl x509 -req -in "$tls/$1.csr" -CA "$tls/ca.crt" -CAkey "$tls/ca.key" \
+              -CAcreateserial -copy_extensions copy -days 1 -out "$tls/$1.crt" 2>/dev/null
+          }
+          issue cp IP:127.0.0.1 serverAuth
+          issue tls URI:spiffe://agent-platform/paseo-admission/central clientAuth
+          issue workerops DNS:workerops.test serverAuth
+          mkdir "$tls/listener"
+          mv "$tls/workerops.crt" "$tls/listener/tls.crt"
+          mv "$tls/workerops.key" "$tls/listener/tls.key"
+          rm "$tls/ca.key" "$tls/"*.csr
+          chmod 755 "$tls"
+          sudo chown 1000:1000 "$tls/"*.key "$tls/listener/tls.key"
           container=$(docker run -d --network none \
-            -e PASEO_LOGICAL_HOSTS -e CENTRAL_SMOKE_PASSWORD -e PASEO_RELAY_ENABLED "$IMAGE")
-          trap 'docker rm -fv "$container" >/dev/null' EXIT
+            --mount "type=bind,src=$tls,dst=/etc/paseo-admission,readonly" \
+            -e PASEO_WORKEROPS_TLS_DIR=/etc/paseo-admission/listener \
+            -e PASEO_CP_URL=https://127.0.0.1:8091 -e PASEO_RELAY_ENABLED=false "$IMAGE")
           deadline=$((SECONDS + 30))
-          while (( SECONDS < deadline )); do
-            if docker exec "$container" curl -fsS --max-time 1 http://127.0.0.1:6767/api/health 2>/dev/null \
-              | jq -e '.status == "ok"' >/dev/null; then
-              exit 0
+          while ! docker exec "$container" curl -fsS --max-time 1 --noproxy '*' \
+              --cacert /etc/paseo-admission/ca.crt --resolve workerops.test:6767:127.0.0.1 \
+              https://workerops.test:6767/api/health 2>/dev/null \
+            | jq -e '.status == "ok"' >/dev/null; do
+            if (( SECONDS >= deadline )) || [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
+              echo "Central did not become ready before CP started"
+              exit 1
             fi
-            [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || break
             sleep 1
           done
-          docker logs "$container"
-          exit 1
+          docker exec -u 1000:1000 -i "$container" node --input-type=module <<'NODE'
+          import { randomUUID } from "node:crypto";
+          import { once } from "node:events";
+          import { readFileSync } from "node:fs";
+          import { createServer } from "node:https";
+          import { createRequire } from "node:module";
+          import { pathToFileURL } from "node:url";
+          const require = createRequire(readFileSync("/etc/paseo-server-entry", "utf8").trim());
+          const { WebSocket } = require("ws");
+          const { DaemonClient } = await import(pathToFileURL(require.resolve("@getpaseo/client/internal/daemon-client")));
+          const host = "central-smoke.invalid";
+          const password = randomUUID();
+          const serverId = "srv_centralsmoke";
+          const tls = (file) => readFileSync(`/etc/paseo-admission/${file}`);
+          const cp = createServer({
+            key: tls("cp.key"), cert: tls("cp.crt"), ca: tls("ca.crt"),
+            minVersion: "TLSv1.3", requestCert: true, rejectUnauthorized: true,
+          }, async (request, response) => {
+            try {
+              const chunks = [];
+              for await (const chunk of request) chunks.push(chunk);
+              const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+              if (request.method !== "POST" || request.url !== "/internal/paseo/v1/remote-admit" ||
+                  request.socket.getPeerCertificate().subjectaltname !== "URI:spiffe://agent-platform/paseo-admission/central" ||
+                  input.host !== host || input.password !== password) throw new Error();
+              response.writeHead(200, { "content-type": "application/json" });
+              response.end(JSON.stringify({
+                workerId: "ctr-000000000001", serverId,
+                target: { url: "wss://worker.invalid:4601/v1/process", tlsServerName: "worker.invalid", podUid: "fake-pod" },
+                permissions: ["daemon.read"], grant: randomUUID(), expiresAt: Date.now() + 60_000,
+              }));
+            } catch {
+              response.writeHead(401, { "content-type": "application/json" }).end('{"code":"invalid_credentials"}');
+            }
+          });
+          const timer = setTimeout(() => process.exit(1), 15_000);
+          const client = new DaemonClient({
+            url: "wss://127.0.0.1:6767/ws", appVersion: "0.18.2", password, clientId: "central-smoke",
+            reconnect: { enabled: false },
+            webSocketFactory: (url, options) =>
+              new WebSocket(url, options?.protocols, {
+                ca: tls("ca.crt"), servername: "workerops.test", headers: { ...options?.headers, Host: host },
+              }),
+          });
+          try {
+            const listening = once(cp, "listening");
+            cp.listen(8091, "127.0.0.1");
+            await listening;
+            await client.connect();
+            if (client.getLastServerInfoMessage()?.serverId !== serverId) throw new Error();
+          } catch {
+            console.error("Central CP handshake smoke failed");
+            process.exitCode = 1;
+          } finally {
+            await client.close();
+            cp.close();
+            cp.closeAllConnections();
+            clearTimeout(timer);
+          }
+          NODE
 
       - name: Log in to GHCR
         uses: docker/login-action@v4

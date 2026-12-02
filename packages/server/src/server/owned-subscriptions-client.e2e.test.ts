@@ -7,14 +7,15 @@ import { expect, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { get } from "node:https";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { parseStoredAgentRecord } from "./agent/agent-storage.js";
-import { resolveLogicalHostConfigs } from "./logical-host-config.js";
+import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
 import { LogicalHost } from "./logical-hosts.js";
 import {
   createPersistedProjectRecord,
@@ -183,31 +184,48 @@ test("a restored public SDK timeline leaves missed history to the consumer", asy
   }
 });
 
-test("logical Hosts persist and deliver only their authenticated records", async () => {
+test("CP admission keeps leases, scoped records and subscriptions separate across rotation", async () => {
   const passwordA = randomUUID(); // Eligible for both Authorization and the WS subprotocol.
   const passwordB = `${randomUUID()} password`; // Only the hello credential can carry it.
-  const logicalHosts = resolveLogicalHostConfigs({
-    PASEO_LOGICAL_HOSTS: JSON.stringify([
-      {
-        host: "a.test",
-        hostname: "Worker A",
-        scope: "a",
-        serverId: "srv_worker_a",
-        passwordEnv: "TEST_A",
-      },
-      {
-        host: "b.test",
-        hostname: "Worker B",
-        scope: "b",
-        serverId: "srv_worker_b",
-        passwordEnv: "TEST_B",
-      },
-    ]),
-    TEST_A: passwordA,
-    TEST_B: passwordB,
-  })!;
+  const entries = [
+    {
+      host: "a.test",
+      scope: "ctr-00000000000a",
+      serverId: "srv_00000000000a",
+      hostname: "Worker A",
+      password: passwordA,
+    },
+    {
+      host: "b.test",
+      scope: "ctr-00000000000b",
+      serverId: "srv_00000000000b",
+      hostname: "Worker B",
+      password: passwordB,
+    },
+  ] as const;
   const root = await mkdtemp(join(tmpdir(), "paseo-logical-hosts-"));
-  const options = { logicalHosts, paseoHomeRoot: root, staticDir: root, cleanup: false };
+  const cp = await createPaseoAdmissionFixture(root);
+  const listenerTLSDirectory = join(root, "central-listener-tls");
+  await cp.workerCertificate(listenerTLSDirectory, "workerops");
+  await Promise.all([
+    copyFile(join(listenerTLSDirectory, "server.pem"), join(listenerTLSDirectory, "tls.crt")),
+    copyFile(join(listenerTLSDirectory, "server.key"), join(listenerTLSDirectory, "tls.key")),
+  ]);
+  const ca = await readFile(join(listenerTLSDirectory, "ca.pem"));
+  const tls = { ca, servername: "workerops.test" };
+  const httpStatus = (port: number, path: string) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      get(`https://127.0.0.1:${port}${path}`, tls, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on("error", reject);
+    });
+  const options = {
+    paseoAdmission: { ...cp.config, listenerTLSDirectory },
+    paseoHomeRoot: root,
+    staticDir: root,
+    cleanup: false,
+  };
   const workspaceId = "wks_shared";
   const agentId = "agt_shared";
   const projectId = "prj_shared";
@@ -221,13 +239,14 @@ test("logical Hosts persist and deliver only their authenticated records", async
     sockets?: WebSocket[],
   ) => {
     const client = new PublicDaemonClient({
-      url: `ws://127.0.0.1:${port}/ws`,
+      url: `wss://127.0.0.1:${port}/ws`,
       clientId,
       appVersion: "0.18.2",
       password,
       reconnect: { enabled: false },
       webSocketFactory: (url, socketOptions) => {
         const socket = new WebSocket(url, socketOptions?.protocols, {
+          ...tls,
           headers: { ...socketOptions?.headers, Host: host },
         });
         sockets?.push(socket);
@@ -239,7 +258,21 @@ test("logical Hosts persist and deliver only their authenticated records", async
   };
   let daemon: TestPaseoDaemon | undefined;
   try {
-    for (const entry of logicalHosts) {
+    daemon = await createTestPaseoDaemon(options);
+    expect(await httpStatus(daemon.port, "/api/health")).toBe(200);
+    expect(cp.admitCount).toBe(0);
+    for (const entry of entries) {
+      cp.workers.set(entry.host, {
+        workerId: entry.scope,
+        serverId: entry.serverId,
+        password: entry.password,
+        lifetimeMs: entry.host === "a.test" ? 8_000 : undefined,
+        target: {
+          url: "wss://worker.test:4601/v1/process",
+          podUid: entry.scope,
+          tlsServerName: "worker.test",
+        },
+      });
       const scope = new LogicalHost(entry, join(root, ".paseo"), pino({ level: "silent" }));
       const cwd = "/workspace";
       await scope.projects.upsert(
@@ -277,19 +310,28 @@ test("logical Hosts persist and deliver only their authenticated records", async
         }),
       );
     }
-    daemon = await createTestPaseoDaemon(options);
     const aSockets: WebSocket[] = [];
     const a = makeClient(daemon.port, "a.test", passwordA, "same-client", aSockets);
     const b = makeClient(daemon.port, "b.test", passwordB, "same-client");
     const editor = makeClient(daemon.port, "a.test", passwordA, "separate-editor");
     const unknown = makeClient(daemon.port, "unknown.test", passwordA, "unknown-host");
     const wrong = makeClient(daemon.port, "b.test", passwordA, "wrong-password");
-    await Promise.all([a.connect(), b.connect(), editor.connect()]);
-    await expect(unknown.connect()).rejects.toThrow();
+    const released = makeClient(daemon.port, "b.test", passwordB, "released-worker");
+    const workerB = cp.workers.get("b.test")!;
+    cp.workers.set("b.test", { ...workerB, released: true });
     await expect(wrong.connect()).rejects.toMatchObject({ reason: "incorrect_password" });
+    await expect(released.connect()).rejects.toThrow(
+      /Worker is released. Wake it in AgentPlatform/,
+    );
+    expect(released.getLastServerInfoMessage()).toBeNull();
+    await expect(unknown.connect()).rejects.toThrow();
+    cp.workers.set("b.test", workerB);
+    await Promise.all([a.connect(), b.connect(), editor.connect()]);
     expect(unknown.getLastServerInfoMessage()).toBeNull();
-    expect(a.getLastServerInfoMessage()?.serverId).toBe("srv_worker_a");
-    expect(b.getLastServerInfoMessage()?.serverId).toBe("srv_worker_b");
+    expect(a.getLastServerInfoMessage()?.serverId).toBe(entries[0].serverId);
+    const sourceA = a.getLastServerInfoMessage()?.sourceId;
+    expect(sourceA).toEqual(expect.any(String));
+    expect(b.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
     expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).not.toBe(true);
 
@@ -319,10 +361,6 @@ test("logical Hosts persist and deliver only their authenticated records", async
     expect(agentsB.entries.map(({ agent }) => [agent.id, agent.title])).toEqual([
       [agentId, "Worker B"],
     ]);
-    expect(agentsA.entries[0]?.agent).toMatchObject({
-      status: "closed",
-      providerUnavailable: true,
-    });
     expect(workspacesA.entries.map(({ id, title }) => [id, title])).toEqual([
       [workspaceId, "Worker A"],
     ]);
@@ -384,8 +422,10 @@ test("logical Hosts persist and deliver only their authenticated records", async
       );
     expect(JSON.stringify(aUpdates)).not.toMatch(/model-b|renamed-workspace-b/);
     expect(JSON.stringify(bUpdates)).not.toMatch(/model-a|renamed-workspace-a|renamed-agent-a/);
-    await expect(a.fetchAgentTimeline(agentId)).rejects.toThrow(/unavailable on a logical Host/);
-    expect((await fetch(`http://127.0.0.1:${daemon.port}/api/status`)).status).toBe(404);
+    await expect(a.readFile("/workspace/unregistered", "file")).rejects.toThrow(
+      /workspace not found/,
+    );
+    expect(await httpStatus(daemon.port, "/api/status")).toBe(404);
 
     const oldSubscription = aAgents.subscriptionId;
     aSockets[0]!.terminate();
@@ -397,15 +437,58 @@ test("logical Hosts persist and deliver only their authenticated records", async
     await expect(a.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     await expect(b.getDaemonConfig()).resolves.toMatchObject({ config: patchB });
 
+    // Same Worker, same Pod, new credential. Both old grants must fail without revoking the new one.
+    const rotatedPassword = randomUUID();
+    const previous = cp.workers.get("a.test")!;
+    cp.workers.set("a.test", { ...previous, password: rotatedPassword });
+    const rotated = makeClient(daemon.port, "a.test", rotatedPassword, "same-client");
+    await rotated.connect();
+    await expect.poll(() => a.isConnected, { timeout: 6_000 }).toBe(false);
+    await expect.poll(() => editor.isConnected, { timeout: 6_000 }).toBe(false);
+    await expect(rotated.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
+    expect(b.isConnected).toBe(true);
+
+    const replacement = cp.workers.get("a.test")!;
+    cp.workers.set("a.test", {
+      ...replacement,
+      target: { ...replacement.target, podUid: "replacement" },
+      lifetimeMs: 10_000,
+    });
+    const replaced = makeClient(daemon.port, "a.test", rotatedPassword, "same-client");
+    await replaced.connect();
+    await expect.poll(() => rotated.isConnected).toBe(false);
+    expect(replaced.getLastServerInfoMessage()?.sourceId).toBe(sourceA);
+    await expect(replaced.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
+
+    const current = cp.workers.get("a.test")!;
+    cp.workers.set("a.test", { ...current, renewUnavailable: true });
+    await expect
+      .poll(
+        async () => {
+          try {
+            await replaced.getDaemonConfig();
+            return "allowed";
+          } catch (error) {
+            return error instanceof Error ? error.message : "failed";
+          }
+        },
+        { timeout: 8_000 },
+      )
+      .toContain("Worker admission temporarily unavailable");
+    expect(replaced.isConnected).toBe(true);
+    await expect.poll(() => replaced.isConnected, { timeout: 8_000 }).toBe(false);
+    expect(b.isConnected).toBe(true);
+    cp.workers.set("a.test", current);
+
     await Promise.all(clients.map((client) => client.close()));
     await daemon.daemon.stop();
     daemon = undefined;
     daemon = await createTestPaseoDaemon(options);
-    const restartedA = makeClient(daemon.port, "a.test", passwordA, "same-client");
+    const restartedA = makeClient(daemon.port, "a.test", rotatedPassword, "same-client");
     const restartedB = makeClient(daemon.port, "b.test", passwordB, "same-client");
     await Promise.all([restartedA.connect(), restartedB.connect()]);
-    expect(restartedA.getLastServerInfoMessage()?.serverId).toBe("srv_worker_a");
-    expect(restartedB.getLastServerInfoMessage()?.serverId).toBe("srv_worker_b");
+    expect(restartedA.getLastServerInfoMessage()?.serverId).toBe(entries[0].serverId);
+    expect(restartedB.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     await expect(restartedA.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     await expect(restartedB.getDaemonConfig()).resolves.toMatchObject({ config: patchB });
     const [storedA, storedB, storedWorkspacesA, storedWorkspacesB] = await Promise.all([
@@ -423,6 +506,7 @@ test("logical Hosts persist and deliver only their authenticated records", async
     try {
       await daemon?.daemon.stop();
     } finally {
+      await cp.close();
       await rm(root, { recursive: true, force: true });
     }
   }

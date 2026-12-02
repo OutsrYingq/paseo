@@ -3,6 +3,7 @@ import { Agent } from "node:https";
 import { Readable, Writable } from "node:stream";
 import { WebSocket, type RawData } from "ws";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import { workerAdmission, type LiveWorkerLease } from "./paseo-admission.js";
 import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
 
 const SUBPROTOCOL = "ap-worker-bridge.v1";
@@ -88,14 +89,12 @@ export class WorkerBridgeProcess extends EventEmitter<{
   private readonly opening: NodeJS.Timeout;
   private termination?: NodeJS.Timeout;
   private readonly launchKind: WorkerLaunch["launch"];
+  private detachOpeningLease?: () => void;
 
-  constructor(
-    target: WorkerBridgeTarget | (() => Promise<WorkerBridgeTarget>),
-    launch: WorkerLaunch,
-  ) {
+  constructor(target: WorkerBridgeTarget, launch: WorkerLaunch, authority?: LiveWorkerLease) {
     super();
     this.launchKind = launch.launch;
-    const start = typeof target === "function" ? null : encodeStart(target, launch);
+    const start = encodeStart(target, launch);
     this.stdin.on("error", () => {
       this.fail(new Error("Worker bridge native input failed; process outcome may be unknown"));
     });
@@ -110,24 +109,17 @@ export class WorkerBridgeProcess extends EventEmitter<{
         ),
       OPEN_TIMEOUT_MS,
     );
-    if (typeof target === "function") void this.loadAndDial(target, launch);
-    else void this.dial(target, start!);
-  }
-
-  private async loadAndDial(
-    loadTarget: () => Promise<WorkerBridgeTarget>,
-    launch: WorkerLaunch,
-  ): Promise<void> {
-    try {
-      const target = await loadTarget();
-      if (this.state !== "terminal") void this.dial(target, encodeStart(target, launch));
-    } catch (error) {
-      this.fail(error instanceof Error ? error : new Error("Worker bridge target unavailable"));
+    if (authority) {
+      const cancel = () => void this.terminate().catch(() => undefined);
+      authority.signal.addEventListener("abort", cancel, { once: true });
+      this.detachOpeningLease = () => authority.signal.removeEventListener("abort", cancel);
     }
+    void this.dial(target, start, authority);
   }
 
   // The native producer supplies whole JSON lines; credit slices the writes, not the JSON.
   writeNative(text: string): void {
+    workerAdmission.getStore()?.assertAllowed();
     if (!this.stdin.writable || this.terminating || this.state === "terminal") {
       throw new Error("Worker bridge native input is closed");
     }
@@ -166,7 +158,11 @@ export class WorkerBridgeProcess extends EventEmitter<{
     this.sendControl("TERMINATE");
   }
 
-  private async dial(target: WorkerBridgeTarget, start: string): Promise<void> {
+  private async dial(
+    target: WorkerBridgeTarget,
+    start: string,
+    authority?: LiveWorkerLease,
+  ): Promise<void> {
     try {
       const tls = await loadWorkerBridgeTlsOptions(target);
       if (this.state === "terminal") return;
@@ -180,6 +176,12 @@ export class WorkerBridgeProcess extends EventEmitter<{
       socket.on("open", () => {
         if (socket.protocol !== SUBPROTOCOL) {
           this.fail(new Error("Worker bridge did not negotiate v1"));
+          return;
+        }
+        try {
+          authority?.assertAllowed();
+        } catch {
+          this.fail(new Error("Worker launch no longer authorized"));
           return;
         }
         this.startSent = true;
@@ -248,6 +250,8 @@ export class WorkerBridgeProcess extends EventEmitter<{
       return this.fail(new Error(`Worker bridge START failed: ${control.error}${guidance}`));
     }
     if (control.type !== "STARTED" || control.bytes !== WINDOW) return this.invalid();
+    this.detachOpeningLease?.();
+    this.detachOpeningLease = undefined;
     clearTimeout(this.opening);
     this.state = "streaming";
     if (this.terminating) return this.sendTerminate();
@@ -349,6 +353,8 @@ export class WorkerBridgeProcess extends EventEmitter<{
 
   private finish(exit?: ProcessExit, error?: Error): void {
     this.state = "terminal";
+    this.detachOpeningLease?.();
+    this.detachOpeningLease = undefined;
     if (this.startSent && !exit) this.terminationFailure = error;
     clearTimeout(this.opening);
     clearTimeout(this.termination);

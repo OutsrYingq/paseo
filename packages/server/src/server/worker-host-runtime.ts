@@ -7,9 +7,10 @@ import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
 import { CreationService } from "./creation/index.js";
-import { readWorkerBridgeTarget, type WorkerBridgeTarget } from "./logical-host-config.js";
+import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
+import { workerAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
@@ -18,17 +19,19 @@ export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 
 export function createWorkerHostRuntime(
   host: LogicalHost,
-  initialTarget: WorkerBridgeTarget,
-  targetFile: string | undefined,
+  target: WorkerBridgeTarget,
   logger: Logger,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
-  const target =
-    targetFile === undefined ? initialTarget : () => readWorkerBridgeTarget(targetFile);
-  let stopping = false;
+  const requireAuthority = () => {
+    host.signal.throwIfAborted();
+    const lease = workerAdmission.getStore();
+    if (lease?.host !== host) throw new Error("Worker operation requires a current admission");
+    lease.assertAllowed();
+    return lease;
+  };
   const launch = (input: WorkerLaunch) => {
-    if (stopping) throw new Error("Worker Host is shutting down");
-    const process = new WorkerBridgeProcess(target, input);
+    const process = new WorkerBridgeProcess(target, input, requireAuthority());
     processes.add(process);
     void process.closed.then(() => processes.delete(process));
     return process;
@@ -81,14 +84,14 @@ export function createWorkerHostRuntime(
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,
     async resolveTarget(): Promise<WorkerBridgeTarget> {
-      return typeof target === "function" ? target() : target;
+      requireAuthority();
+      return target;
     },
     async close(): Promise<void> {
-      stopping = true;
       agentManager.prepareForShutdown();
       detachProviderConfig();
       const results = await Promise.allSettled([
-        agentMessages.close(),
+        agentMessages.close(new Error("Worker admission expired or revoked")),
         providerSnapshotManager.shutdown(),
         ...[...processes].map((process) => process.terminate()),
       ]);
@@ -108,7 +111,6 @@ export function createWorkerHostRuntime(
       );
       await agentManager.flushForShutdown();
       detachStorage();
-      await host.agents.flush();
     },
   };
 }

@@ -12,7 +12,13 @@ import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js"
 import type { PluginRegistries } from "@getpaseo/protocol/plugin-registry";
 import { describeHookWorkspace } from "./plugins/lifecycle/index.js";
 import express from "express";
-import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
+import {
+  createServer as createHTTPServer,
+  type IncomingMessage,
+  type Server as HTTPServer,
+  type ServerResponse,
+} from "http";
+import { createServer as createHTTPSServer } from "node:https";
 import { constants, existsSync, unlinkSync } from "fs";
 import { open, rm, stat } from "fs/promises";
 import { randomUUID } from "node:crypto";
@@ -42,7 +48,7 @@ import {
 
 function resolveBoundListenTarget(
   listenTarget: ListenTarget,
-  httpServer: ReturnType<typeof createHTTPServer>,
+  httpServer: Pick<HTTPServer, "address">,
 ): ListenTarget {
   if (listenTarget.type !== "tcp") {
     return listenTarget;
@@ -116,8 +122,10 @@ import {
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
-import type { LogicalHostConfig } from "./logical-host-config.js";
-import { LogicalHost } from "./logical-hosts.js";
+import { CentralWorkerHosts } from "./logical-hosts.js";
+import { PaseoAdmissionClient } from "./paseo-admission.js";
+import type { PaseoAdmissionConfig } from "./config-environment.js";
+import { loadCentralListenerTLS } from "./paseo-listener-tls.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
@@ -394,7 +402,7 @@ export interface PaseoDaemonConfig {
   };
   appBaseUrl?: string;
   auth?: DaemonAuthConfig;
-  logicalHosts?: readonly LogicalHostConfig[];
+  paseoAdmission?: PaseoAdmissionConfig;
   openai?: PaseoOpenAIConfig;
   speech?: PaseoSpeechConfig;
   voiceLlmProvider?: AgentProvider | null;
@@ -582,16 +590,15 @@ export async function createPaseoDaemon(
 ): Promise<PaseoDaemon> {
   // Start hardware detection at the beginning of bootstrap so it overlaps with disk/registry init
   // and does not hold up the listener when probes are slow.
-  const hostMachineKindReady = config.logicalHosts ? Promise.resolve() : primeHostMachineKind();
+  const hostMachineKindReady = config.paseoAdmission ? Promise.resolve() : primeHostMachineKind();
   configureGitProcessPolicy(config.git ?? resolveGitProcessPolicy({ env: process.env }));
   const logger = rootLogger.child({ module: "bootstrap" });
   const logicalHosts =
-    config.logicalHosts &&
-    new Map(
-      config.logicalHosts.map((entry) => [
-        entry.host,
-        new LogicalHost(entry, config.paseoHome, logger),
-      ]),
+    config.paseoAdmission &&
+    new CentralWorkerHosts(
+      await PaseoAdmissionClient.create(config.paseoAdmission),
+      config.paseoHome,
+      logger,
     );
   if (!logicalHosts) {
     const obsoleteTimelineDirectory = path.join(config.paseoHome, "agent-timelines");
@@ -939,7 +946,10 @@ export async function createPaseoDaemon(
     void handleFileDownload(req, res);
   });
 
-  const httpServer = createHTTPServer(app);
+  const tlsDirectory = config.paseoAdmission?.listenerTLSDirectory;
+  const httpServer = tlsDirectory
+    ? createHTTPSServer(await loadCentralListenerTLS(tlsDirectory), app)
+    : createHTTPServer(app);
   const listeners = createDaemonListeners({
     http: httpServer,
     listen: config.listen,
@@ -1600,8 +1610,7 @@ export async function createPaseoDaemon(
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
     runtimes: logicalHosts
-      ? () =>
-          Array.from(logicalHosts.values()).flatMap((host) => host.getRuntimeCleanupCandidates())
+      ? () => logicalHosts.getRuntimeCleanupCandidates()
       : () => agentManager.getRuntimeCleanupCandidates(),
     isProtected: logicalHosts
       ? undefined
@@ -2106,7 +2115,7 @@ export async function createPaseoDaemon(
   };
 
   const closeLogicalHosts = async () => {
-    if (logicalHosts) await Promise.all([...logicalHosts.values()].map((host) => host.close()));
+    await logicalHosts?.close();
   };
 
   const stop = async (options?: { keepTerminals?: boolean }) => {

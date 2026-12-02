@@ -511,29 +511,10 @@ Agent and terminal environments are unchanged. System proxy settings and SOCKS-o
 
 ### Central logical Hosts
 
-Set `PASEO_LOGICAL_HOSTS` on a deployment supervisor to opt in. It is a JSON array of entries:
+Set `PASEO_CP_URL` to the private AP Control Plane HTTPS origin to enable Central mode. Mount the Central client certificate, key, and CP CA at `/etc/paseo-admission/{tls.crt,tls.key,ca.crt}` and the Worker bridge identity at `/etc/paseo-central/bridge/{worker-ca.pem,client.pem,client.key}`. Central checks local admission TLS material at startup but does not contact CP or discover Workers until the first connection. Restart Central after rotating its admission TLS files.
 
-```json
-[
-  {
-    "host": "worker-a.example.invalid",
-    "scope": "worker-a",
-    "serverId": "srv_original_a",
-    "hostname": "Worker A",
-    "passwordEnv": "WORKER_A_PASSWORD"
-  },
-  {
-    "host": "worker-b.example.invalid",
-    "scope": "worker-b",
-    "serverId": "srv_original_b",
-    "hostname": "Worker B",
-    "passwordEnv": "WORKER_B_PASSWORD"
-  }
-]
-```
+AP deploys a single Central HTTPS listener using `PASEO_WORKEROPS_TLS_DIR` (`tls.crt` and `tls.key`). Both ingress and WorkerOps verify the Central server certificate and send the original Worker `Host` with the stock WebSocket credential. CP checks the password, ownership and running Pod. Every connection has its own short grant. A transport failure or CP `temporarily_unavailable` blocks new work without extending the prior lease. Other rejections and expiry revoke that grant. A replacement Pod needs a new grant and native runtime. The same UID-bound Worker certificate protects process and workspace file requests.
 
-Use a single TCP listener on a private network reachable only through the trusted ingress. Preserve the original `Host` authority and the existing WebSocket transport; a port in the incoming authority must also be in the configured `host`. The comparison is case-insensitive and exact, without suffix matching or forwarded-header overrides. A match selects the credentials and records to use; a password authenticates the connection. Inject each distinct password through its referenced secret environment variable. Use the original `serverId` for a saved direct Desktop connection. Changing a `scope` selects a different record directory.
+Central stores each Worker's config, Workspace/Agent records, and request receipts under `$PASEO_HOME/logical-hosts/host-<workerId>/`, using the AP `ctr-…` ID. `serverId` and owned subscriptions retain the Worker's logical identity, not the Pod identity. During standalone migration, stop the old writer and materialize the reviewed state directly into that directory; keep native sessions on their original Worker mounts. There is no secondary scope lookup or projected target file.
 
-One process serves every configured Host. Each scope owns `config.json`, `agents/` and `projects/` under `$PASEO_HOME/logical-hosts/host-<scope>/`. Populate recorded projects, workspaces and agents in those directories before launch; there is no remote import or Worker discovery. Existing config RPCs read and write agent profiles and provider preferences/tool policy. Directory subscriptions read scoped records and observe committed record edits. Reconnecting within the grace period can reuse a Session only for the same scope, principal and client ID. A daemon restart keeps records and Host IDs, not live Session objects.
-
-There is no Agent execution, live history, provider discovery, terminal, file/Git, Browser Use, relay, Connected Hosts, or plugin runtime for these domains. The TCP listener exposes `/ws` and a process-only `/api/health`; other HTTP endpoints are unavailable. Provider policy is stored, not applied to a running Worker. Profile read/write works via the original SDK. Desktop's Profile editor also requires `agentConfigApply`, which this mode does not advertise; saved direct Desktop connections can still reconnect. With `PASEO_LOGICAL_HOSTS` unset, the usual single-Host behavior applies.
+Central exposes `/ws` and process-only `/api/health`. On a Worker Host, provider discovery can use the `/workspace` root before registration; Agent and file requests still require the owning registered Workspace. Network Tunnel, relay, routed Hosts, plugins, and native Schedule RPCs are not available in Central mode. With `PASEO_CP_URL` unset and no legacy static configuration, the ordinary single-Host daemon applies.

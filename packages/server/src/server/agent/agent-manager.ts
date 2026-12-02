@@ -138,7 +138,13 @@ import {
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
-import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
+import {
+  buildConfigOverrides,
+  buildSessionConfig,
+  extractAttention,
+  extractTimestamps,
+} from "../persistence-hooks.js";
+import { workerAdmission } from "../paseo-admission.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 15_000;
@@ -2142,23 +2148,30 @@ export class AgentManager {
     hasPendingDelivery: () => boolean,
   ): Promise<ManagedAgent> {
     const requestedSession = this.agents.get(agentId)?.session;
+    const ineligible = () =>
+      new Error(
+        `Agent is not an eligible persisted Codex or OMP agent on this Worker Host: ${agentId}`,
+      );
     return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
+        if (!this.resolveWorkerWorkspaceCwd) throw ineligible();
         const existing = this.agents.get(agentId);
+        if (!existing && !requestedSession) {
+          const resumed = await this.refreshStoppedWorkerOmp(agentId, hasPendingDelivery);
+          if (resumed) return resumed;
+        }
         const handle = existing?.persistence;
         if (
-          !this.resolveWorkerWorkspaceCwd ||
           !existing?.workspaceId ||
           existing.session !== requestedSession ||
           existing.internal ||
-          existing.provider !== "codex" ||
-          handle?.provider !== "codex" ||
+          (existing.provider !== "codex" && existing.provider !== "omp") ||
+          handle?.provider !== existing.provider ||
           !handle.sessionId ||
+          (handle.provider === "omp" && !handle.nativeHandle) ||
           this.historySessions.has(existing.session)
         ) {
-          throw new Error(
-            `Agent is not a live, persisted Codex agent on this Worker Host: ${agentId}`,
-          );
+          throw ineligible();
         }
 
         const assertIdle = () => {
@@ -2173,7 +2186,7 @@ export class AgentManager {
           }
         };
         assertIdle();
-        await this.requireRegisteredWorkerCodex(agentId, existing.workspaceId, handle.sessionId);
+        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle);
 
         assertIdle();
         this.refreshingWorkerRuntimes.add(agentId);
@@ -2181,7 +2194,9 @@ export class AgentManager {
           // Uses the existing connection only. An idle manager snapshot cannot rule out
           // an exited process, an unobserved native turn, or detached Codex terminals.
           if (!(await existing.session.canStopRuntime?.())) {
-            throw new Error(`Codex runtime is not confirmed idle: ${agentId}`);
+            throw new Error(
+              `Worker ${existing.provider} runtime is not confirmed idle: ${agentId}`,
+            );
           }
           const snapshot = await this.reloadAgentSessionInternal(agentId, undefined, {
             rehydrateFromDisk: true,
@@ -2196,10 +2211,40 @@ export class AgentManager {
     );
   }
 
-  private async requireRegisteredWorkerCodex(
+  private async refreshStoppedWorkerOmp(
+    agentId: string,
+    hasPendingDelivery: () => boolean,
+  ): Promise<ManagedAgent | undefined> {
+    const record = await this.requireRegistry().get(agentId);
+    const saved = record?.persistence;
+    if (
+      record?.provider !== "omp" ||
+      record.archivedAt ||
+      record.internal ||
+      !record.workspaceId ||
+      (record.lastStatus !== "idle" && record.lastStatus !== "closed") ||
+      saved?.provider !== "omp" ||
+      !saved.sessionId ||
+      typeof saved.nativeHandle !== "string" ||
+      !saved.nativeHandle
+    ) {
+      return undefined;
+    }
+    if (hasPendingDelivery()) throw new Error(`Agent is busy or has pending work: ${agentId}`);
+    const snapshot = await this.resumeAgentFromPersistenceInternal(
+      { ...saved, provider: "omp" },
+      buildConfigOverrides(record),
+      agentId,
+      { ...extractTimestamps(record), attention: extractAttention(record) },
+    );
+    await this.hydrateTimelineFromProvider(agentId, { broadcast: true });
+    return snapshot;
+  }
+
+  private async requireRegisteredWorkerAgent(
     agentId: string,
     workspaceId: string,
-    sessionId: string,
+    handle: AgentPersistenceHandle,
   ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
     if (
@@ -2207,9 +2252,10 @@ export class AgentManager {
       record.archivedAt ||
       record.internal ||
       record.workspaceId !== workspaceId ||
-      record.provider !== "codex" ||
-      record.persistence?.provider !== "codex" ||
-      record.persistence.sessionId !== sessionId
+      record.provider !== handle.provider ||
+      record.persistence?.provider !== handle.provider ||
+      record.persistence.sessionId !== handle.sessionId ||
+      (handle.provider === "omp" && record.persistence.nativeHandle !== handle.nativeHandle)
     ) {
       throw new Error(`Agent is not registered and unarchived on this Worker Host: ${agentId}`);
     }
@@ -3417,7 +3463,8 @@ export class AgentManager {
       return;
     }
 
-    await this.writeStoredMetadata(agentId, updates);
+    const record = await this.writeStoredMetadata(agentId, updates);
+    if (this.resolveWorkerWorkspaceCwd && !record.internal) this.dispatchStoredAgentState(record);
   }
 
   private async runLifecycleMutation<T>(agentId: string, mutation: () => Promise<T>): Promise<T> {
@@ -3528,6 +3575,8 @@ export class AgentManager {
     if (!handler) {
       return false;
     }
+    const lease = workerAdmission.getStore();
+    lease?.assertAllowed();
     onAccepted?.();
     this.touchUpdatedAt(agent);
     if (options?.clientMessageId) {
@@ -3551,8 +3600,9 @@ export class AgentManager {
       }
       this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
     };
-    void this.runForegroundMutation(agentId, async () => {
+    const operation = this.runForegroundMutation(agentId, async () => {
       try {
+        lease?.assertAllowed();
         await handler.run({ emit: dispatch });
       } catch (error) {
         const text = error instanceof Error ? error.message : "Out-of-band command failed";
@@ -3563,6 +3613,7 @@ export class AgentManager {
         });
       }
     });
+    lease?.track(operation);
     return true;
   }
 
@@ -3640,6 +3691,22 @@ export class AgentManager {
       return null;
     }
     try {
+      const lease = workerAdmission.getStore();
+      if (lease) {
+        lease.assertAllowed();
+        lease.track(pendingRun.settledPromise, () => {
+          const stillOwnsRun = () =>
+            this.agents.get(agentId) === agent && this.runs.getRun(agentId) === pendingRun;
+          // The lifecycle lane and predicate prevent this callback from closing a later turn or session.
+          void workerAdmission
+            .exit(() =>
+              this.runLifecycleMutation(agentId, async () => {
+                if (stillOwnsRun()) await this.closeAgentRuntime(agentId, stillOwnsRun);
+              }),
+            )
+            .catch(() => this.logger.warn({ agentId }, "Could not close revoked Worker run"));
+        });
+      }
       const result = await agent.session.startTurn(prompt, toProviderRunOptions(options));
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
