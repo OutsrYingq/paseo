@@ -150,7 +150,8 @@ import {
   sendBoundedPhysicalFrame,
 } from "./websocket/physical-socket.js";
 
-import type { LogicalHost } from "./logical-hosts.js";
+import type { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
+import { AdmissionError, workerAdmission, type LiveWorkerLease } from "./paseo-admission.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
@@ -177,6 +178,8 @@ interface PendingConnection {
   identity: WebSocketConnectionIdentity;
   admission: SessionAdmission | null;
   logicalHost?: LogicalHost;
+  workerLease?: LiveWorkerLease;
+  central?: { password: string | null; disconnected: AbortController };
   authenticating: boolean;
 }
 
@@ -205,7 +208,7 @@ interface WebSocketServerConfig {
   daemonStatusRpc?: boolean;
   relayConfig?: boolean;
   startPaused?: boolean;
-  logicalHosts?: ReadonlyMap<string, LogicalHost>;
+  logicalHosts?: CentralWorkerHosts;
 }
 
 type WebSocketRuntimeMetrics = SessionRuntimeMetrics & CheckoutDiffMetrics;
@@ -607,6 +610,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
   private readonly sessions: Map<WebSocketLike, SessionConnection> = new Map();
+  private readonly workerSocketLeases = new WeakMap<WebSocketLike, LiveWorkerLease>();
   private readonly socketLocalEndpoints = new WeakMap<object, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
   private readonly externalSessionsByKey: Map<string, ReconnectableSessionConnection> = new Map();
@@ -640,7 +644,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly credentialSource: DaemonAuthConfig | undefined;
   private readonly worktreesRoot: string | undefined;
   private readonly daemonConfigStore: DaemonConfigStore;
-  private readonly logicalHosts: ReadonlyMap<string, LogicalHost> | undefined;
+  private readonly logicalHosts: CentralWorkerHosts | undefined;
+  private readonly wiredWorkerHosts = new WeakSet<LogicalHost>();
   private readonly pushNotifications: PushNotifications;
   private readonly pushNotificationSender: PushNotificationSender;
   // Per agent, the unread finish (by its attention timestamp) that a notification was delivered for.
@@ -858,28 +863,46 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private subscribeToConfigChanges(): () => void {
-    const subscriptions = this.logicalHosts
-      ? Array.from(this.logicalHosts.values(), (host) =>
-          host.configStore.onChange((config) => {
-            const message = this.createDaemonConfigChangedMessage(config);
-            for (const connection of this.externalSessionsByKey.values()) {
-              if (connection.logicalHost === host && connection.sockets.size > 0) {
-                connection.session.publish(message);
-              }
-            }
-          }),
-        )
-      : [
-          attachMutableProviderConfigOwner({
-            store: this.daemonConfigStore,
-            providerSnapshotManager: this.providerSnapshotManager,
-            updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
-          }),
-          this.daemonConfigStore.onChange((config) => this.broadcastDaemonConfigChanged(config)),
-        ];
+    if (this.logicalHosts) return () => {};
+    const unsubscribeProvider = attachMutableProviderConfigOwner({
+      store: this.daemonConfigStore,
+      providerSnapshotManager: this.providerSnapshotManager,
+      updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
+    });
+    const unsubscribeConfig = this.daemonConfigStore.onChange((config) =>
+      this.broadcastDaemonConfigChanged(config),
+    );
     return () => {
-      for (const unsubscribe of subscriptions) unsubscribe();
+      unsubscribeProvider();
+      unsubscribeConfig();
     };
+  }
+
+  private wireWorkerHost(host: LogicalHost): void {
+    if (this.wiredWorkerHosts.has(host)) return;
+    this.wiredWorkerHosts.add(host);
+    const unsubscribe = host.configStore.onChange((config) => {
+      const message = this.createDaemonConfigChangedMessage(config);
+      for (const connection of this.externalSessionsByKey.values()) {
+        if (connection.logicalHost === host && connection.sockets.size > 0) {
+          connection.session.publish(message);
+        }
+      }
+    });
+    host.signal.addEventListener(
+      "abort",
+      () => {
+        unsubscribe();
+        for (const connection of this.externalSessionsByKey.values()) {
+          if (connection.logicalHost !== host) continue;
+          for (const ws of connection.sockets) {
+            ws.close(1012, "Worker admission expired or revoked");
+          }
+          host.track(this.cleanupConnection(connection, "Worker admission expired or revoked"));
+        }
+      },
+      { once: true },
+    );
   }
 
   private registerAgentAttention(): void {
@@ -981,25 +1004,13 @@ export class VoiceAssistantWebSocketServer {
     auth: DaemonAuthConfig | undefined,
   ): WebSocketServer {
     const password = auth?.password;
-    const selectedHosts = new WeakMap<IncomingMessage, LogicalHost>();
     const wss = new WebSocketServer({
       server,
       path: "/ws",
       maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES,
-      handleProtocols: (protocols, req) =>
-        selectWebSocketProtocol(
-          protocols,
-          selectedHosts.get(req)?.identity.passwordHash ?? password,
-        ),
+      handleProtocols: (protocols) =>
+        selectWebSocketProtocol(protocols, !!this.logicalHosts || !!password),
       verifyClient: ({ req }, callback) => {
-        if (this.logicalHosts) {
-          const host = req.headers.host && this.logicalHosts.get(req.headers.host.toLowerCase());
-          if (!host) {
-            callback(false, 403, "Host not allowed");
-            return;
-          }
-          selectedHosts.set(req, host);
-        }
         this.verifyWsUpgrade(
           req,
           wsConfig.getAllowedOrigins?.() ?? wsConfig.allowedOrigins ?? new Set(),
@@ -1010,17 +1021,7 @@ export class VoiceAssistantWebSocketServer {
     });
     wss.on("connection", (ws, request) => {
       const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
-      const host = selectedHosts.get(request);
-      if (this.logicalHosts && !host) {
-        socket.close(WS_CLOSE_INVALID_HELLO, "Logical Host required");
-        return;
-      }
-      void this.attachAuthenticatedSocket(
-        socket,
-        request,
-        host?.identity.passwordHash ?? password,
-        host,
-      );
+      void this.attachAuthenticatedSocket(socket, request, password);
     });
     return wss;
   }
@@ -1101,7 +1102,6 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocket,
     request: IncomingMessage,
     password: string | undefined,
-    logicalHost?: LogicalHost,
   ): Promise<void> {
     // Header validation is asynchronous. Buffer frames until the socket has a
     // pending hello handler so an eager client cannot lose its first message.
@@ -1111,6 +1111,13 @@ export class VoiceAssistantWebSocketServer {
       const protocol = extractWsBearerProtocol(request.headers["sec-websocket-protocol"]);
       const token =
         extractHttpBearerToken(request.headers.authorization) ?? extractWsBearerToken(protocol);
+      if (this.logicalHosts) {
+        await this.attachSocket(ws, request, undefined, false, null, undefined, {
+          password: token,
+          disconnected: new AbortController(),
+        });
+        return;
+      }
       const hasHeaderCredential = token !== null;
       if (password && hasHeaderCredential) {
         const requestMetadata = extractSocketRequestMetadata(request);
@@ -1133,7 +1140,6 @@ export class VoiceAssistantWebSocketServer {
         false,
         hasHeaderCredential ? OWNER_SESSION_ADMISSION : null,
         undefined,
-        logicalHost,
       );
     } finally {
       ws.resume();
@@ -1258,12 +1264,12 @@ export class VoiceAssistantWebSocketServer {
       }
     }
     for (const pending of this.pendingConnections.values()) {
-      if (pending.admission?.principalId === principalId) {
+      if (!pending.central && pending.admission?.principalId === principalId) {
         pending.admission = { ...pending.admission, permissions };
       }
     }
     for (const connection of new Set(this.externalSessionsByKey.values())) {
-      if (connection.principalId === principalId) {
+      if (!connection.logicalHost && connection.principalId === principalId) {
         connection.session.setPermissions(
           connection.permissionCeiling
             ? permissions.filter((permission) => connection.permissionCeiling!.includes(permission))
@@ -1616,10 +1622,10 @@ export class VoiceAssistantWebSocketServer {
     allowDuringStartup = false,
     admission: SessionAdmission | null = null,
     initialHello?: WSHelloMessage,
-    logicalHost?: LogicalHost,
+    central?: PendingConnection["central"],
   ): Promise<void> {
-    if (this.logicalHosts && !logicalHost) {
-      ws.close(WS_CLOSE_INVALID_HELLO, "Logical Host required");
+    if (this.logicalHosts && !central) {
+      ws.close(WS_CLOSE_INVALID_HELLO, "Worker admission required");
       return;
     }
     if (
@@ -1646,7 +1652,7 @@ export class VoiceAssistantWebSocketServer {
       helloTimeout: null,
       identity,
       admission,
-      logicalHost,
+      central,
       authenticating: false,
     };
     const timeout = setTimeout(() => {
@@ -1654,7 +1660,7 @@ export class VoiceAssistantWebSocketServer {
         return;
       }
       pending.helloTimeout = null;
-      this.pendingConnections.delete(ws);
+      this.clearPendingConnection(ws);
       pending.connectionLogger.warn(
         { ...toConnectionLogFields(identity), timeoutMs: HELLO_TIMEOUT_MS },
         "Closing connection due to missing hello",
@@ -1760,7 +1766,7 @@ export class VoiceAssistantWebSocketServer {
       logicalHost: params.logicalHost,
       principalId: admission.principalId,
       hubExecutionAgents: admission.hubExecutionAgents,
-      sessionKey: sessionConnectionKey(admission.principalId, clientId, params.logicalHost),
+      sessionKey: sessionConnectionKey(admission, clientId, params.logicalHost),
       clientId,
       appVersion,
       clientCapabilities,
@@ -1900,6 +1906,7 @@ export class VoiceAssistantWebSocketServer {
       clearTimeout(pending.helloTimeout);
       pending.helloTimeout = null;
     }
+    pending.central?.disconnected.abort();
     this.pendingConnections.delete(ws);
     return pending;
   }
@@ -1951,7 +1958,18 @@ export class VoiceAssistantWebSocketServer {
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
     }
-    const sessionKey = sessionConnectionKey(admitted.principalId, clientId, pending.logicalHost);
+    const sessionKey = sessionConnectionKey(admitted, clientId, pending.logicalHost);
+    if (pending.workerLease) {
+      const lease = pending.workerLease;
+      this.workerSocketLeases.set(ws, lease);
+      const release = lease.retain();
+      const revoke = () => ws.close(1012, "Worker admission expired or revoked");
+      lease.signal.addEventListener("abort", revoke, { once: true });
+      ws.once("close", () => {
+        lease.signal.removeEventListener("abort", revoke);
+        release();
+      });
+    }
     const existing = pluginId ? undefined : this.externalSessionsByKey.get(sessionKey);
     if (existing) {
       this.resumeSession({ ws, message, pending, existing });
@@ -2050,12 +2068,12 @@ export class VoiceAssistantWebSocketServer {
   ): Promise<boolean> {
     if (pending.admission) return true;
     try {
+      if (this.logicalHosts)
+        return await this.admitWorkerHello(this.logicalHosts, ws, message, pending);
       const resolved = await resolveSessionAdmission({
         credential: message.auth,
-        passwordHash: pending.logicalHost?.identity.passwordHash ?? this.passwordHash,
-        localCredential: pending.logicalHost
-          ? null
-          : (this.credentialSource?.localCredential?.() ?? null),
+        passwordHash: this.passwordHash,
+        localCredential: this.credentialSource?.localCredential?.() ?? null,
       });
       if (this.pendingConnections.get(ws) !== pending) return false;
       if ("rejection" in resolved) {
@@ -2066,13 +2084,51 @@ export class VoiceAssistantWebSocketServer {
       pending.admission = resolved.admission;
       return true;
     } catch (error) {
-      pending.connectionLogger.error({ err: error }, "Failed to resolve hello credential");
+      if (!this.logicalHosts)
+        pending.connectionLogger.error({ err: error }, "Failed to resolve hello credential");
       if (this.pendingConnections.get(ws) === pending) {
         this.clearPendingConnection(ws);
+        if (error instanceof AdmissionError && error.transient) {
+          ws.close(1013, "Worker admission temporarily unavailable");
+          return false;
+        }
         await this.rejectHello(ws, message, "incorrect_password");
       }
       return false;
     }
+  }
+
+  private async admitWorkerHello(
+    hosts: CentralWorkerHosts,
+    ws: WebSocketLike,
+    message: WSHelloMessage,
+    pending: PendingConnection,
+  ): Promise<boolean> {
+    const central = pending.central;
+    const password =
+      central?.password ?? (message.auth?.kind === "password" ? message.auth.password : null);
+    if (!password || !central || !pending.identity.host) {
+      this.clearPendingConnection(ws);
+      await this.rejectHello(
+        ws,
+        message,
+        message.auth ? "incorrect_password" : "password_required",
+      );
+      return false;
+    }
+    central.password = null;
+    const { host, lease, permissions } = await hosts.admit(
+      pending.identity.host,
+      password,
+      central.disconnected.signal,
+    );
+    if (this.pendingConnections.get(ws) !== pending) return false;
+    lease.assertAllowed();
+    this.wireWorkerHost(host);
+    pending.logicalHost = host;
+    pending.workerLease = lease;
+    pending.admission = { principalId: "owner", permissions };
+    return true;
   }
 
   private async rejectHello(
@@ -2189,7 +2245,7 @@ export class VoiceAssistantWebSocketServer {
         sourceId: session.getHostSourceId(),
         permissions: session.getPermissions(),
         features: {
-          ...(logicalHost.identity.workerBridge
+          ...(logicalHost.getWorkerRuntime()
             ? { creationLifecycle: true, agentRequestReceipts: true, nonAgentMessageQueue: true }
             : {}),
           agentProfiles: true,
@@ -2694,10 +2750,7 @@ export class VoiceAssistantWebSocketServer {
     const { ws, parsed, parsedMessage, pendingConnection, activeConnection, log } = args;
     this.incrementRuntimeCounter("validationFailed");
     if (pendingConnection) {
-      pendingConnection.connectionLogger.warn(
-        { error: parsedMessage.error.message },
-        "Rejected pending message before hello",
-      );
+      pendingConnection.connectionLogger.warn("Rejected pending message before hello");
       this.clearPendingConnection(ws);
       try {
         ws.close(WS_CLOSE_INVALID_HELLO, "Invalid hello");
@@ -2888,16 +2941,20 @@ export class VoiceAssistantWebSocketServer {
     closeSocket();
   }
 
+  private canReceiveRawMessage(ws: WebSocketLike): boolean {
+    if (
+      this.connectionLifecycle === "stopping" ||
+      (this.connectionLifecycle === "starting" && !this.pluginSocketIds.has(ws))
+    )
+      return false;
+    return this.workerSocketLeases.get(ws)?.isValid() ?? true;
+  }
+
   private handleRawMessage(
     ws: WebSocketLike,
     data: Buffer | ArrayBuffer | Buffer[] | string,
   ): void {
-    if (
-      this.connectionLifecycle === "stopping" ||
-      (this.connectionLifecycle === "starting" && !this.pluginSocketIds.has(ws))
-    ) {
-      return;
-    }
+    if (!this.canReceiveRawMessage(ws)) return;
 
     this.applicationSocketLease.renew(ws);
 
@@ -3040,7 +3097,18 @@ export class VoiceAssistantWebSocketServer {
       );
     }
     const startMs = performance.now();
-    await activeConnection.session.handleMessage(message.message, ws);
+    const lease = this.workerSocketLeases.get(ws);
+    if (lease && activeConnection.logicalHost) {
+      await activeConnection.logicalHost.track(
+        lease.track(
+          workerAdmission.run(lease, () =>
+            activeConnection.session.handleMessage(message.message, ws),
+          ),
+        ),
+      );
+    } else {
+      await activeConnection.session.handleMessage(message.message, ws);
+    }
     const durationMs = performance.now() - startMs;
     this.recordRequestLatency(message.message.type, durationMs);
 
@@ -3571,9 +3639,15 @@ function isHandshakeMessage(message: WSInboundMessage): boolean {
   return message.type === "hello" || message.type === "tunnel_hello";
 }
 
-function sessionConnectionKey(principalId: string, clientId: string, host?: LogicalHost): string {
+function sessionConnectionKey(
+  admission: SessionAdmission,
+  clientId: string,
+  host?: LogicalHost,
+): string {
   return JSON.stringify(
-    host ? [host.identity.scope, principalId, clientId] : [principalId, clientId],
+    host
+      ? [host.identity.scope, admission.principalId, clientId, [...admission.permissions].sort()]
+      : [admission.principalId, clientId],
   );
 }
 
@@ -3767,9 +3841,9 @@ export function isWebSocketSameOrigin(
 
 function selectWebSocketProtocol(
   protocols: Set<string>,
-  password: string | undefined,
+  passwordRequired: boolean,
 ): string | false {
-  if (!password) {
+  if (!passwordRequired) {
     return protocols.values().next().value ?? false;
   }
 

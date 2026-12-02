@@ -166,27 +166,17 @@ When testing ACP providers (e.g., Gemini with `extends: "acp"`), the daemon will
 
 ## Logical Hosts backed by resident Workers
 
-In a Central daemon startup environment, give every Worker-backed entry in
-`PASEO_LOGICAL_HOSTS` its own `workerBridge` binding. Keep the existing `host`,
-`scope`, `serverId`, `hostname`, and `passwordEnv` fields. Set the password in
-the named environment variable and preserve each Host authority at the proxy.
-
-```json
-{
-  "url": "wss://worker-a.example.test:4601/v1/process",
-  "podUid": "worker-a",
-  "tlsServerName": "worker-a.example.test",
-  "workerCaFile": "/path/to/worker-ca.pem",
-  "clientCertFile": "/path/to/central-client.pem",
-  "clientKeyFile": "/path/to/central-client.key"
-}
-```
+Use the [Central deployment settings](architecture.md#central-logical-hosts).
+For local tests, `test-utils/paseo-admission-fixture.ts` issues disposable
+mTLS credentials and serves the AP remote-admit and remote-renew endpoints over
+loopback. Give it the original Worker authorities and the current certified
+targets; do not provision a static Central host list.
 
 The Worker certificate needs a matching DNS or IP SAN, `serverAuth`, and
 `spiffe://agent-platform/worker-bridge/worker/<podUid>` as its only URI SAN.
-The Worker must trust the CA that issued the Central client certificate. Each
-Host needs its own Worker identity and its own registered workspace records.
-Register each existing workspace with its absolute POSIX path on that Worker.
+The Worker must trust the CA that issued the Central bridge client certificate.
+Use the AP Worker ID as the Central scope. Register existing workspaces with
+their absolute POSIX paths on that Worker.
 
 The stock SDK can list directories and preview files on a Worker Host. Register
 the requested `cwd` exactly as stored in that Host's active workspace registry.
@@ -200,6 +190,9 @@ Provider configuration comes from that Host's persisted settings. Enable `omp`
 in those settings to use standard OMP.
 Use provider snapshots or model listings to observe Worker availability. The
 legacy `list_available_providers_request` is unavailable on Worker Hosts.
+Catalog requests for `/workspace` do not require a pre-existing workspace.
+Other catalog paths must be registered. Workspace file and agent requests
+always require their registered owning workspace.
 
 The launch kinds are `codex-app-server` and `omp-rpc-ui`. The reference lab used
 AP candidate `ca7be53b44721116b75d7550233b6fb0fdea5077` (Actions run
@@ -248,24 +241,13 @@ each Host, and keeps the registered agent available for a later resume.
 
 ### Replace a Worker Pod without restarting Central
 
-Keep the Host entry and its `workerBridge` declaration. Add
-`"workerBridgeTargetFile": "/absolute/private/host-b/target.json"` to the same
-entry. Give each file-backed Host a separate projection. Central rejects shared
-configured paths. AP must also keep the projections separate through mounts and
-symlinks.
-
-Project the file read-only into Central. Publish through a single writer using
-atomic replacement. Its entire content is `{"target":null}` while the Host has
-no execution target, or `{"target":{...}}` with the complete `workerBridge`
-object above for the current Pod. Keep the file at most 32 KiB. Project the
-replacement Pod's TLS files before publishing its target. Publish `null` during
-release and stop the old Pod before publishing the replacement.
-
-Each new native process launch reads this file once. A missing or invalid file
-fails the launch, as does `null`. Existing native streams follow the old Pod's
-v1 close or disconnect semantics. After replacement, use native history and
-cold resume for closed agents whose native state is on the replacement's
-volume. Refresh the provider snapshot explicitly to see the new catalog.
+On the same running Central, change the fixture's CP Worker target. Verify
+that the old socket and attempt are revoked, that a queued prompt cannot
+run on the replacement, and that another Worker stays connected. A fresh
+connection receives the original `serverId` and can cold-resume the same
+native session on the replacement's volume. A mismatched certificate Pod UID
+must fail on both process and file routes before accessing the replacement.
+Refresh the provider snapshot to confirm it is served by the new Pod.
 
 Run the rotation, image delivery, and binary file checks with Linux Docker and
 OpenSSL 3. The candidate below was published by the AP `develop` push at
@@ -281,7 +263,7 @@ docker pull --platform linux/amd64 "$image"
 npm run build:server-deps
 PASEO_TEST_WORKER_BRIDGE_IMAGE="$image" \
   npm exec --workspace=@getpaseo/server -- vitest run \
-  src/server/logical-host-config.test.ts src/server/worker-bridge-process.test.ts \
+  src/server/owned-subscriptions-client.e2e.test.ts src/server/worker-bridge-process.test.ts \
   src/server/worker-host-runtime.local.e2e.test.ts --bail=1
 ```
 

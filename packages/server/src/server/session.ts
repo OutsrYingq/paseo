@@ -116,6 +116,7 @@ import {
   normalizeClientRestartRpcReason,
 } from "./lifecycle-reasons.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
+import { workerAdmission } from "./paseo-admission.js";
 import {
   assertWorkspaceAutomationAllowedForWorkspace,
   clearWorkspaceAutomationBlock,
@@ -1522,7 +1523,7 @@ export class Session {
   }
 
   private get workerHost(): boolean {
-    return this.logicalHost?.identity.workerBridge !== undefined;
+    return this.logicalHost?.getWorkerRuntime() !== undefined;
   }
 
   private get recordOnlyHost(): boolean {
@@ -1536,6 +1537,7 @@ export class Session {
         throw new Error("Worker catalog requires a registered POSIX workspace path");
       }
       const normalized = posix.normalize(cwd);
+      if (normalized.replace(/\/$/, "") === "/workspace") return "/workspace";
       const workspaces = await this.workspaceRegistry.listAll();
       return requireWorkerWorkspacePath(
         workspaces.find(
@@ -2701,6 +2703,7 @@ export class Session {
         return;
       }
       try {
+        workerAdmission.getStore()?.assertAllowed();
         await this.dispatchInboundMessage(msg, source);
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
@@ -3785,12 +3788,15 @@ export class Session {
     switch (msg.type) {
       case "file_explorer_request":
         if (this.logicalHost) {
+          const lease = workerAdmission.getStore();
           return this.workspaceFilesSession.handleWorkerFileExplorerRequest(
             msg,
             {
               target: this.logicalHost.getWorkerRuntime()?.resolveTarget,
               workspaces: this.logicalHost.workspaces,
-              signal: this.delivery.requestSignal,
+              signal: lease
+                ? AbortSignal.any([this.delivery.requestSignal, lease.signal])
+                : this.delivery.requestSignal,
             },
             source,
           );
@@ -9891,7 +9897,10 @@ export class Session {
             send,
           })
         : send(async () => {});
-      if (this.workerHost) this.trackWorkerSend(agentId, sent);
+      if (this.workerHost) {
+        this.trackWorkerSend(agentId, sent);
+        this.logicalHost?.track(sent);
+      }
       void sent.catch((error) => {
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");

@@ -3324,7 +3324,7 @@ test("Worker refresh leaves pending starts, approvals and archived sessions unto
 
     const archivedAt = new Date().toISOString();
     await manager.archiveAgent(agent.id, archivedAt);
-    await expect(refresh(agent.id)).rejects.toThrow("not a live, persisted Codex agent");
+    await expect(refresh(agent.id)).rejects.toThrow("not an eligible persisted Codex or OMP agent");
     expect((await storage.get(agent.id))?.archivedAt).toBe(archivedAt);
     expect(client.createdConfigs).toHaveLength(1);
     expect(client.resumeOverrides).toHaveLength(0);

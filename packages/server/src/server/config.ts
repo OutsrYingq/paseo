@@ -25,7 +25,7 @@ import { resolveSpeechConfig } from "./speech/speech-config-resolver.js";
 import { readSpeechSettings } from "./speech/speech-settings.js";
 import { mergeHostnames, parseHostnamesEnv, type HostnamesConfig } from "./hostnames.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
-import { resolveLogicalHostConfigs } from "./logical-host-config.js";
+import { resolvePaseoAdmissionConfig } from "./paseo-admission.js";
 
 export {
   loadPersistedConfig,
@@ -645,7 +645,7 @@ export function resolveConfigFromPersisted(
     serviceProxy: resolveServiceProxyConfig(env, persisted),
     webUi: resolveWebUiConfig(paseoHome, env, cli, persisted),
     auth: resolveAuthConfig(env, persisted),
-    logicalHosts: resolveLogicalHostConfigs(options?.env ?? process.env),
+    paseoAdmission: resolvePaseoAdmissionConfig(options?.env ?? process.env),
     openai,
     speech,
     voiceLlmProvider: voiceLlm.provider,

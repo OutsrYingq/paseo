@@ -2486,7 +2486,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test("Worker refresh RPC shares one swap across connections and stays on its Host", async () => {
+test("Worker OMP refresh reopens the same native file once across connections and stays on its Host", async () => {
   const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
   const logger = pino({ level: "silent" });
   const closeStarted = Promise.withResolvers<void>();
@@ -2501,30 +2501,30 @@ test("Worker refresh RPC shares one swap across connections and stays on its Hos
   function fixture(scope: string) {
     const logicalHost = new LogicalHost(
       {
-        host: `${scope}.test`,
         hostname: scope,
         scope,
         serverId: `srv_${scope}`,
-        passwordHash: "unused",
-        workerBridge: {
-          url: `wss://${scope}.test/v1/process`,
-          podUid: scope,
-          tlsServerName: `${scope}.test`,
-          workerCaFile: "unused",
-          clientCertFile: "unused",
-          clientKeyFile: "unused",
-        },
       },
       root,
       logger,
+      {
+        url: `wss://${scope}.test/v1/process`,
+        podUid: scope,
+        tlsServerName: `${scope}.test`,
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
     );
     const cwd = `/workspace/${scope}`;
     let closes = 0;
-    const beforeResumeSession = vi.fn(async () => {
+    const nativeFile = `/home/worker/.omp/agent/sessions/${scope}.jsonl`;
+    const beforeResumeSession = vi.fn(async (handle: { nativeHandle?: string }) => {
       expect(closes).toBe(1);
+      expect(handle.nativeHandle).toBe(nativeFile);
     });
     const prompts: unknown[] = [];
-    const client = createTestAgentClient("codex", {
+    const client = createTestAgentClient("omp", {
       beforeResumeSession,
       closeSession: async () => {
         if (++closes === 1 && scope === "a") {
@@ -2537,12 +2537,17 @@ test("Worker refresh RPC shares one swap across connections and stays on its Hos
     const create = client.createSession.bind(client);
     client.createSession = async (...args) => {
       const session = await create(...args);
+      const describePersistence = session.describePersistence.bind(session);
+      session.describePersistence = () => {
+        const handle = describePersistence();
+        return handle && { ...handle, nativeHandle: nativeFile };
+      };
       session.canStopRuntime = async () => true;
       return session;
     };
     const agentStorage = logicalHost.agents;
     const agentManager = new AgentManager({
-      clients: { codex: client },
+      clients: { omp: client },
       registry: agentStorage,
       logger,
       resolveWorkerWorkspaceCwd: async (id) => {
@@ -2573,7 +2578,7 @@ test("Worker refresh RPC shares one swap across connections and stays on its Hos
           },
         }),
       create: () =>
-        agentManager.createAgent({ provider: "codex", cwd, title: scope }, agentId, {
+        agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
           workspaceId,
         }),
       live: () => agentManager.getAgent(agentId),

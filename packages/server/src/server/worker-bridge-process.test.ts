@@ -98,13 +98,14 @@ test.each(["codex", "omp"] as const)(
 );
 
 test.each(["timeout", "terminate"] as const)(
-  "a target read resolving after %s cannot open a bridge connection",
+  "TLS credentials resolving after %s cannot open a bridge connection",
   async (close) => {
     vi.useFakeTimers();
     vi.mocked(readFile).mockClear();
     vi.mocked(WebSocket).mockClear();
-    const targetRead = Promise.withResolvers<typeof target>();
-    const worker = new WorkerBridgeProcess(() => targetRead.promise, {
+    const certRead = Promise.withResolvers<Buffer>();
+    vi.mocked(readFile).mockImplementationOnce(() => certRead.promise);
+    const worker = new WorkerBridgeProcess(target, {
       cwd: "/workspace",
       launch: "codex-app-server",
     });
@@ -117,9 +118,8 @@ test.each(["timeout", "terminate"] as const)(
       expect(errors.map(({ message }) => message)).toEqual([
         close === "timeout" ? "Worker bridge opening timed out" : "Worker bridge launch cancelled",
       ]);
-      targetRead.resolve(target);
+      certRead.resolve(Buffer.alloc(0));
       await vi.advanceTimersByTimeAsync(0);
-      expect(readFile).not.toHaveBeenCalled();
       expect(WebSocket).not.toHaveBeenCalled();
     } finally {
       await worker.terminate();
