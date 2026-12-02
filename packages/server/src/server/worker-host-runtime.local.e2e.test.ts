@@ -405,8 +405,16 @@ test.runIf(candidateImage)(
           images: [image, image, image],
         }),
       ).toMatchObject({ deliveryStatus: "queued" });
-      await a.sendAgentMessage(agentA.id, "解释上图", { activeTurnBehavior: "interrupt" });
+      const explain = a.sendAgentMessage(agentA.id, "解释上图", {
+        activeTurnBehavior: "interrupt",
+      });
+      await vi.waitFor(async () =>
+        expect(await nativeLog(volumeA, "image-turns")).toContain("image-a 3"),
+      );
+      await writeFile(join(volumeA, "release"), "");
+      await explain;
       expect(await a.waitForFinish(agentA.id, 5000)).toMatchObject({ status: "idle" });
+      expect(JSON.stringify(await a.fetchAgentTimeline(agentA.id))).toContain("a1: image-a");
       expect(await nativeLog(volumeA, "requests")).toBe(
         "a1 hold\na1 first-image-message\na1 second-image-message\na1 hold-for-direct\na1 image-a\na1 解释上图\n",
       );

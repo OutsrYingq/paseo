@@ -1000,6 +1000,7 @@ function createRecipient(
     running?: boolean;
     canSteer?: boolean;
     separateImagePrompts?: boolean;
+    turnFinished?: Promise<void>;
     outOfBand?: (prompt: AgentPromptInput) => boolean;
   } = {},
 ) {
@@ -1049,7 +1050,7 @@ function createRecipient(
       // An accepted dispatch leaves the recipient with a running turn.
       running = true;
       await providerAnswer;
-      return "turn_started";
+      return options.turnFinished ? { finished: options.turnFinished } : "turn_started";
     },
     onError: (error) => {
       throw error;
@@ -1551,6 +1552,24 @@ test("Stop returns an unaccepted image group and cancels the direct prompt behin
   await expect(image.dispatched).resolves.toBe("turn_started");
   expect(recipient.received).toEqual(["image", "image", "resume"]);
   expect(settled).toHaveBeenCalledExactlyOnceWith("turn_started");
+  await recipient.delivery.close();
+});
+
+test("an interrupt delivers the direct prompt only after the earlier image turn finishes", async () => {
+  const { promise: turnFinished, resolve: finish } = Promise.withResolvers<void>();
+  const recipient = createRecipient({ separateImagePrompts: true, turnFinished });
+  const image = recipient.delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "image",
+    prompt: [{ type: "image", data: "YQ==", mimeType: "image/png" }],
+  });
+  const direct = recipient.person("explain the image", "direct");
+  await recipient.settle();
+  expect(recipient.received).toEqual(["image"]);
+  await expect(image.dispatched).resolves.toBe("turn_started");
+  finish();
+  await direct;
+  expect(recipient.received).toEqual(["image", "direct"]);
   await recipient.delivery.close();
 });
 
