@@ -523,8 +523,9 @@ describe("WorkspaceFilesSession", () => {
       .mockImplementation(async (target, location) => ({
         path: location.path,
         kind: "text",
+        mimeType: "text/plain",
         encoding: "utf-8",
-        content: target.podUid,
+        bytes: Buffer.from(target.podUid),
         size: target.podUid.length,
         modifiedAt: timestamp,
       }));

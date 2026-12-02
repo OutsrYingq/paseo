@@ -163,6 +163,10 @@ import {
 import { parsePluginClientId } from "./plugins/plugin-session-identity.js";
 import { buildAgentForkContextAttachment } from "./agent/activity-curator.js";
 import { buildAgentPrompt, resolveAgentPrompt } from "./agent/prompt-attachments.js";
+import {
+  validateWorkerCodexImage,
+  validateWorkerCodexImageCount,
+} from "./agent/providers/codex/inline-images.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
   getAgentStreamEventTurnId,
@@ -9770,6 +9774,8 @@ export class Session {
     if (provider !== "codex") {
       throw new Error("Worker agents accept text prompts from the active Host only");
     }
+    validateWorkerCodexImageCount(msg.images.length);
+    for (const image of msg.images) validateWorkerCodexImage(image);
   }
 
   private async handleSendAgentMessageRequest(

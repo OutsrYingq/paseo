@@ -3,9 +3,9 @@ import { Agent, get } from "node:https";
 import { posix } from "node:path";
 import { z } from "zod";
 import {
-  readInlineExplorerFileFromBytes,
+  describeWorkerExplorerFile,
   type FileExplorerDirectory,
-  type FileExplorerFile,
+  type FileExplorerFileBytes,
 } from "./file-explorer/service.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
@@ -88,7 +88,7 @@ export async function listWorkerWorkspaceEntries(
 export async function readWorkerWorkspaceFile(
   target: WorkerBridgeTarget,
   location: ReadLocation & { maxBytes?: number },
-): Promise<Omit<FileExplorerFile, "revision">> {
+): Promise<Omit<FileExplorerFileBytes, "revision">> {
   const maxBytes = Math.min(location.maxBytes ?? MAX_FILE_BYTES, MAX_FILE_BYTES);
   return readWorkerWorkspace(
     target,
@@ -116,7 +116,7 @@ export async function readWorkerWorkspaceFile(
       if (received !== size) {
         throw new WorkerWorkspaceReadError(500, "Incomplete Worker file response");
       }
-      return readInlineExplorerFileFromBytes(path, bytes, modifiedAt.data);
+      return describeWorkerExplorerFile(path, bytes, modifiedAt.data);
     },
     maxBytes,
   );

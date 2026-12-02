@@ -2190,7 +2190,7 @@ export class VoiceAssistantWebSocketServer {
         permissions: session.getPermissions(),
         features: {
           ...(logicalHost.identity.workerBridge
-            ? { creationLifecycle: true, agentRequestReceipts: true }
+            ? { creationLifecycle: true, agentRequestReceipts: true, nonAgentMessageQueue: true }
             : {}),
           agentProfiles: true,
           binaryChunkingV1: true,

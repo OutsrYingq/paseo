@@ -283,6 +283,13 @@ test.runIf(candidateImage)(
 
       await expect(create(b)).rejects.toThrow(/target unavailable.*cannot read/);
       await publish(targetB);
+      const binary = new Uint8Array([0, 255, 195, 40, 128, 1]);
+      await writeFile(join(volumeA, "witness.bin"), binary);
+      expect(await a.readFile("/workspace", "witness.bin")).toMatchObject({
+        bytes: binary,
+        kind: "binary",
+        size: binary.length,
+      });
       const [agentA, inFlightB] = await Promise.all([create(a), create(b)]);
       const catalogB1 = await b.listProviderModels("codex", { cwd: "/workspace" });
       expect(catalogB1.models?.map(({ id }) => id)).toContain("b1");
@@ -291,6 +298,25 @@ test.runIf(candidateImage)(
         expect(await nativeLog(volumeA, "requests")).toBe("a1 hold\n");
         expect(await nativeLog(volumeB, "requests")).toContain("b1 hold\n");
       });
+      await expect(
+        a.sendAgentMessage(agentA.id, "too large", {
+          images: [{ data: "A".repeat(1_400_004), mimeType: "image/png" }],
+        }),
+      ).rejects.toThrow(/exceeds 1 MiB/);
+      await expect(nativeLog(volumeA, "interrupts")).rejects.toMatchObject({ code: "ENOENT" });
+      const image = {
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9sAAAAASUVORK5CYII=",
+        mimeType: "image/png",
+      };
+      for (const text of ["first-image-message", "second-image-message"]) {
+        expect(
+          await a.sendAgentMessage(agentA.id, text, {
+            activeTurnBehavior: "queue",
+            images: [image, image, image],
+          }),
+        ).toMatchObject({ deliveryStatus: "queued" });
+      }
+      expect(await nativeLog(volumeA, "requests")).toBe("a1 hold\n");
       const beforeGap = await nativeLog(volumeB, "starts");
       for (const [payload, error] of [
         ["{", /malformed target file JSON/],
@@ -363,6 +389,10 @@ test.runIf(candidateImage)(
       await writeFile(join(volumeA, "release"), "");
       expect(await a.waitForFinish(agentA.id, 5000)).toMatchObject({ status: "idle" });
       expect(JSON.stringify(await a.fetchAgentTimeline(agentA.id))).toContain("a1: hold");
+      expect(await nativeLog(volumeA, "image-turns")).toBe(
+        "first-image-message 3\nsecond-image-message 3\n",
+      );
+      await expect(nativeLog(volumeA, "interrupts")).rejects.toMatchObject({ code: "ENOENT" });
       expect(await nativeLog(volumeA, "starts")).toBe("a1\n");
       expect(a.getLastServerInfoMessage()).toMatchObject({
         serverId: aInfo!.serverId,

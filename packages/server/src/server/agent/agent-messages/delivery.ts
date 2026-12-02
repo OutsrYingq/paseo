@@ -106,6 +106,7 @@ interface JoinedPrompt {
   unarchive: boolean;
 }
 interface Dependencies {
+  separateImagePrompts?: boolean;
   /** Includes admitted starts and provider turns, including compaction. */
   isRunning?: (recipientId: string) => boolean;
   /** The recipient's provider can take a message into a running turn. */
@@ -186,13 +187,20 @@ function formatBatch(messages: Admitted[]): AgentPromptInput {
   return combine(messages.map(envelopeEntry));
 }
 
-/** Explicitly conflicting session modes and non-agent commands require separate, ordered dispatches. */
-function modeGroups(messages: Admitted[]): Admitted[][] {
+function hasInlineImages(prompt: AgentPromptInput): boolean {
+  return typeof prompt !== "string" && prompt.some((block) => block.type === "image");
+}
+
+/** Commands, isolated image prompts, and conflicting session modes form separate groups. */
+function modeGroups(messages: Admitted[], separateImagePrompts = false): Admitted[][] {
   const groups: Admitted[][] = [];
   let group: Admitted[] = [];
   let mode: string | undefined;
   for (const message of messages) {
-    if (!message.source && isCommand(message.prompt)) {
+    if (
+      (!message.source && isCommand(message.prompt)) ||
+      (separateImagePrompts && hasInlineImages(message.prompt))
+    ) {
       if (group.length) {
         groups.push(group);
         group = [];
@@ -431,7 +439,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const last = ahead.findLastIndex(isUrgent);
       if (last >= 0) {
         // A steer or an interrupt does not jump the queue: everything admitted before it goes first.
-        await deliver(recipientId, ahead.slice(0, last + 1), false, stopped);
+        const prefix = ahead.slice(0, last + 1);
+        const batch = dependencies.separateImagePrompts
+          ? (modeGroups(prefix.filter(isQueued), true)[0] ?? [])
+          : prefix;
+        await deliver(recipientId, batch, false, stopped);
         return;
       }
     }
@@ -440,7 +452,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (running()) await offerOutOfBand(recipientId, ahead, stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
     if (inbox.phase === "waiting" && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], true, stopped);
+      await deliver(
+        recipientId,
+        modeGroups(ahead.filter(isQueued), dependencies.separateImagePrompts)[0] ?? [],
+        true,
+        stopped,
+      );
   }
 
   /**
@@ -650,7 +667,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           : [...(inboxes.get(direct.recipientId)?.messages ?? [])];
       return new Promise<Result>((resolve, reject) => {
         run(direct.recipientId, async () => {
-          const riders = ahead.filter(isQueued);
+          const queued = ahead.filter(isQueued);
+          const isolate =
+            dependencies.separateImagePrompts &&
+            (hasInlineImages(direct.prompt) ||
+              queued.some((message) => hasInlineImages(message.prompt)));
+          const riders = isolate ? [] : queued;
+          const inbox = isolate ? inboxes.get(direct.recipientId) : undefined;
+          const stopCount = inbox?.stops;
           for (const message of riders) message.state = "claimed";
           let result: Result;
           try {
@@ -663,6 +687,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           }
           resolve(result);
           await ride(riders, result);
+          if (inbox?.phase === "held" && inbox.stops === stopCount && queued.length) {
+            inbox.phase = "waiting";
+          }
         });
       });
     },
@@ -715,7 +742,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         // The drain reads the queue when its turn comes, so it sees what the operation in
         // flight returns to it.
         run(recipientId, async () => {
-          for (const group of modeGroups(inbox.messages.filter(isQueued)))
+          const groups = modeGroups(
+            inbox.messages.filter(isQueued),
+            dependencies.separateImagePrompts,
+          );
+          for (const group of groups)
             await deliver(recipientId, group, false, () => false).catch(() => undefined);
         });
       }

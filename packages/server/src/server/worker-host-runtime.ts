@@ -58,7 +58,7 @@ export function createWorkerHostRuntime(
     providerSnapshotManager,
     updateProviderRegistry: (state) => agentManager.updateProviderRegistry(state),
   });
-  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger);
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
   const receipts = join(host.home, "agent-requests");
   const creationService = new CreationService(
     join(host.home, "creations"),

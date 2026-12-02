@@ -210,25 +210,27 @@ export async function readExplorerFile({
   return formatInlineExplorerFile(await readExplorerFileBytes({ root, relativePath }));
 }
 
-export function readInlineExplorerFileFromBytes(
+export function describeWorkerExplorerFile(
   relativePath: string,
   bytes: Buffer,
   modifiedAt: string,
-): Omit<FileExplorerFile, "revision"> {
-  return formatInlineExplorerFile({
+): Omit<FileExplorerFileBytes, "revision"> {
+  return {
     path: relativePath,
     bytes,
     size: bytes.length,
     modifiedAt,
     ...describeExplorerFileBytes(bytes, posix.extname(relativePath).toLowerCase()),
-  });
+  };
 }
 
 type InlinePreviewSource = Omit<FileExplorerFileBytes, "revision"> & { revision?: string };
 
-function formatInlineExplorerFile(file: FileExplorerFileBytes): FileExplorerFile;
-function formatInlineExplorerFile(file: InlinePreviewSource): Omit<FileExplorerFile, "revision">;
-function formatInlineExplorerFile({
+export function formatInlineExplorerFile(file: FileExplorerFileBytes): FileExplorerFile;
+export function formatInlineExplorerFile(
+  file: InlinePreviewSource,
+): Omit<FileExplorerFile, "revision">;
+export function formatInlineExplorerFile({
   bytes,
   encoding: _encoding,
   ...file

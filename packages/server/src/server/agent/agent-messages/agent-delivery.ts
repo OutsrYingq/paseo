@@ -8,8 +8,10 @@ export function createManagedAgentMessageDelivery(
   agentManager: AgentManager,
   agentStorage: AgentStorage,
   logger: Logger,
+  separateImagePrompts = false,
 ) {
   return createAgentMessageDelivery({
+    separateImagePrompts,
     tryRunOutOfBand: (request, onAccepted) =>
       agentManager.tryRunOutOfBand(
         request.recipientId,

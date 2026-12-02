@@ -193,7 +193,8 @@ the requested `cwd` exactly as stored in that Host's active workspace registry.
 The bridge serves file reads on the same mTLS authority as the process route.
 For a smoke test, put different files at the same registered `cwd` on both
 Workers, then confirm each SDK connection sees its own files. Directory listings
-are limited to 512 entries and file previews to 1 MiB.
+are limited to 512 entries and file reads to 1 MiB. SDK `readFile` receives
+non-text bytes through the existing binary channel.
 
 Provider configuration comes from that Host's persisted settings. Enable `omp`
 in those settings to use standard OMP.
@@ -221,9 +222,11 @@ that OMP creation fails without publishing an agent.
 For a Worker-backed Codex image smoke test, send a synthetic PNG using stock
 SDK `sendAgentMessage` with `images: [{ data, mimeType }]`. The Worker path
 accepts four images per message and 1 MiB per image. Use standard base64 with
-`image/png`, `image/jpeg`, `image/webp`, or `image/gif`. Check that the offline
-model request contains `input_image` with the exact data URL, the same native
-turn completes, and the SDK returns to `idle`.
+`image/png`, `image/jpeg`, `image/webp`, or `image/gif`. Invalid images are
+rejected before dispatch. Queued image messages open separate turns in
+admission order. Check that the offline model request contains `input_image`
+with the exact data URL, the same native turn completes, and the SDK returns
+to `idle`.
 
 A Central-to-Worker disconnect can leave the last turn's outcome unknown.
 AP v1 ends the process when the link is lost. After sending `START`, Central

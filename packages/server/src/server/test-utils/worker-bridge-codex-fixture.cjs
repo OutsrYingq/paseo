@@ -17,6 +17,8 @@ function startTurn({ threadId, input }) {
   const text = input[0].text;
   const turn = { id: randomUUID(), status: "completed", error: null, items: [] };
   fs.appendFileSync("/workspace/requests", `${uid} ${text}\n`);
+  const images = input.filter((block) => block.type === "image");
+  if (images.length) fs.appendFileSync("/workspace/image-turns", `${text} ${images.length}\n`);
   notify("turn/started", { threadId, turn });
   const finish = () => {
     const thread = readThread(threadId);
@@ -59,6 +61,10 @@ const handlers = {
     return { thread: readThread(threadId) };
   },
   "turn/start": startTurn,
+  "turn/interrupt": () => {
+    fs.appendFileSync("/workspace/interrupts", `${uid}\n`);
+    throw new Error("Fixture hold must finish through the release file");
+  },
 };
 
 createInterface({ input: process.stdin }).on("line", (line) => {

@@ -27,12 +27,15 @@ import {
   createExplorerEntry,
   deleteExplorerEntry,
   duplicateExplorerEntry,
+  FILE_EXPLORER_STREAM_CHUNK_BYTES,
+  formatInlineExplorerFile,
   getDownloadableFileInfo,
   listDirectoryEntries,
   readExplorerFile,
   renameExplorerEntry,
   streamExplorerFile,
   writeExplorerFile,
+  type FileExplorerFileStream,
 } from "../../file-explorer/service.js";
 import { workspaceFileObserver, type FileObserver } from "../../file-explorer/observer.js";
 import { getProjectIcon } from "../../../utils/project-icon.js";
@@ -42,6 +45,13 @@ import {
   readWorkerWorkspaceFile,
 } from "../../worker-workspace-reader.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
+
+function* workerFileChunks(bytes: Uint8Array, signal: AbortSignal): Iterable<Uint8Array> {
+  for (let offset = 0; offset < bytes.length; offset += FILE_EXPLORER_STREAM_CHUNK_BYTES) {
+    signal.throwIfAborted();
+    yield bytes.subarray(offset, offset + FILE_EXPLORER_STREAM_CHUNK_BYTES);
+  }
+}
 
 /**
  * What a workspace file-access request reaches outside its own domain: the
@@ -302,39 +312,9 @@ export class WorkspaceFilesSession {
           }
         }
         if (request.acceptBinary && this.host.hasBinaryChannel()) {
-          await streamExplorerFile({ root: cwd, relativePath: requestedPath }, async (file) => {
-            await this.host.emitBinary(
-              encodeFileTransferFrame({
-                opcode: FileTransferOpcode.FileBegin,
-                requestId,
-                metadata: {
-                  mime: file.mimeType,
-                  size: file.size,
-                  encoding: file.encoding,
-                  modifiedAt: file.modifiedAt,
-                  revision: file.revision,
-                },
-              }),
-              source,
-            );
-            for await (const chunk of file.chunks) {
-              await this.host.emitBinary(
-                encodeFileTransferFrame({
-                  opcode: FileTransferOpcode.FileChunk,
-                  requestId,
-                  payload: chunk,
-                }),
-                source,
-              );
-            }
-            await this.host.emitBinary(
-              encodeFileTransferFrame({
-                opcode: FileTransferOpcode.FileEnd,
-                requestId,
-              }),
-              source,
-            );
-          });
+          await streamExplorerFile({ root: cwd, relativePath: requestedPath }, (file) =>
+            this.emitFileTransfer(requestId, file, file.chunks, source),
+          );
         } else {
           const file = await readExplorerFile({
             root: cwd,
@@ -381,6 +361,42 @@ export class WorkspaceFilesSession {
     }
   }
 
+  private async emitFileTransfer(
+    requestId: string,
+    file: Omit<FileExplorerFileStream, "chunks" | "revision"> & { revision?: string },
+    chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source?: object,
+  ): Promise<void> {
+    await this.host.emitBinary(
+      encodeFileTransferFrame({
+        opcode: FileTransferOpcode.FileBegin,
+        requestId,
+        metadata: {
+          mime: file.mimeType,
+          size: file.size,
+          encoding: file.encoding,
+          modifiedAt: file.modifiedAt,
+          revision: file.revision,
+        },
+      }),
+      source,
+    );
+    for await (const chunk of chunks) {
+      await this.host.emitBinary(
+        encodeFileTransferFrame({
+          opcode: FileTransferOpcode.FileChunk,
+          requestId,
+          payload: chunk,
+        }),
+        source,
+      );
+    }
+    await this.host.emitBinary(
+      encodeFileTransferFrame({ opcode: FileTransferOpcode.FileEnd, requestId }),
+      source,
+    );
+  }
+
   async handleWorkerFileExplorerRequest(
     request: FileExplorerRequest,
     {
@@ -409,11 +425,25 @@ export class WorkspaceFilesSession {
         payload.directory = await listWorkerWorkspaceEntries(binding, location);
         payload.path = payload.directory.path;
       } else {
-        payload.file = await readWorkerWorkspaceFile(binding, {
+        const file = await readWorkerWorkspaceFile(binding, {
           ...location,
           maxBytes: request.maxBytes,
         });
-        payload.path = payload.file.path;
+        if (signal.aborted) return;
+        if (request.acceptBinary && this.host.hasBinaryChannel()) {
+          await this.emitFileTransfer(
+            requestId,
+            file,
+            workerFileChunks(file.bytes, signal),
+            source,
+          );
+          return;
+        }
+        if (file.kind === "binary" && file.size > 0) {
+          throw new Error("Worker binary file requires binary file transfer");
+        }
+        payload.file = formatInlineExplorerFile(file);
+        payload.path = file.path;
       }
     } catch (error) {
       payload.error = getErrorMessage(error);
