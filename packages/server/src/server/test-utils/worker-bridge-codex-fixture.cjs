@@ -10,6 +10,7 @@ const readThread = (id) => JSON.parse(fs.readFileSync(threadFile(id), "utf8"));
 const saveThread = (thread) => fs.writeFileSync(threadFile(thread.id), JSON.stringify(thread));
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const notify = (method, params) => send({ method, params });
+const heldTurns = new Map();
 
 fs.appendFileSync("/workspace/starts", `${uid}\n`);
 
@@ -30,12 +31,21 @@ function startTurn({ threadId, input }) {
     notify("item/completed", { threadId, turnId: turn.id, item });
     notify("turn/completed", { threadId, turn });
   };
-  if (text === "hold") {
+  if (text === "hold" || text === "hold-for-direct") {
     const gate = setInterval(() => {
       if (!fs.existsSync("/workspace/release")) return;
       clearInterval(gate);
+      heldTurns.delete(turn.id);
       finish();
     }, 25);
+    if (text === "hold-for-direct") {
+      heldTurns.set(turn.id, () => {
+        clearInterval(gate);
+        heldTurns.delete(turn.id);
+        turn.status = "interrupted";
+        notify("turn/completed", { threadId, turn });
+      });
+    }
   } else {
     finish();
   }
@@ -61,9 +71,12 @@ const handlers = {
     return { thread: readThread(threadId) };
   },
   "turn/start": startTurn,
-  "turn/interrupt": () => {
+  "turn/interrupt": ({ turnId }) => {
     fs.appendFileSync("/workspace/interrupts", `${uid}\n`);
-    throw new Error("Fixture hold must finish through the release file");
+    const interrupt = heldTurns.get(turnId);
+    if (!interrupt) throw new Error("Fixture hold must finish through the release file");
+    interrupt();
+    return {};
   },
 };
 

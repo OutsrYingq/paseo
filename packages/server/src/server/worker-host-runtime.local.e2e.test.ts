@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -219,6 +219,8 @@ test.runIf(candidateImage)(
     };
     try {
       await Promise.all([mkdir(volumeA), mkdir(volumeB)]);
+      // The bridge runs as a different uid from the test on native Linux and WSL.
+      await Promise.all([chmod(volumeA, 0o777), chmod(volumeB, 0o777)]);
       const a1 = start("a1", volumeA);
       const b1 = start("b1", volumeB);
       const [targetA, targetB] = await Promise.all([a1.target, b1.target]);
@@ -394,6 +396,24 @@ test.runIf(candidateImage)(
       );
       await expect(nativeLog(volumeA, "interrupts")).rejects.toMatchObject({ code: "ENOENT" });
       expect(await nativeLog(volumeA, "starts")).toBe("a1\n");
+
+      await rm(join(volumeA, "release"));
+      await a.sendMessage(agentA.id, "hold-for-direct");
+      expect(
+        await a.sendAgentMessage(agentA.id, "image-a", {
+          activeTurnBehavior: "queue",
+          images: [image, image, image],
+        }),
+      ).toMatchObject({ deliveryStatus: "queued" });
+      await a.sendAgentMessage(agentA.id, "解释上图", { activeTurnBehavior: "interrupt" });
+      expect(await a.waitForFinish(agentA.id, 5000)).toMatchObject({ status: "idle" });
+      expect(await nativeLog(volumeA, "requests")).toBe(
+        "a1 hold\na1 first-image-message\na1 second-image-message\na1 hold-for-direct\na1 image-a\na1 解释上图\n",
+      );
+      expect(await nativeLog(volumeA, "image-turns")).toBe(
+        "first-image-message 3\nsecond-image-message 3\nimage-a 3\n",
+      );
+      expect(await nativeLog(volumeA, "interrupts")).toBe("a1\n");
       expect(a.getLastServerInfoMessage()).toMatchObject({
         serverId: aInfo!.serverId,
         sourceId: aInfo!.sourceId,

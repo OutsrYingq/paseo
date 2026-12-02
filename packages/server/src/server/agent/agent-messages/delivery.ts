@@ -59,6 +59,8 @@ interface Inbox {
    * carries it, so a Stop or a later prompt always finds it here.
    */
   messages: Admitted[];
+  /** Keep Stop observable until a split direct send has crossed its last admission boundary. */
+  splitDirectInFlight?: boolean;
   phase:
     | "collecting" // The quiet window is open.
     | "waiting" // The window closed; released as soon as the recipient is idle.
@@ -94,6 +96,7 @@ interface DirectPrompt {
   uploadedImages?: readonly UploadedImage[];
   source?: AgentPromptSource;
   messageId?: string;
+  activeTurnBehavior?: DispatchRequest["activeTurnBehavior"];
   sessionMode?: string;
   unarchive?: boolean;
 }
@@ -104,6 +107,7 @@ interface JoinedPrompt {
   messageId?: string;
   sessionMode?: string;
   unarchive: boolean;
+  admit?: () => boolean;
 }
 interface Dependencies {
   separateImagePrompts?: boolean;
@@ -132,9 +136,9 @@ export interface AgentMessageDelivery {
    */
   enqueue(message: Message): Receipt;
   /**
-   * Send a prompt that does not wait its turn. The messages admitted before it go ahead of it
-   * in the same provider prompt, so none starts a turn of its own afterwards. Its place is
-   * decided by this call, whenever the recipient gets to it. A command travels alone.
+   * Send a prompt that does not wait its turn. Earlier messages go ahead of it, sharing its
+   * provider prompt when possible. Its place is decided by this call, whenever the recipient
+   * gets to it. A command travels alone.
    */
   sendDirect<Result extends PromptDispatchResult>(
     direct: DirectPrompt,
@@ -191,16 +195,20 @@ function hasInlineImages(prompt: AgentPromptInput): boolean {
   return typeof prompt !== "string" && prompt.some((block) => block.type === "image");
 }
 
+function isIsolated(message: Admitted, separateImagePrompts: boolean): boolean {
+  return (
+    (!message.source && isCommand(message.prompt)) ||
+    (separateImagePrompts && hasInlineImages(message.prompt))
+  );
+}
+
 /** Commands, isolated image prompts, and conflicting session modes form separate groups. */
 function modeGroups(messages: Admitted[], separateImagePrompts = false): Admitted[][] {
   const groups: Admitted[][] = [];
   let group: Admitted[] = [];
   let mode: string | undefined;
   for (const message of messages) {
-    if (
-      (!message.source && isCommand(message.prompt)) ||
-      (separateImagePrompts && hasInlineImages(message.prompt))
-    ) {
+    if (isIsolated(message, separateImagePrompts)) {
       if (group.length) {
         groups.push(group);
         group = [];
@@ -219,6 +227,20 @@ function modeGroups(messages: Admitted[], separateImagePrompts = false): Admitte
   }
   if (group.length) groups.push(group);
   return groups;
+}
+
+/** Only a compatible trailing group can share the direct prompt without changing order. */
+function takeDirectRiders(groups: Admitted[][], direct: DirectPrompt): Admitted[] {
+  const last = groups.at(-1)!;
+  const mode = last.find((message) => message.sessionMode)?.sessionMode;
+  if (
+    hasInlineImages(direct.prompt) ||
+    isIsolated(last[0]!, true) ||
+    (direct.sessionMode && mode && direct.sessionMode !== mode)
+  ) {
+    return [];
+  }
+  return groups.pop()!;
 }
 
 /**
@@ -292,7 +314,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const index = inbox?.messages.indexOf(message) ?? -1;
     if (!inbox || index < 0) return;
     inbox.messages.splice(index, 1);
-    if (!inbox.messages.length) retire(message.recipientId, inbox);
+    if (!inbox.messages.length && !inbox.splitDirectInFlight) retire(message.recipientId, inbox);
   }
 
   function claim(
@@ -347,11 +369,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     batch: Admitted[],
     idleOnly: boolean,
     stopped: () => boolean,
+    releaseBehavior?: DispatchRequest["activeTurnBehavior"],
   ): Promise<void> {
-    for (;;) {
+    while (!stopped()) {
       const messages = batch.filter(isQueued);
       if (!messages.length) return;
       const request = requestFor(recipientId, messages, idleOnly && !closed, stopped);
+      if (releaseBehavior) request.activeTurnBehavior = releaseBehavior;
       try {
         for (const message of messages) message.beforeDispatch?.();
         let disposition: PromptDispatchDisposition;
@@ -391,6 +415,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         throw error;
       }
     }
+  }
+
+  async function deliverEarlierGroups(
+    direct: DirectPrompt,
+    groups: Admitted[][],
+    stopped: () => boolean,
+  ): Promise<void> {
+    // Preserve the direct sender's choice of steering or replacing the running turn.
+    const behavior = direct.activeTurnBehavior ?? "interrupt";
+    for (const group of groups) {
+      await deliver(direct.recipientId, group, false, stopped, behavior);
+    }
+    if (stopped()) throw new DOMException("Direct prompt canceled by Stop", "AbortError");
   }
 
   /** A provider may run a command beside the turn. Each message is offered once, alone. */
@@ -564,9 +601,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
    * Messages that rode a direct prompt are delivered when the provider admits that prompt.
    * Until it answers, nothing later may pass them.
    */
-  async function ride(riders: Admitted[], result: PromptDispatchResult): Promise<void> {
-    if (!riders.length) return;
-    const { recipientId } = riders[0]!;
+  async function ride(
+    recipientId: string,
+    riders: Admitted[],
+    result: PromptDispatchResult,
+  ): Promise<void> {
     if (result.disposition === "turn_started") {
       try {
         await (dependencies.awaitStart?.(recipientId, result.started) ?? result.started);
@@ -576,6 +615,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return;
       }
     }
+    if (!riders.length) return;
     const request = requestFor(recipientId, riders, false, () => false);
     for (const message of riders) claim(message, result.disposition, request);
   }
@@ -660,35 +700,44 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       direct: DirectPrompt,
       send: (joined: JoinedPrompt) => Promise<Result>,
     ): Promise<Result> {
-      // Its place in line is decided now: what is queued goes with it, what comes later follows.
-      const ahead =
-        closed || isCommand(direct.prompt)
-          ? []
-          : [...(inboxes.get(direct.recipientId)?.messages ?? [])];
+      const { recipientId } = direct;
+      const inbox = closed || isCommand(direct.prompt) ? undefined : inboxes.get(recipientId);
+      // Its place in line is decided now: later arrivals are never part of this send.
+      const ahead = inbox ? [...inbox.messages] : [];
+      const stopped = inbox && watchForStop(inbox);
       return new Promise<Result>((resolve, reject) => {
-        run(direct.recipientId, async () => {
+        run(recipientId, async () => {
           const queued = ahead.filter(isQueued);
-          const isolate =
+          const directHasImages = hasInlineImages(direct.prompt);
+          const split = Boolean(
             dependencies.separateImagePrompts &&
-            (hasInlineImages(direct.prompt) ||
-              queued.some((message) => hasInlineImages(message.prompt)));
-          const riders = isolate ? [] : queued;
-          const inbox = isolate ? inboxes.get(direct.recipientId) : undefined;
-          const stopCount = inbox?.stops;
-          for (const message of riders) message.state = "claimed";
-          let result: Result;
+            queued.length &&
+            (directHasImages || queued.some((message) => hasInlineImages(message.prompt))),
+          );
+          let riders = queued;
           try {
+            if (split && inbox && stopped) {
+              inbox.splitDirectInFlight = true;
+              const groups = modeGroups(queued, true);
+              riders = takeDirectRiders(groups, direct);
+              await deliverEarlierGroups(direct, groups, stopped);
+              riders = riders.filter(isQueued);
+            }
+            for (const message of riders) message.state = "claimed";
             for (const message of riders) message.beforeDispatch?.();
-            result = await send(join(riders, direct));
+            const joined = join(riders, direct);
+            if (split && stopped) joined.admit = () => !stopped();
+            const result = await send(joined);
+            resolve(result);
+            if (split || riders.length) await ride(recipientId, riders, result);
           } catch (error) {
             handBack(riders);
             reject(error);
-            return;
-          }
-          resolve(result);
-          await ride(riders, result);
-          if (inbox?.phase === "held" && inbox.stops === stopCount && queued.length) {
-            inbox.phase = "waiting";
+          } finally {
+            if (split && inbox) {
+              inbox.splitDirectInFlight = false;
+              if (!inbox.messages.length) retire(recipientId, inbox);
+            }
           }
         });
       });

@@ -224,9 +224,11 @@ SDK `sendAgentMessage` with `images: [{ data, mimeType }]`. The Worker path
 accepts four images per message and 1 MiB per image. Use standard base64 with
 `image/png`, `image/jpeg`, `image/webp`, or `image/gif`. Invalid images are
 rejected before dispatch. Queued image messages open separate turns in
-admission order. Check that the offline model request contains `input_image`
-with the exact data URL, the same native turn completes, and the SDK returns
-to `idle`.
+admission order. A later direct prompt first delivers any earlier groups
+that need separate provider requests. It uses the requested steer or
+interrupt behavior when delivering these groups and the direct prompt.
+Check that the offline model request contains `input_image` with the exact data
+URL, the same native turn completes, and the SDK returns to `idle`.
 
 A Central-to-Worker disconnect can leave the last turn's outcome unknown.
 AP v1 ends the process when the link is lost. After sending `START`, Central
@@ -265,13 +267,19 @@ v1 close or disconnect semantics. After replacement, use native history and
 cold resume for closed agents whose native state is on the replacement's
 volume. Refresh the provider snapshot explicitly to see the new catalog.
 
-Run the rotation check with Docker and OpenSSL 3. Set
-`PASEO_TEST_WORKER_BRIDGE_IMAGE` to a locally loaded AP v1 `bridge-candidate`
-image. Build Paseo's workspace dependencies before running the test.
+Run the rotation, image delivery, and binary file checks with Linux Docker and
+OpenSSL 3. The candidate below was published by the AP `develop` push at
+`29f3e54c4c6093c9efae052a4a1b480b3a42b52b` and serves `/v1/workspace/file`.
+Use GHCR package-read access to pull the Linux amd64 image before running the
+test, which uses `--pull=never`. Build Paseo's workspace dependencies if they
+are missing or stale.
+[AP candidate publish job](https://github.com/lorelum/agent-platform/actions/runs/46824179672/job/143266099967)
 
 ```sh
+image=ghcr.io/lorelum/agent-platform/resident-bridge-candidate@sha256:a039a66c2e922499158fb1a5aa8ab49cfc37fbea358a0154ed56312e0a5bea17
+docker pull --platform linux/amd64 "$image"
 npm run build:server-deps
-PASEO_TEST_WORKER_BRIDGE_IMAGE=paseo-bridge-lab-candidate:ca7be53b \
+PASEO_TEST_WORKER_BRIDGE_IMAGE="$image" \
   npm exec --workspace=@getpaseo/server -- vitest run \
   src/server/logical-host-config.test.ts src/server/worker-bridge-process.test.ts \
   src/server/worker-host-runtime.local.e2e.test.ts --bail=1
