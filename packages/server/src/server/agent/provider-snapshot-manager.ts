@@ -495,9 +495,10 @@ export class ProviderSnapshotManager {
         clients[provider] = this.ensureClient(provider, definition, providerClients);
       }
     }
-    for (const [provider, client] of Object.entries(this.extraClients)) {
-      if (client) {
-        clients[provider] = client;
+    // Worker clients are configured providers, not a fallback for disabled definitions.
+    if (!this.workerProvidersOnly) {
+      for (const [provider, client] of Object.entries(this.extraClients)) {
+        if (client) clients[provider] = client;
       }
     }
     return { providerDefinitions, clients };

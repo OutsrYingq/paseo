@@ -1,8 +1,14 @@
 import { mkdir, rmdir, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep, win32 } from "node:path";
+import { isAbsolute, posix, relative, resolve, sep, win32 } from "node:path";
 import type { ProjectCreateDirectoryErrorCode } from "@getpaseo/protocol/messages";
 import { expandTilde } from "../utils/path.js";
 import type { PersistedProjectRecord } from "./workspace-registry.js";
+import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import {
+  createWorkerWorkspaceDirectory,
+  workerWorkspaceDirectoryExists,
+  type WorkerDirectoryCreateResult,
+} from "./worker-workspace-reader.js";
 
 export class ProjectDirectoryRequestError extends Error {
   constructor(
@@ -34,6 +40,92 @@ interface ProjectDirectoryFileSystem {
 interface CreateProjectDirectoryDependencies {
   filesystem?: ProjectDirectoryFileSystem;
   registerProject(directoryPath: string): Promise<PersistedProjectRecord>;
+}
+
+export interface ProjectDirectoryBackend {
+  resolvePath(path: string): string;
+  isDirectory(path: string): Promise<boolean>;
+  createDirectory(
+    input: CreateProjectDirectoryInput,
+    dependencies: Pick<CreateProjectDirectoryDependencies, "registerProject">,
+  ): Promise<CreateProjectDirectoryResult>;
+}
+
+const WORKER_PROJECT_ROOT = "/workspace";
+
+export function resolveWorkerProjectDirectory(path: string): string {
+  const absolute =
+    path === "~" || path.startsWith("~/") ? WORKER_PROJECT_ROOT + path.slice(1) : path;
+  if (
+    !posix.isAbsolute(absolute) ||
+    absolute.includes("\\") ||
+    absolute.includes("\0") ||
+    absolute.split("/").includes("..")
+  ) {
+    throw new Error("Worker project directory must be a POSIX path within /workspace");
+  }
+  const normalized = posix.resolve(absolute);
+  if (normalized !== WORKER_PROJECT_ROOT && !normalized.startsWith(`${WORKER_PROJECT_ROOT}/`)) {
+    throw new Error("Worker project directory must be within /workspace");
+  }
+  return normalized;
+}
+
+export function createWorkerProjectDirectoryBackend(
+  resolveTarget: () => Promise<WorkerBridgeTarget>,
+  getSignal: () => AbortSignal,
+): ProjectDirectoryBackend {
+  return {
+    resolvePath: resolveWorkerProjectDirectory,
+    async isDirectory(path) {
+      return workerWorkspaceDirectoryExists(await resolveTarget(), path, getSignal());
+    },
+    async createDirectory({ parentPath, name }, { registerProject }) {
+      validateDirectoryName(name);
+      let parent: string;
+      try {
+        parent = resolveWorkerProjectDirectory(parentPath.trim());
+      } catch (error) {
+        throw new ProjectDirectoryRequestError("parent_directory_not_found", errorMessage(error));
+      }
+      const directoryPath = posix.join(parent, name);
+      let result: WorkerDirectoryCreateResult;
+      try {
+        result = await createWorkerWorkspaceDirectory(
+          await resolveTarget(),
+          parent,
+          name,
+          getSignal(),
+        );
+      } catch (error) {
+        throw new ProjectDirectoryRequestError("filesystem_error", errorMessage(error));
+      }
+      if (result === "parent_missing") {
+        throw new ProjectDirectoryRequestError(
+          "parent_directory_not_found",
+          `Parent directory not found: ${parent}`,
+          directoryPath,
+        );
+      }
+      if (result === "already_exists") {
+        throw new ProjectDirectoryRequestError(
+          "directory_exists",
+          `Directory already exists: ${directoryPath}`,
+          directoryPath,
+        );
+      }
+      try {
+        return { directoryPath, project: await registerProject(directoryPath) };
+      } catch (error) {
+        // The bridge only creates directories. The user can add this directory after recovery.
+        throw new ProjectDirectoryRequestError(
+          "registration_failed",
+          `Directory created, but project registration failed: ${errorMessage(error)}`,
+          directoryPath,
+        );
+      }
+    },
+  };
 }
 
 const nodeProjectDirectoryFileSystem: ProjectDirectoryFileSystem = {

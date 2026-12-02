@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 import { z } from "zod";
+import { workerAdmission } from "../../../paseo-admission.js";
 import type { WorkerBridgeProcess, WorkerLaunch } from "../../../worker-bridge-process.js";
 
 import { createProviderEnv, type ProviderRuntimeSettings } from "../../provider-launch-config.js";
@@ -389,6 +390,12 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   private emit(event: OmpRuntimeEvent): void {
+    // Native events belong to the session. The bridge socket can still carry
+    // the async context of the client's request that opened the process.
+    if (workerAdmission.getStore()) {
+      workerAdmission.exit(() => this.emit(event));
+      return;
+    }
     for (const subscriber of this.subscribers) {
       subscriber(event);
     }

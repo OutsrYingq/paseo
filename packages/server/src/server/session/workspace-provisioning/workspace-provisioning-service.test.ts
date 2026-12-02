@@ -134,6 +134,55 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test("Worker directory provisioning writes POSIX placement without a central checkout read", async () => {
+  checkoutFailure = new Error("Worker project path cannot be inspected on the central host");
+  const workerProvisioning = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    workerDirectories: true,
+    serverId: "srv_worker",
+    workspaceRegistry,
+    projectRegistry,
+    workspaceGitService: gitService(),
+    isDirectory: async () => {
+      throw new Error("Worker project path cannot be checked on the central host");
+    },
+    logger,
+  });
+  const cwd = "/workspace/Team Folder";
+  const project = await workerProvisioning.findOrCreateProjectForDirectory(cwd);
+  expect(project).toMatchObject({
+    rootPath: cwd,
+    projectKey: `host:srv_worker:${cwd}`,
+    displayName: "Team Folder",
+    kind: "non_git",
+  });
+  expect(await workspaceRegistry.listActive()).toEqual([]);
+
+  const explicit = await workerProvisioning.createWorkspaceForDirectory(
+    cwd,
+    null,
+    project.projectId,
+  );
+  const untrustedSource = {
+    kind: "change_request",
+    forge: "github",
+    number: 1,
+    headRepository: "fork/repo",
+  } as const;
+  await workspaceRegistry.upsert({
+    ...explicit,
+    archivedAt: new Date().toISOString(),
+    untrustedSource,
+  });
+  const implicit = await workerProvisioning.createWorkspaceForDirectory(cwd);
+  expect(explicit.workspaceId).not.toBe(implicit.workspaceId);
+  expect(implicit.untrustedSource).toEqual(untrustedSource);
+  for (const workspace of await workspaceRegistry.listActive()) {
+    expect(workspace).toMatchObject({ cwd, projectId: project.projectId, kind: "directory" });
+  }
+  expect(await projectRegistry.list()).toEqual([project]);
+});
+
 test("a workspace created during a base change records the new base", async () => {
   const cwd = path.join(tmpDir, "worktree");
   mkdirSync(path.join(cwd, ".git"), { recursive: true });

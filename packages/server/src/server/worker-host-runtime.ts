@@ -10,7 +10,7 @@ import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
-import { workerAdmission } from "./paseo-admission.js";
+import { workerAdmission, type PaseoLease } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
@@ -20,6 +20,7 @@ export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 export function createWorkerHostRuntime(
   host: LogicalHost,
   target: WorkerBridgeTarget,
+  installedProviders: PaseoLease["workerProviders"],
   logger: Logger,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
@@ -41,10 +42,14 @@ export function createWorkerHostRuntime(
     workerProvidersOnly: true,
     providerOverrides: host.configStore.get().providers,
     extraClients: {
-      codex: new CodexAppServerAgentClient(logger, undefined, {
-        workerBridge: { launch, startupKey: `worker:${host.home}` },
+      ...(installedProviders.includes("codex") && {
+        codex: new CodexAppServerAgentClient(logger, undefined, {
+          workerBridge: { launch, startupKey: `worker:${host.home}` },
+        }),
       }),
-      omp: new OmpAgentClient({ logger, launchWorker: launch }),
+      ...(installedProviders.includes("omp") && {
+        omp: new OmpAgentClient({ logger, launchWorker: launch }),
+      }),
     },
   });
   const agentManager = new AgentManager({
@@ -67,8 +72,11 @@ export function createWorkerHostRuntime(
     join(host.home, "creations"),
     logger,
     async (snapshot) => {
+      if (snapshot.workspaceId !== null && !(await host.workspaces.get(snapshot.workspaceId))) {
+        throw new Error("Previously created workspace no longer exists");
+      }
       if (
-        snapshot.agentId &&
+        snapshot.agentId !== null &&
         !agentManager.getAgent(snapshot.agentId) &&
         !(await host.agents.get(snapshot.agentId))
       ) {

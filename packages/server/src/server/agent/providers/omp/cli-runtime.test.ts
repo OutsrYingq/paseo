@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { workerAdmission, type LiveWorkerLease } from "../../../paseo-admission.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import type { OmpRuntimeLaunch } from "./runtime.js";
 
@@ -342,6 +343,54 @@ describe("OMP CLI runtime", () => {
     child.stdout.write(`${JSON.stringify({ type: "notice", level: "info", message: "ready" })}\n`);
 
     expect(eventTypes).toEqual(["notice"]);
+  });
+
+  test("reads state for a native model change after the opening Worker lease is revoked", async () => {
+    const child = createOmpChild();
+    const openingLease = { allowsWork: false } as LiveWorkerLease;
+    const currentLease = { allowsWork: true } as LiveWorkerLease;
+    const leasesSeen: Array<LiveWorkerLease | undefined> = [];
+    onOmpCommand(child, (command) => {
+      const lease = workerAdmission.getStore();
+      leasesSeen.push(lease);
+      child.stdout.write(
+        `${JSON.stringify({
+          id: command.id,
+          type: "response",
+          success: lease?.allowsWork !== false,
+          error: "Worker admission expired or revoked",
+          data: {
+            model: null,
+            isStreaming: false,
+            isCompacting: false,
+            sessionId: "retained-session",
+            messageCount: 2,
+            queuedMessageCount: 0,
+          },
+        })}\n`,
+      );
+    });
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+    try {
+      const refreshed = Promise.withResolvers<unknown>();
+      session.onEvent((event) => {
+        if (event.type === "model_changed") {
+          void session.getState().then(refreshed.resolve, refreshed.reject);
+        }
+      });
+
+      // The bridge's native event can arrive with the closed operations socket's context.
+      workerAdmission.run(openingLease, () => child.stdout.write('{"type":"model_changed"}\n'));
+      await expect(refreshed.promise).resolves.toMatchObject({ sessionId: "retained-session" });
+      await expect(
+        workerAdmission.run(currentLease, () => session.getState()),
+      ).resolves.toMatchObject({
+        sessionId: "retained-session",
+      });
+      expect(leasesSeen).toEqual([undefined, currentLease]);
+    } finally {
+      await session.close();
+    }
   });
 
   test("emits agent_end for a run that contains an OMP developer message", async () => {

@@ -2263,7 +2263,16 @@ export class VoiceAssistantWebSocketServer {
         permissions: session.getPermissions(),
         features: {
           ...(logicalHost.getWorkerRuntime()
-            ? { creationLifecycle: true, agentRequestReceipts: true, nonAgentMessageQueue: true }
+            ? {
+                creationLifecycle: true,
+                agentRequestReceipts: true,
+                nonAgentMessageQueue: true,
+                projectAdd: true,
+                projectCreateDirectory: true,
+                projectList: true,
+                workspaceMultiplicity: true,
+                entityMetadata: true,
+              }
             : {}),
           agentProfiles: true,
           binaryChunkingV1: true,

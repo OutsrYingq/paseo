@@ -18,7 +18,7 @@ const openssl = async (cwd: string, ...args: string[]) => {
   await run("openssl", args, { cwd, timeout: 10_000 });
 };
 
-type Worker = Pick<PaseoLease, "workerId" | "serverId" | "target"> & {
+type Worker = Pick<PaseoLease, "workerId" | "serverId" | "target" | "workerProviders"> & {
   password: string;
   lifetimeMs?: number;
   renewUnavailable?: boolean;
@@ -174,7 +174,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         reply(rejected.status, { code: rejected.code });
         return;
       }
-      const { workerId, serverId, target } = worker;
+      const { workerId, serverId, target, workerProviders } = worker;
       const grant = randomUUID();
       if (renew) grants.delete(input.grant);
       grants.set(grant, { host, worker });
@@ -182,6 +182,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         workerId,
         serverId,
         target,
+        workerProviders,
         permissions,
         grant,
         expiresAt: Date.now() + (worker.lifetimeMs ?? 60_000),
