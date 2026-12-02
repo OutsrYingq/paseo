@@ -556,6 +556,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   wait_for_finish_request: true,
   cancel_agent_request: true,
   agent_permission_response: true,
+  clear_agent_attention: true,
   resume_agent_request: true,
   refresh_agent_request: true,
   refresh_active_agent_request: true,

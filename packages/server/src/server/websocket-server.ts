@@ -2280,6 +2280,7 @@ export class VoiceAssistantWebSocketServer {
                 agentTimelinePromptIndex: true,
                 agentConfigApply: true,
                 providerOptionControls: true,
+                providersSnapshot: true,
                 entityMetadata: true,
               }
             : {}),
