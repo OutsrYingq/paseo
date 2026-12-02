@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
@@ -381,6 +381,74 @@ describe("Codex app-server provider (local e2e)", () => {
         await mockServer.close();
         rmSync(cwd, { recursive: true, force: true });
         rmSync(codexHome, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test.runIf(process.platform !== "win32" && isCodexInstalled())(
+    "Worker refresh replaces the Codex process and resumes the saved thread",
+    async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "codex-worker-refresh-"));
+      const cwd = path.join(root, "workspace");
+      const codexHome = path.join(root, "codex");
+      mkdirSync(cwd);
+      mkdirSync(codexHome);
+      const server = await startMockResponsesServer([assistantMessageSse("saved")]);
+      writeMockCodexConfig(codexHome, server.url);
+      const logger = createTestLogger();
+      const storage = new AgentStorage(path.join(root, "agents"), logger);
+      const processes: ChildProcessWithoutNullStreams[] = [];
+      const provider = new CodexAppServerAgentClient(logger, undefined, {
+        workerBridge: {
+          startupKey: "local-worker-refresh",
+          launch: (input) => {
+            expect(input.cwd).toBe(cwd);
+            if (processes.length) expect(processes.at(-1)?.exitCode).not.toBeNull();
+            const child = spawn("codex", ["app-server"], {
+              cwd: input.cwd,
+              env: { PATH: process.env.PATH, CODEX_HOME: codexHome },
+            });
+            processes.push(child);
+            return child;
+          },
+        },
+      });
+      const manager = new AgentManager({
+        clients: { codex: provider },
+        registry: storage,
+        logger,
+        resolveWorkerWorkspaceCwd: async () => cwd,
+      });
+      try {
+        const agent = await manager.createAgent(
+          { provider: "codex", cwd: "/ignored", modeId: "auto", model: "mock-model" },
+          undefined,
+          { workspaceId: "wks_refresh" },
+        );
+        await expect(manager.refreshWorkerAgentSession(agent.id, () => false)).rejects.toThrow(
+          "not a live, persisted Codex agent",
+        );
+        expect(processes).toHaveLength(1);
+        await manager.runAgent(agent.id, "save this turn");
+        await manager.flush();
+        const handle = (await storage.get(agent.id))?.persistence;
+        expect(handle?.sessionId).toEqual(expect.any(String));
+
+        const refreshed = await manager.refreshWorkerAgentSession(agent.id, () => false);
+        expect(processes).toHaveLength(2);
+        expect(processes[1]?.pid).not.toBe(processes[0]?.pid);
+        expect(refreshed.lifecycle).toBe("idle");
+        expect(refreshed.persistence?.sessionId).toBe(handle?.sessionId);
+        expect((await storage.get(agent.id))?.persistence?.sessionId).toBe(handle?.sessionId);
+        expect(manager.getTimeline(agent.id)).toContainEqual(
+          expect.objectContaining({ type: "assistant_message", text: "saved" }),
+        );
+      } finally {
+        await Promise.all(manager.listAgents().map((agent) => manager.closeAgent(agent.id)));
+        await storage.flush();
+        await server.close();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     30_000,

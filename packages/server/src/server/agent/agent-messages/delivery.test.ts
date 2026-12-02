@@ -1,5 +1,5 @@
 import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { createAgentMessageDelivery, parseAgentMessages } from "./index.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 
@@ -999,6 +999,7 @@ function createRecipient(
   options: {
     running?: boolean;
     canSteer?: boolean;
+    separateImagePrompts?: boolean;
     outOfBand?: (prompt: AgentPromptInput) => boolean;
   } = {},
 ) {
@@ -1014,6 +1015,7 @@ function createRecipient(
   let managerReady: Promise<void> = answered;
   const outOfBand = options.outOfBand;
   const delivery = createAgentMessageDelivery({
+    separateImagePrompts: options.separateImagePrompts,
     schedule: clock.schedule,
     isRunning: () => running,
     canSteer: () => options.canSteer ?? true,
@@ -1117,24 +1119,32 @@ function createRecipient(
     async person(
       prompt: string,
       messageId: string,
-      outcome: { fail?: Error; started?: Promise<void> } = {},
+      outcome: { fail?: Error; started?: Promise<void>; activeTurnBehavior?: "steer" } = {},
     ) {
       const prompts: AgentPromptInput[] = [];
       const result = await delivery
-        .sendDirect({ recipientId: "recipient", prompt, messageId }, async (joined) => {
-          prompts.push(joined.prompt);
-          if (outcome.fail) throw outcome.fail;
-          const joinedIds =
-            typeof joined.prompt === "string"
-              ? parseAgentMessages(joined.prompt)?.map((message) => message.id)
-              : undefined;
-          received.push(...(joinedIds ?? [messageId]));
-          running = true;
-          return {
-            disposition: "turn_started" as const,
-            started: outcome.started ?? Promise.resolve(),
-          };
-        })
+        .sendDirect(
+          {
+            recipientId: "recipient",
+            prompt,
+            messageId,
+            activeTurnBehavior: outcome.activeTurnBehavior,
+          },
+          async (joined) => {
+            prompts.push(joined.prompt);
+            if (outcome.fail) throw outcome.fail;
+            const joinedIds =
+              typeof joined.prompt === "string"
+                ? parseAgentMessages(joined.prompt)?.map((message) => message.id)
+                : undefined;
+            received.push(...(joinedIds ?? [messageId]));
+            running = true;
+            return {
+              disposition: "turn_started" as const,
+              started: outcome.started ?? Promise.resolve(),
+            };
+          },
+        )
         .catch((error: unknown) => error);
       const [sentPrompt] = prompts;
       return {
@@ -1510,6 +1520,53 @@ test("a person's prompt carries the queued messages ahead of it in the same prom
   await recipient.endTurn();
   await recipient.tick();
   expect(recipient.sent).toEqual([]);
+  await recipient.delivery.close();
+});
+
+test("Stop returns an unaccepted image group and cancels the direct prompt behind it", async () => {
+  const recipient = createRecipient({ separateImagePrompts: true });
+  const provider = recipient.holdProviderAnswer();
+  const settled = vi.fn();
+  const image = recipient.delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "image",
+    prompt: [{ type: "image", data: "YQ==", mimeType: "image/png" }],
+    onDispatch: settled,
+  });
+  const direct = recipient.person("explain the image", "direct");
+  await recipient.settle();
+  expect(recipient.received).toEqual(["image"]);
+  expect(settled).not.toHaveBeenCalled();
+
+  await recipient.stop();
+  await provider.refuse(new Error("run canceled before provider admission"));
+  expect((await direct).result).toMatchObject({ name: "AbortError" });
+  expect(recipient.delivery.hasPending("recipient")).toBe(false);
+  expect(recipient.received).toEqual(["image"]);
+  expect(settled).not.toHaveBeenCalled();
+
+  expect((await recipient.person("continue", "resume")).result).toMatchObject({
+    disposition: "turn_started",
+  });
+  await expect(image.dispatched).resolves.toBe("turn_started");
+  expect(recipient.received).toEqual(["image", "image", "resume"]);
+  expect(settled).toHaveBeenCalledExactlyOnceWith("turn_started");
+  await recipient.delivery.close();
+});
+
+test("a later direct steer preserves the running turn when releasing an earlier image", async () => {
+  const recipient = createRecipient({ separateImagePrompts: true });
+  const image = recipient.delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "image",
+    prompt: [{ type: "image", data: "YQ==", mimeType: "image/png" }],
+  });
+  await recipient.person("explain the image", "direct", { activeTurnBehavior: "steer" });
+  await image.dispatched;
+  expect(recipient.sent).toEqual([
+    { ids: ["image"], behavior: "steer", idleOnly: false, mode: undefined },
+  ]);
+  expect(recipient.received).toEqual(["image", "direct"]);
   await recipient.delivery.close();
 });
 

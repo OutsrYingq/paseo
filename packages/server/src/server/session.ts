@@ -163,6 +163,10 @@ import {
 import { parsePluginClientId } from "./plugins/plugin-session-identity.js";
 import { buildAgentForkContextAttachment } from "./agent/activity-curator.js";
 import { buildAgentPrompt, resolveAgentPrompt } from "./agent/prompt-attachments.js";
+import {
+  validateWorkerCodexImage,
+  validateWorkerCodexImageCount,
+} from "./agent/providers/codex/inline-images.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
   getAgentStreamEventTurnId,
@@ -530,6 +534,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   cancel_agent_request: true,
   agent_permission_response: true,
   resume_agent_request: true,
+  refresh_agent_request: true,
   fetch_agent_timeline_request: true,
   "agent.timeline.set_subscription.request": true,
   list_commands_request: true,
@@ -537,6 +542,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   list_provider_modes_request: true,
   get_providers_snapshot_request: true,
   refresh_providers_snapshot_request: true,
+  file_explorer_request: true,
 };
 
 const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
@@ -826,6 +832,8 @@ function resolveAgentSubscriptionSnapshotIds(
 
 // Connections on one daemon share refreshes; independent managers own independent agents.
 const pendingAgentRefreshes = new WeakMap<AgentManager, Map<string, Promise<ManagedAgent>>>();
+// Direct sends and held queue receipts aren't reported by delivery.hasPending().
+const pendingWorkerSends = new WeakMap<AgentManager, Map<string, number>>();
 
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
@@ -3776,6 +3784,17 @@ export class Session {
   ): Promise<void> | undefined {
     switch (msg.type) {
       case "file_explorer_request":
+        if (this.logicalHost) {
+          return this.workspaceFilesSession.handleWorkerFileExplorerRequest(
+            msg,
+            {
+              target: this.logicalHost.getWorkerRuntime()?.resolveTarget,
+              workspaces: this.logicalHost.workspaces,
+              signal: this.delivery.requestSignal,
+            },
+            source,
+          );
+        }
         return this.workspaceFilesSession.handleFileExplorerRequest(msg, source);
       case "fs.file.subscribe.request":
         return this.workspaceFilesSession.handleFileSubscribeRequest(msg, this.delivery);
@@ -5616,7 +5635,7 @@ export class Session {
     this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);
 
     try {
-      await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
+      if (!this.workerHost) await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
       // Runtime replacement is serialized, but the reply also needs provider history.
       // Another replacement during hydration can remove the agent before that reply.
       // Share the whole reload and hydration across connections, including failures.
@@ -5675,6 +5694,14 @@ export class Session {
   }
 
   private async refreshAgentFromPersistence(agentId: string): Promise<ManagedAgent> {
+    if (this.workerHost) {
+      return this.agentManager.refreshWorkerAgentSession(
+        agentId,
+        () =>
+          pendingWorkerSends.get(this.agentManager)?.has(agentId) === true ||
+          this.agentMessages.hasPending(agentId),
+      );
+    }
     await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
     let snapshot: ManagedAgent;
     const existing = this.agentManager.getAgent(agentId);
@@ -9733,6 +9760,24 @@ export class Session {
     return requested ?? "queue";
   }
 
+  private async assertWorkerAgentMessage(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
+    if (msg.attachments?.length || msg.sourceAgentId || msg.sourceAgentServerId) {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+    if (!msg.images?.length) return;
+    const provider =
+      this.agentManager.getAgent(agentId)?.config.provider ??
+      (await this.agentStorage.get(agentId))?.provider;
+    if (provider !== "codex") {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+    validateWorkerCodexImageCount(msg.images.length);
+    for (const image of msg.images) validateWorkerCodexImage(image);
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
@@ -9752,15 +9797,7 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
-      if (
-        this.workerHost &&
-        (msg.images?.length ||
-          msg.attachments?.length ||
-          msg.sourceAgentId ||
-          msg.sourceAgentServerId)
-      ) {
-        throw new Error("Worker agents accept text prompts from the active Host only");
-      }
+      if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,
@@ -9854,6 +9891,7 @@ export class Session {
             send,
           })
         : send(async () => {});
+      if (this.workerHost) this.trackWorkerSend(agentId, sent);
       void sent.catch((error) => {
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
@@ -9890,6 +9928,18 @@ export class Session {
         },
       });
     }
+  }
+
+  private trackWorkerSend(agentId: string, sent: Promise<unknown>): void {
+    const pending = pendingWorkerSends.get(this.agentManager) ?? new Map<string, number>();
+    pendingWorkerSends.set(this.agentManager, pending);
+    pending.set(agentId, (pending.get(agentId) ?? 0) + 1);
+    const release = () => {
+      const remaining = pending.get(agentId)! - 1;
+      if (remaining > 0) pending.set(agentId, remaining);
+      else pending.delete(agentId);
+    };
+    void sent.then(release, release);
   }
 
   private async handleWaitForFinish(

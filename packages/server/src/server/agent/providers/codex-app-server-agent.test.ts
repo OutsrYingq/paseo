@@ -4102,6 +4102,47 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test("sends Worker image prompt blocks as native image URLs", async () => {
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWPwjNryHwAEngJXSdR3lQAAAABJRU5ErkJggg==";
+    const input = await codexAppServerTurnInputFromPrompt(
+      [
+        { type: "text", text: "look" },
+        { type: "image", mimeType: "image/png", data },
+      ],
+      logger,
+      "inline",
+    );
+    expect(input).toEqual([
+      { type: "text", text: "look", text_elements: [] },
+      { type: "image", url: `data:image/png;base64,${data}` },
+    ]);
+  });
+
+  test.each([
+    { mimeType: "image/svg+xml", data: "AA==", count: 1, error: /unsupported MIME type/ },
+    { mimeType: "image/png", data: "AA-_", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AB==", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AA==", count: 5, error: /at most 4 inline images/ },
+    {
+      mimeType: "image/png",
+      data: "AAAA".repeat(349_525) + "AAA=",
+      count: 1,
+      error: /exceeds 1 MiB/,
+    },
+  ])(
+    "rejects invalid or oversized Worker inline images ($error)",
+    async ({ mimeType, data, count, error }) => {
+      await expect(
+        codexAppServerTurnInputFromPrompt(
+          Array.from({ length: count }, () => ({ type: "image", mimeType, data })),
+          logger,
+          "inline",
+        ),
+      ).rejects.toThrow(error);
+    },
+  );
+
   test("maps github_pr prompt attachments to Codex text input", async () => {
     const input = await codexAppServerTurnInputFromPrompt(
       [

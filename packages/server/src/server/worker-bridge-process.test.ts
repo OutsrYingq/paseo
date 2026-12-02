@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
 import { expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
 
@@ -92,6 +93,37 @@ test.each(["codex", "omp"] as const)(
       } finally {
         await worker.terminate().catch(() => undefined);
       }
+    }
+  },
+);
+
+test.each(["timeout", "terminate"] as const)(
+  "a target read resolving after %s cannot open a bridge connection",
+  async (close) => {
+    vi.useFakeTimers();
+    vi.mocked(readFile).mockClear();
+    vi.mocked(WebSocket).mockClear();
+    const targetRead = Promise.withResolvers<typeof target>();
+    const worker = new WorkerBridgeProcess(() => targetRead.promise, {
+      cwd: "/workspace",
+      launch: "codex-app-server",
+    });
+    const errors: Error[] = [];
+    worker.on("error", (error) => errors.push(error));
+    try {
+      if (close === "timeout") await vi.advanceTimersByTimeAsync(10_000);
+      else await worker.terminate();
+      await worker.closed;
+      expect(errors.map(({ message }) => message)).toEqual([
+        close === "timeout" ? "Worker bridge opening timed out" : "Worker bridge launch cancelled",
+      ]);
+      targetRead.resolve(target);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(readFile).not.toHaveBeenCalled();
+      expect(WebSocket).not.toHaveBeenCalled();
+    } finally {
+      await worker.terminate();
+      vi.useRealTimers();
     }
   },
 );

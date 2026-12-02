@@ -37,6 +37,9 @@ import {
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
 import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
+import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
+import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
+import { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import {
   terminalCleanupRecordPath,
@@ -46,8 +49,8 @@ import {
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
-import type { StoredAgentRecord } from "./agent/agent-storage.js";
-import type { AgentManagerEvent } from "./agent/agent-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { AgentManager, type AgentManagerEvent } from "./agent/agent-manager.js";
 import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { WorkspaceLabelError, type WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
@@ -311,6 +314,7 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 });
 
 interface SessionForTestOptions {
+  logicalHost?: SessionOptions["logicalHost"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
   clientId?: string;
@@ -361,6 +365,17 @@ interface SessionForTestOptions {
   messageReceipts?: SessionOptions["messageReceipts"];
 }
 
+function resolveTestAgentStorage(
+  agentStorage: SessionForTestOptions["agentStorage"],
+): AgentStorage {
+  if (agentStorage instanceof AgentStorage) return agentStorage;
+  return asAgentStorage({
+    get: vi.fn().mockResolvedValue(undefined),
+    list: vi.fn().mockResolvedValue([]),
+    ...agentStorage,
+  });
+}
+
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const logger = pino({ level: "silent" });
   const github = options.github ?? {
@@ -394,6 +409,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const messages = options.messages ?? [];
 
   const sessionOptions: SessionOptions = {
+    logicalHost: options.logicalHost,
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
@@ -415,18 +431,17 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
     paseoHome: options.paseoHome ?? "/tmp/paseo-home",
-    agentManager: asAgentManager({
-      listAgents: vi.fn(() => []),
-      listProviderSubagentActivity: vi.fn(() => []),
-      getAgentBackgroundWorkSummary: () => undefined,
-      subscribe: vi.fn(() => () => {}),
-      ...options.agentManager,
-    }),
-    agentStorage: asAgentStorage({
-      get: vi.fn().mockResolvedValue(undefined),
-      list: vi.fn().mockResolvedValue([]),
-      ...options.agentStorage,
-    }),
+    agentManager:
+      options.agentManager instanceof AgentManager
+        ? options.agentManager
+        : asAgentManager({
+            listAgents: vi.fn(() => []),
+            listProviderSubagentActivity: vi.fn(() => []),
+            getAgentBackgroundWorkSummary: () => undefined,
+            subscribe: vi.fn(() => () => {}),
+            ...options.agentManager,
+          }),
+    agentStorage: resolveTestAgentStorage(options.agentStorage),
     projectRegistry: {
       list: vi.fn().mockResolvedValue([]),
       get: vi.fn(),
@@ -2469,6 +2484,206 @@ function createTerminalManagerStub(options?: { setTerminalTitle?: ReturnType<typ
 
 afterEach(() => {
   vi.clearAllMocks();
+});
+
+test("Worker refresh RPC shares one swap across connections and stays on its Host", async () => {
+  const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
+  const logger = pino({ level: "silent" });
+  const closeStarted = Promise.withResolvers<void>();
+  const releaseClose = Promise.withResolvers<void>();
+  const sendWaiting = Promise.withResolvers<void>();
+  let observeSendAdmission = false;
+  const receiptStarted = Promise.withResolvers<void>();
+  const releaseReceipt = Promise.withResolvers<void>();
+  const agentId = "00000000-0000-4000-8000-000000000234";
+  const workspaceId = "wks_refresh";
+
+  function fixture(scope: string) {
+    const logicalHost = new LogicalHost(
+      {
+        host: `${scope}.test`,
+        hostname: scope,
+        scope,
+        serverId: `srv_${scope}`,
+        passwordHash: "unused",
+        workerBridge: {
+          url: `wss://${scope}.test/v1/process`,
+          podUid: scope,
+          tlsServerName: `${scope}.test`,
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+      root,
+      logger,
+    );
+    const cwd = `/workspace/${scope}`;
+    let closes = 0;
+    const beforeResumeSession = vi.fn(async () => {
+      expect(closes).toBe(1);
+    });
+    const prompts: unknown[] = [];
+    const client = createTestAgentClient("codex", {
+      beforeResumeSession,
+      closeSession: async () => {
+        if (++closes === 1 && scope === "a") {
+          closeStarted.resolve();
+          await releaseClose.promise;
+        }
+      },
+      onStartTurn: (prompt) => prompts.push(prompt),
+    });
+    const create = client.createSession.bind(client);
+    client.createSession = async (...args) => {
+      const session = await create(...args);
+      session.canStopRuntime = async () => true;
+      return session;
+    };
+    const agentStorage = logicalHost.agents;
+    const agentManager = new AgentManager({
+      clients: { codex: client },
+      registry: agentStorage,
+      logger,
+      resolveWorkerWorkspaceCwd: async (id) => {
+        if (id !== workspaceId) throw new Error(`Unknown workspace: ${id}`);
+        return cwd;
+      },
+    });
+    const waitForClose = agentManager.waitForAgentClose.bind(agentManager);
+    agentManager.waitForAgentClose = async (id) => {
+      if (scope === "a" && observeSendAdmission) sendWaiting.resolve();
+      await waitForClose(id);
+    };
+    const agentMessages = createManagedAgentMessageDelivery(agentManager, agentStorage, logger);
+    return {
+      connect: (messages: unknown[]) =>
+        createSessionForTest({
+          logicalHost,
+          agentManager,
+          agentStorage,
+          agentMessages,
+          messages,
+          messageReceipts: {
+            async send({ send }) {
+              receiptStarted.resolve();
+              await releaseReceipt.promise;
+              await send(async () => {});
+            },
+          },
+        }),
+      create: () =>
+        agentManager.createAgent({ provider: "codex", cwd, title: scope }, agentId, {
+          workspaceId,
+        }),
+      live: () => agentManager.getAgent(agentId),
+      beforeResumeSession,
+      prompts,
+      async close() {
+        await agentMessages.close();
+        if (agentManager.getAgent(agentId)) await agentManager.closeAgent(agentId);
+        await agentManager.flush();
+        await agentStorage.flush();
+      },
+    };
+  }
+
+  const a = fixture("a");
+  const b = fixture("b");
+  const messages: unknown[] = [];
+  const first = a.connect(messages);
+  const second = a.connect(messages);
+  const refresh = (session: Session, requestId: string) =>
+    session.handleMessage({ type: "refresh_agent_request", requestId, agentId });
+  try {
+    const remote = await b.create();
+    await refresh(first, "foreign");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_failed" }),
+    });
+    const original = await a.create();
+    const pending = second.handleMessage({
+      type: "send_agent_message_request",
+      agentId,
+      requestId: "pending",
+      messageId: "pending-delivery",
+      text: "queue before the swap",
+      activeTurnBehavior: "queue",
+    });
+    await receiptStarted.promise;
+    await refresh(first, "pending-refresh");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "pending-refresh",
+        code: "agent_refresh_failed",
+      }),
+    });
+    expect(a.live()?.session).toBe(original.session);
+    expect(a.beforeResumeSession).not.toHaveBeenCalled();
+    // Let the queued prompt finish before testing the opposite admission order.
+    releaseReceipt.resolve();
+    await pending;
+    await second.handleMessage({
+      type: "wait_for_finish_request",
+      agentId,
+      requestId: "settled",
+    });
+    const refreshing = refresh(first, "first");
+    await Promise.race([
+      closeStarted.promise,
+      refreshing.then(() => {
+        throw new Error(`Refresh returned before closing: ${JSON.stringify(messages)}`);
+      }),
+    ]);
+    const joining = refresh(second, "second");
+    observeSendAdmission = true;
+    const sending = second.handleMessage({
+      type: "send_agent_message_request",
+      agentId,
+      requestId: "send",
+      text: "send after the swap",
+    });
+    await Promise.race([
+      sendWaiting.promise,
+      sending.then(() => {
+        throw new Error(
+          `Send returned while the old session was closing: ${JSON.stringify(messages)}`,
+        );
+      }),
+    ]);
+    releaseClose.resolve();
+    await Promise.all([refreshing, joining, sending]);
+
+    expect(a.beforeResumeSession).toHaveBeenCalledTimes(1);
+    expect(a.live()?.session).not.toBe(original.session);
+    expect(a.live()?.persistence?.sessionId).toBe(original.persistence?.sessionId);
+    expect(b.live()?.session).toBe(remote.session);
+    expect(b.beforeResumeSession).not.toHaveBeenCalled();
+    expect(a.prompts).toEqual([
+      expect.stringContaining("queue before the swap"),
+      expect.stringContaining("send after the swap"),
+    ]);
+    expect(messages).toEqual(
+      expect.arrayContaining(
+        ["first", "second"].map((requestId) => ({
+          type: "status",
+          payload: expect.objectContaining({ requestId, agentId, status: "agent_refreshed" }),
+        })),
+      ),
+    );
+    expect(messages).toContainEqual({
+      type: "send_agent_message_response",
+      payload: expect.objectContaining({ requestId: "send", accepted: true }),
+    });
+  } finally {
+    releaseClose.resolve();
+    releaseReceipt.resolve();
+    await Promise.all([first.cleanup(), second.cleanup()]);
+    await Promise.all([a.close(), b.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("session provider refresh cwd routing", () => {

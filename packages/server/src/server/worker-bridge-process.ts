@@ -1,11 +1,9 @@
 import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
 import { Agent } from "node:https";
-import { isIP } from "node:net";
 import { Readable, Writable } from "node:stream";
-import { checkServerIdentity } from "node:tls";
 import { WebSocket, type RawData } from "ws";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
 
 const SUBPROTOCOL = "ap-worker-bridge.v1";
 const WINDOW = 32 * 1024;
@@ -13,7 +11,6 @@ const CONTROL_LIMIT = 256;
 const OPEN_TIMEOUT_MS = 10_000;
 const TERMINATE_TIMEOUT_MS = 8_000;
 const STDIN_QUEUE_LIMIT = 128 * 1024 * 1024 + WINDOW;
-const SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
 const START_ERRORS = new Set([
   "invalid_start",
   "target_mismatch",
@@ -45,6 +42,14 @@ interface PendingWrite {
   data: Buffer;
   offset: number;
   complete(error?: Error): void;
+}
+
+function encodeStart(target: WorkerBridgeTarget, launch: WorkerLaunch): string {
+  const start = JSON.stringify({ type: "START", podUid: target.podUid, ...launch });
+  if (Buffer.byteLength(start) > WINDOW) {
+    throw new Error("Worker bridge launch exceeds the 32 KiB START limit");
+  }
+  return start;
 }
 
 export class WorkerBridgeProcess extends EventEmitter<{
@@ -84,13 +89,13 @@ export class WorkerBridgeProcess extends EventEmitter<{
   private termination?: NodeJS.Timeout;
   private readonly launchKind: WorkerLaunch["launch"];
 
-  constructor(target: WorkerBridgeTarget, launch: WorkerLaunch) {
+  constructor(
+    target: WorkerBridgeTarget | (() => Promise<WorkerBridgeTarget>),
+    launch: WorkerLaunch,
+  ) {
     super();
     this.launchKind = launch.launch;
-    const start = JSON.stringify({ type: "START", podUid: target.podUid, ...launch });
-    if (Buffer.byteLength(start) > WINDOW) {
-      throw new Error("Worker bridge launch exceeds the 32 KiB START limit");
-    }
+    const start = typeof target === "function" ? null : encodeStart(target, launch);
     this.stdin.on("error", () => {
       this.fail(new Error("Worker bridge native input failed; process outcome may be unknown"));
     });
@@ -105,7 +110,20 @@ export class WorkerBridgeProcess extends EventEmitter<{
         ),
       OPEN_TIMEOUT_MS,
     );
-    void this.dial(target, start);
+    if (typeof target === "function") void this.loadAndDial(target, launch);
+    else void this.dial(target, start!);
+  }
+
+  private async loadAndDial(
+    loadTarget: () => Promise<WorkerBridgeTarget>,
+    launch: WorkerLaunch,
+  ): Promise<void> {
+    try {
+      const target = await loadTarget();
+      if (this.state !== "terminal") void this.dial(target, encodeStart(target, launch));
+    } catch (error) {
+      this.fail(error instanceof Error ? error : new Error("Worker bridge target unavailable"));
+    }
   }
 
   // The native producer supplies whole JSON lines; credit slices the writes, not the JSON.
@@ -150,42 +168,10 @@ export class WorkerBridgeProcess extends EventEmitter<{
 
   private async dial(target: WorkerBridgeTarget, start: string): Promise<void> {
     try {
-      const [ca, cert, key] = await Promise.all([
-        readFile(target.workerCaFile),
-        readFile(target.clientCertFile),
-        readFile(target.clientKeyFile),
-      ]);
+      const tls = await loadWorkerBridgeTlsOptions(target);
       if (this.state === "terminal") return;
-      const expectedUri = `URI:spiffe://agent-platform/worker-bridge/worker/${target.podUid}`;
-      const agent = new Agent({
-        maxCachedSessions: 0,
-        ca,
-        cert,
-        key,
-        ...(isIP(target.tlsServerName) ? {} : { servername: target.tlsServerName }),
-        rejectUnauthorized: true,
-        minVersion: "TLSv1.3",
-        maxVersion: "TLSv1.3",
-        checkServerIdentity: (_hostname, peer) => {
-          // AP requires a SAN. Node's verifier would otherwise fall back to the common name.
-          if (checkServerIdentity(target.tlsServerName, { ...peer, subject: {} })) {
-            return new Error("Worker bridge TLS hostname verification failed");
-          }
-          // Node escapes commas in SAN values when rendering subjectaltname.
-          const uris = peer.subjectaltname?.split(", ").filter((name) => name.startsWith("URI:"));
-          if (
-            peer.ca ||
-            uris?.length !== 1 ||
-            uris[0] !== expectedUri ||
-            !peer.ext_key_usage?.includes(SERVER_AUTH)
-          ) {
-            return new Error("Worker bridge TLS identity verification failed");
-          }
-          return undefined;
-        },
-      });
       const socket = new WebSocket(target.url, SUBPROTOCOL, {
-        agent,
+        agent: new Agent(tls),
         perMessageDeflate: false,
         handshakeTimeout: OPEN_TIMEOUT_MS,
         maxPayload: WINDOW + 1,

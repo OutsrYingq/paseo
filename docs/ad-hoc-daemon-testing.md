@@ -187,6 +187,15 @@ The Worker certificate needs a matching DNS or IP SAN, `serverAuth`, and
 The Worker must trust the CA that issued the Central client certificate. Each
 Host needs its own Worker identity and its own registered workspace records.
 Register each existing workspace with its absolute POSIX path on that Worker.
+
+The stock SDK can list directories and preview files on a Worker Host. Register
+the requested `cwd` exactly as stored in that Host's active workspace registry.
+The bridge serves file reads on the same mTLS authority as the process route.
+For a smoke test, put different files at the same registered `cwd` on both
+Workers, then confirm each SDK connection sees its own files. Directory listings
+are limited to 512 entries and file reads to 1 MiB. SDK `readFile` receives
+non-text bytes through the existing binary channel.
+
 Provider configuration comes from that Host's persisted settings. Enable `omp`
 in those settings to use standard OMP.
 Use provider snapshots or model listings to observe Worker availability. The
@@ -210,6 +219,17 @@ text, and terminal turn status. Repeat with the other provider. For the
 missing-extension case, leave that file unmounted on one Worker and check
 that OMP creation fails without publishing an agent.
 
+For a Worker-backed Codex image smoke test, send a synthetic PNG using stock
+SDK `sendAgentMessage` with `images: [{ data, mimeType }]`. The Worker path
+accepts four images per message and 1 MiB per image. Use standard base64 with
+`image/png`, `image/jpeg`, `image/webp`, or `image/gif`. Invalid images are
+rejected before dispatch. Queued image messages open separate turns in
+admission order. A later direct prompt first delivers any earlier groups
+that need separate provider requests. It uses the requested steer or
+interrupt behavior when delivering these groups and the direct prompt.
+Check that the offline model request contains `input_image` with the exact data
+URL, the same native turn completes, and the SDK returns to `idle`.
+
 A Central-to-Worker disconnect can leave the last turn's outcome unknown.
 AP v1 ends the process when the link is lost. After sending `START`, Central
 requires both stream EOFs and `FINISHED` before it reports a successful
@@ -225,3 +245,48 @@ an existing agent on the selected Host.
 The daemon's idle runtime cleanup setting also applies to Worker-backed agents.
 Cleanup uses the same hour-long idle interval, evaluates pending work within
 each Host, and keeps the registered agent available for a later resume.
+
+### Replace a Worker Pod without restarting Central
+
+Keep the Host entry and its `workerBridge` declaration. Add
+`"workerBridgeTargetFile": "/absolute/private/host-b/target.json"` to the same
+entry. Give each file-backed Host a separate projection. Central rejects shared
+configured paths. AP must also keep the projections separate through mounts and
+symlinks.
+
+Project the file read-only into Central. Publish through a single writer using
+atomic replacement. Its entire content is `{"target":null}` while the Host has
+no execution target, or `{"target":{...}}` with the complete `workerBridge`
+object above for the current Pod. Keep the file at most 32 KiB. Project the
+replacement Pod's TLS files before publishing its target. Publish `null` during
+release and stop the old Pod before publishing the replacement.
+
+Each new native process launch reads this file once. A missing or invalid file
+fails the launch, as does `null`. Existing native streams follow the old Pod's
+v1 close or disconnect semantics. After replacement, use native history and
+cold resume for closed agents whose native state is on the replacement's
+volume. Refresh the provider snapshot explicitly to see the new catalog.
+
+Run the rotation, image delivery, and binary file checks with Linux Docker and
+OpenSSL 3. The candidate below was published by the AP `develop` push at
+`29f3e54c4c6093c9efae052a4a1b480b3a42b52b` and serves `/v1/workspace/file`.
+Use GHCR package-read access to pull the Linux amd64 image before running the
+test, which uses `--pull=never`. Build Paseo's workspace dependencies if they
+are missing or stale.
+[AP candidate publish job](https://github.com/lorelum/agent-platform/actions/runs/46824179672/job/143266099967)
+
+```sh
+image=ghcr.io/lorelum/agent-platform/resident-bridge-candidate@sha256:a039a66c2e922499158fb1a5aa8ab49cfc37fbea358a0154ed56312e0a5bea17
+docker pull --platform linux/amd64 "$image"
+npm run build:server-deps
+PASEO_TEST_WORKER_BRIDGE_IMAGE="$image" \
+  npm exec --workspace=@getpaseo/server -- vitest run \
+  src/server/logical-host-config.test.ts src/server/worker-bridge-process.test.ts \
+  src/server/worker-host-runtime.local.e2e.test.ts --bail=1
+```
+
+The test starts local bridge containers on ephemeral loopback ports. The
+containers use `SYS_ADMIN` and an unconfined seccomp profile for the candidate's
+Bubblewrap launch. The test generates disposable TLS material and substitutes
+a deterministic Codex app-server fixture. Both B generations use the same
+temporary native state directory.

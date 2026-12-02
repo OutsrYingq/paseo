@@ -62,6 +62,7 @@ import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-prompt.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
+import { validateWorkerCodexImage, validateWorkerCodexImageCount } from "./codex/inline-images.js";
 import {
   fileChangesToPreview,
   mapCodexToolCallEnvelope,
@@ -3636,17 +3637,23 @@ type CodexAppServerUserInput =
       type: "localImage";
       path: string;
     }
+  | {
+      type: "image";
+      url: string;
+    }
   | CodexSkillPromptBlock;
 
 export async function codexAppServerTurnInputFromPrompt(
   prompt: CodexPromptInput,
   logger: Logger,
+  imageTransport: "local" | "inline" = "local",
 ): Promise<CodexAppServerUserInput[]> {
   if (typeof prompt === "string") {
     return [toCodexTextInput(prompt)];
   }
 
   const output: CodexAppServerUserInput[] = [];
+  let inlineImageCount = 0;
   let previousTextBlock = false;
   for (const block of prompt) {
     if (block.type === "text") {
@@ -3660,6 +3667,13 @@ export async function codexAppServerTurnInputFromPrompt(
       continue;
     }
     if (block.type === "image") {
+      if (imageTransport === "inline") {
+        validateWorkerCodexImageCount(++inlineImageCount);
+        validateWorkerCodexImage(block);
+        output.push({ type: "image", url: `data:${block.mimeType};base64,${block.data}` });
+        previousTextBlock = false;
+        continue;
+      }
       try {
         const filePath = (
           await materializeProviderImage({
@@ -6205,10 +6219,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async buildUserInput(prompt: CodexPromptInput): Promise<CodexAppServerUserInput[]> {
-    if (typeof prompt === "string") {
-      return [toCodexTextInput(prompt)];
-    }
-    return await codexAppServerTurnInputFromPrompt(prompt, this.logger);
+    return codexAppServerTurnInputFromPrompt(
+      prompt,
+      this.logger,
+      this.deps.workerBridge ? "inline" : "local",
+    );
   }
 
   private emitEvent(event: AgentStreamEvent): void {

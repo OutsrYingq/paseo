@@ -308,7 +308,7 @@ export interface SendPromptToAgentParams {
   logger: Logger;
 }
 
-/** A prompt that does not wait its turn. Messages queued for the agent go with it. */
+/** A prompt that does not wait its turn. Messages queued for the agent go ahead of it. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
 }
@@ -399,8 +399,7 @@ async function resolvePromptSource(
  * chat mentions, notify-on-finish) MUST go through this so behavior can never
  * drift between them.
  *
- * The prompt does not wait in the agent's message queue, and it does not jump it either:
- * messages already queued for the agent are delivered ahead of it in the same provider prompt.
+ * Earlier messages are delivered ahead of this prompt, in the same provider prompt when possible.
  *
  * When `unarchive` is false and the agent is archived, the call is a silent
  * no-op (returns the normal turn-start disposition) — the agent is not run.
@@ -416,12 +415,14 @@ export async function sendPromptToAgent(
       uploadedImages: params.uploadedImages,
       source: await resolvePromptSource(source, params.agentManager, params.agentStorage),
       messageId,
+      activeTurnBehavior: params.activeTurnBehavior,
       sessionMode: params.sessionMode,
       unarchive: params.unarchive,
     },
-    (joined) =>
+    ({ admit, ...joined }) =>
       sendPreparedPromptToAgent({
         ...send,
+        admit: admit ? () => admit() && (send.admit?.() ?? true) : send.admit,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
         sessionMode: joined.sessionMode,

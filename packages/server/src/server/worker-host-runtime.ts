@@ -7,7 +7,7 @@ import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
 import { CreationService } from "./creation/index.js";
-import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import { readWorkerBridgeTarget, type WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
@@ -18,10 +18,13 @@ export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 
 export function createWorkerHostRuntime(
   host: LogicalHost,
-  target: WorkerBridgeTarget,
+  initialTarget: WorkerBridgeTarget,
+  targetFile: string | undefined,
   logger: Logger,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
+  const target =
+    targetFile === undefined ? initialTarget : () => readWorkerBridgeTarget(targetFile);
   let stopping = false;
   const launch = (input: WorkerLaunch) => {
     if (stopping) throw new Error("Worker Host is shutting down");
@@ -55,7 +58,7 @@ export function createWorkerHostRuntime(
     providerSnapshotManager,
     updateProviderRegistry: (state) => agentManager.updateProviderRegistry(state),
   });
-  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger);
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
   const receipts = join(host.home, "agent-requests");
   const creationService = new CreationService(
     join(host.home, "creations"),
@@ -77,6 +80,9 @@ export function createWorkerHostRuntime(
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,
+    async resolveTarget(): Promise<WorkerBridgeTarget> {
+      return typeof target === "function" ? target() : target;
+    },
     async close(): Promise<void> {
       stopping = true;
       agentManager.prepareForShutdown();
