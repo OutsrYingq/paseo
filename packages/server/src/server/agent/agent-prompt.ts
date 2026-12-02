@@ -62,7 +62,7 @@ export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_starte
 
 /** A dispatched prompt. A started turn carries its sender's start outcome. */
 export type PromptDispatchResult =
-  | { disposition: "turn_started"; started: Promise<void> }
+  | { disposition: "turn_started"; started: Promise<void>; finished?: Promise<void> }
   | { disposition: Exclude<PromptDispatchDisposition, "turn_started"> };
 
 async function steerOrReplaceActiveRun(
@@ -221,7 +221,7 @@ async function startAgentRunInner(
     "agent.session.start_stream.iterator_returned",
   );
   options?.onDispatch?.("turn_started");
-  void (async () => {
+  const finished = (async () => {
     try {
       try {
         await drainAgentRunIterator(iterator);
@@ -258,7 +258,7 @@ async function startAgentRunInner(
       promptStart.end();
     }
   })();
-  return { disposition: "turn_started", started: promptStart.started };
+  return { disposition: "turn_started", started: promptStart.started, finished };
 }
 
 /**

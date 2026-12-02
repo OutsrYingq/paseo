@@ -31,7 +31,7 @@ function startTurn({ threadId, input }) {
     notify("item/completed", { threadId, turnId: turn.id, item });
     notify("turn/completed", { threadId, turn });
   };
-  if (text === "hold" || text === "hold-for-direct") {
+  if (text === "hold" || text === "hold-for-direct" || text === "image-a") {
     const gate = setInterval(() => {
       if (!fs.existsSync("/workspace/release")) return;
       clearInterval(gate);

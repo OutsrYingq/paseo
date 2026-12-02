@@ -109,6 +109,8 @@ interface JoinedPrompt {
   unarchive: boolean;
   admit?: () => boolean;
 }
+type BatchDispatchResult = PromptDispatchDisposition | { finished: Promise<void> };
+
 interface Dependencies {
   separateImagePrompts?: boolean;
   /** Includes admitted starts and provider turns, including compaction. */
@@ -122,7 +124,7 @@ interface Dependencies {
   onStop?: (listener: (recipientId: string) => void) => () => void;
   tryRunOutOfBand?(request: DispatchRequest, onAccepted: () => void): Promise<boolean>;
   /** Hand a batch to the recipient. Resolves once the provider admitted it. */
-  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
+  dispatch(request: DispatchRequest): Promise<BatchDispatchResult>;
   /** Bound the wait for the provider to admit a direct prompt. Unbounded when absent. */
   awaitStart?(recipientId: string, started: Promise<void>): Promise<void>;
   onError(error: unknown, request: DispatchRequest): void;
@@ -370,7 +372,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     idleOnly: boolean,
     stopped: () => boolean,
     releaseBehavior?: DispatchRequest["activeTurnBehavior"],
-  ): Promise<void> {
+  ): Promise<BatchDispatchResult | void> {
     while (!stopped()) {
       const messages = batch.filter(isQueued);
       if (!messages.length) return;
@@ -378,17 +380,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (releaseBehavior) request.activeTurnBehavior = releaseBehavior;
       try {
         for (const message of messages) message.beforeDispatch?.();
-        let disposition: PromptDispatchDisposition;
+        let result: BatchDispatchResult;
         try {
-          disposition = await dependencies.dispatch(request);
+          result = await dependencies.dispatch(request);
         } catch (error) {
           if (!(error instanceof AgentTurnBusyError) || !closed || messages.some(isWithdrawn))
             throw error;
           // Shutdown drains admitted messages before closing the recipients.
-          disposition = await dependencies.dispatch({ ...request, idleOnly: false });
+          result = await dependencies.dispatch({ ...request, idleOnly: false });
         }
+        const disposition = typeof result === "string" ? result : "turn_started";
         for (const message of messages) claim(message, disposition, request);
-        return;
+        return result;
       } catch (error) {
         // A Stop reached the recipient before the provider admitted the prompt.
         if (stopped()) {
@@ -425,7 +428,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     // Preserve the direct sender's choice of steering or replacing the running turn.
     const behavior = direct.activeTurnBehavior ?? "interrupt";
     for (const group of groups) {
-      await deliver(direct.recipientId, group, false, stopped, behavior);
+      const result = await deliver(direct.recipientId, group, false, stopped, behavior);
+      // An interrupt releases the first group. Its successors must not replace that new turn.
+      if (behavior === "interrupt" && typeof result === "object") await result.finished;
     }
     if (stopped()) throw new DOMException("Direct prompt canceled by Stop", "AbortError");
   }

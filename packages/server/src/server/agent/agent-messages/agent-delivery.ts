@@ -49,8 +49,10 @@ export function createManagedAgentMessageDelivery(
         runOptions: { clientMessageId: batch.messageIds[0] },
         logger,
       });
-      if (dispatch.disposition === "turn_started")
+      if (dispatch.disposition === "turn_started") {
         await waitForAgentRunStartWithTimeout(agentManager, batch.recipientId, dispatch.started);
+        if (dispatch.finished) return { finished: dispatch.finished };
+      }
       return dispatch.disposition;
     },
     awaitStart: (agentId, started) =>

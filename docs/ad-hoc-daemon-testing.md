@@ -225,8 +225,8 @@ accepts four images per message and 1 MiB per image. Use standard base64 with
 `image/png`, `image/jpeg`, `image/webp`, or `image/gif`. Invalid images are
 rejected before dispatch. Queued image messages open separate turns in
 admission order. A later direct prompt first delivers any earlier groups
-that need separate provider requests. It uses the requested steer or
-interrupt behavior when delivering these groups and the direct prompt.
+that need separate provider requests. With `interrupt`, the first group can
+interrupt the running turn. Each new turn finishes before the next prompt is sent.
 Check that the offline model request contains `input_image` with the exact data
 URL, the same native turn completes, and the SDK returns to `idle`.
 
