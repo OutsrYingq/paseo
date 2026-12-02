@@ -15,6 +15,15 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 8192;
 const RETRY_MS = 2_000;
 const Grant = z.string().min(1).max(4096);
+const WorkerProvider = z.enum(["codex", "omp"]);
+const WorkerProviders = z
+  .array(WorkerProvider)
+  .min(1)
+  .max(WorkerProvider.options.length)
+  .refine((providers) => providers.length === new Set(providers).size)
+  .transform((providers) => providers.sort())
+  .readonly();
+
 const Lease = z.object({
   workerId: z.string().regex(/^ctr-[a-f0-9]{12}$/),
   serverId: z.string().regex(/^srv_[A-Za-z0-9_-]{12}$/),
@@ -26,6 +35,7 @@ const Lease = z.object({
     podUid: z.string().regex(/^[a-z0-9-]+$/),
     tlsServerName: z.string().regex(/^[a-z0-9.-]+$/),
   }),
+  workerProviders: WorkerProviders,
   permissions: z.array(DaemonPermissionSchema),
   grant: Grant,
   expiresAt: z.int(),
@@ -163,7 +173,7 @@ export class PaseoAdmissionClient {
 }
 
 export function sameWorkerTarget(
-  a: Pick<PaseoLease, "workerId" | "serverId" | "target">,
+  a: Pick<PaseoLease, "workerId" | "serverId" | "target" | "workerProviders">,
   b: PaseoLease,
 ): boolean {
   return (
@@ -171,7 +181,9 @@ export function sameWorkerTarget(
     a.serverId === b.serverId &&
     a.target.podUid === b.target.podUid &&
     a.target.url === b.target.url &&
-    a.target.tlsServerName === b.target.tlsServerName
+    a.target.tlsServerName === b.target.tlsServerName &&
+    a.workerProviders.length === b.workerProviders.length &&
+    a.workerProviders.every((provider, index) => provider === b.workerProviders[index])
   );
 }
 

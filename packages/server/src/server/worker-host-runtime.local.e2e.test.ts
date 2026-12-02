@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { DaemonClient, type WebSocketLike } from "@getpaseo/client/internal/daemon-client";
-import pino from "pino";
 import { expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { PaseoLease } from "./paseo-admission.js";
@@ -14,19 +13,14 @@ import {
   createPaseoAdmissionFixture,
   type PaseoAdmissionFixture,
 } from "./test-utils/paseo-admission-fixture.js";
-import { LogicalHost } from "./logical-hosts.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
-import {
-  createPersistedProjectRecord,
-  createPersistedWorkspaceRecord,
-} from "./workspace-registry.js";
 
 const run = promisify(execFile);
 const candidateImage = process.env.PASEO_TEST_WORKER_BRIDGE_IMAGE;
 const fixture = fileURLToPath(
   new URL("./test-utils/worker-bridge-codex-fixture.cjs", import.meta.url),
 );
-const workspaceId = "wks_shared";
+const workspaceId = "wks_0000000000000001";
 
 async function docker(...args: string[]): Promise<string> {
   return (await run("docker", args, { timeout: 20_000 })).stdout.trim();
@@ -94,30 +88,14 @@ async function startWorker(
   };
 }
 
-async function registerWorkspace(host: LogicalHost) {
-  const timestamp = new Date().toISOString();
-  await host.projects.upsert(
-    createPersistedProjectRecord({
-      projectId: "prj_shared",
-      kind: "git",
-      rootPath: "/workspace",
-      displayName: host.identity.hostname,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    }),
-  );
-  await host.workspaces.upsert(
-    createPersistedWorkspaceRecord({
-      workspaceId,
-      projectId: "prj_shared",
-      cwd: "/workspace",
-      kind: "local_checkout",
-      displayName: host.identity.hostname,
-      title: host.identity.hostname,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    }),
-  );
+async function registerWorkspace(client: DaemonClient) {
+  const { project, error } = await client.addProject("/workspace");
+  if (!project) throw new Error(error ?? "Could not register Worker project");
+  const created = await client.createWorkspace({
+    workspaceId,
+    source: { kind: "directory", projectId: project.projectId, path: project.projectRootPath },
+  });
+  expect(created.workspace?.id).toBe(workspaceId);
 }
 
 function connect(port: number, scope: string, password: string) {
@@ -175,17 +153,16 @@ test.runIf(candidateImage)(
         workerId: entryA.scope,
         serverId: entryA.serverId,
         password: passwords.A_PASSWORD,
+        workerProviders: ["codex"],
         target: targetA,
       });
       cp.workers.set("b.test", {
         workerId: entryB.scope,
         serverId: entryB.serverId,
         password: passwords.B_PASSWORD,
+        workerProviders: ["codex"],
         target: targetB,
       });
-      const hostA = new LogicalHost(entryA, join(root, ".paseo"), pino({ level: "silent" }));
-      const hostB = new LogicalHost(entryB, join(root, ".paseo"), pino({ level: "silent" }));
-      await registerWorkspace(hostA);
       const a = connect(daemon.port, "a", passwords.A_PASSWORD);
       const b = connect(daemon.port, "b", passwords.B_PASSWORD);
       clients.push(a, b);
@@ -195,13 +172,14 @@ test.runIf(candidateImage)(
       expect(aInfo?.serverId).toBe(entryA.serverId);
       expect(bInfo?.serverId).toBe(entryB.serverId);
       expect(aInfo?.sourceId).not.toBe(bInfo?.sourceId);
+      await registerWorkspace(a);
 
       // Provider discovery must work before any project, workspace, or agent exists on B.
       await b.refreshProvidersSnapshot({ cwd: "/workspace", providers: ["codex"] });
       const initialCatalog = await b.listProviderModels("codex", { cwd: "/workspace" });
       expect(initialCatalog.error).toBeNull();
       expect(initialCatalog.models?.map(({ id }) => id)).toContain("b1");
-      await registerWorkspace(hostB);
+      await registerWorkspace(b);
       const savedB = await create(b);
       await b.sendMessage(savedB.id, "persisted-token");
       await b.waitForFinish(savedB.id, 5000);

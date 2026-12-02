@@ -181,6 +181,9 @@ export class AgentManagerShuttingDownError extends Error {
   }
 }
 
+/** A Worker refresh refused before touching the native session. */
+export class WorkerRefreshRejectedError extends Error {}
+
 type RunCancellationCause = "reload" | "replace" | "rewind" | "stop";
 
 export class AgentRunCancellationError extends Error {
@@ -2149,7 +2152,7 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     const requestedSession = this.agents.get(agentId)?.session;
     const ineligible = () =>
-      new Error(
+      new WorkerRefreshRejectedError(
         `Agent is not an eligible persisted Codex or OMP agent on this Worker Host: ${agentId}`,
       );
     return this.trackAgentRegistrationOperation(
@@ -2182,7 +2185,7 @@ export class AgentManager {
             existing.session.getPendingPermissions().length > 0 ||
             hasPendingDelivery()
           ) {
-            throw new Error(`Agent is busy or has pending work: ${agentId}`);
+            throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
           }
         };
         assertIdle();
@@ -2194,7 +2197,7 @@ export class AgentManager {
           // Uses the existing connection only. An idle manager snapshot cannot rule out
           // an exited process, an unobserved native turn, or detached Codex terminals.
           if (!(await existing.session.canStopRuntime?.())) {
-            throw new Error(
+            throw new WorkerRefreshRejectedError(
               `Worker ${existing.provider} runtime is not confirmed idle: ${agentId}`,
             );
           }
@@ -2230,7 +2233,8 @@ export class AgentManager {
     ) {
       return undefined;
     }
-    if (hasPendingDelivery()) throw new Error(`Agent is busy or has pending work: ${agentId}`);
+    if (hasPendingDelivery())
+      throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
     const snapshot = await this.resumeAgentFromPersistenceInternal(
       { ...saved, provider: "omp" },
       buildConfigOverrides(record),
@@ -2257,7 +2261,9 @@ export class AgentManager {
       record.persistence.sessionId !== handle.sessionId ||
       (handle.provider === "omp" && record.persistence.nativeHandle !== handle.nativeHandle)
     ) {
-      throw new Error(`Agent is not registered and unarchived on this Worker Host: ${agentId}`);
+      throw new WorkerRefreshRejectedError(
+        `Agent is not registered and unarchived on this Worker Host: ${agentId}`,
+      );
     }
   }
 

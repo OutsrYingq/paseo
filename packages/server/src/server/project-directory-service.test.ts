@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   createProjectDirectory,
   ProjectDirectoryRequestError,
+  resolveWorkerProjectDirectory,
   validateDirectoryName,
 } from "./project-directory-service.js";
 
@@ -27,6 +28,14 @@ describe("project directory creation", () => {
       expect(() => validateDirectoryName(name)).toThrow(ProjectDirectoryRequestError);
     },
   );
+
+  it("expands the Worker virtual home without aliasing a project name to the root", () => {
+    expect(resolveWorkerProjectDirectory("~")).toBe("/workspace");
+    expect(resolveWorkerProjectDirectory("~/project/Team Folder/")).toBe(
+      "/workspace/project/Team Folder",
+    );
+    expect(() => resolveWorkerProjectDirectory("~/../central-only")).toThrow(/within \/workspace/);
+  });
 
   it("requires the selected parent directory to already exist", async () => {
     const root = await createRoot();

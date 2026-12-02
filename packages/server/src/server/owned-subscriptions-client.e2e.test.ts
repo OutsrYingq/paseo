@@ -17,6 +17,7 @@ import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { parseStoredAgentRecord } from "./agent/agent-storage.js";
 import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
 import { LogicalHost } from "./logical-hosts.js";
+import { loadPersistedConfig } from "./persisted-config.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -267,6 +268,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
         serverId: entry.serverId,
         password: entry.password,
         lifetimeMs: entry.host === "a.test" ? 8_000 : undefined,
+        workerProviders: entry.host === "a.test" ? ["codex"] : ["codex", "omp"],
         target: {
           url: "wss://worker.test:4601/v1/process",
           podUid: entry.scope,
@@ -334,6 +336,25 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect(b.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
     expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).not.toBe(true);
+
+    const providerEnablement = async (client: PublicDaemonClient) =>
+      Object.fromEntries(
+        (await client.getProvidersSnapshot()).entries.map(({ provider, enabled }) => [
+          provider,
+          enabled,
+        ]),
+      );
+    await expect(providerEnablement(a)).resolves.toEqual({ codex: true });
+    await expect(providerEnablement(b)).resolves.toEqual({ codex: true, omp: true });
+    await expect(a.patchDaemonConfig({ providers: { omp: { enabled: true } } })).rejects.toThrow(
+      /not installed on this Worker/,
+    );
+    const disabledB = await b.patchDaemonConfig({ providers: { omp: { enabled: false } } });
+    expect(disabledB.config.providers).toEqual({
+      codex: { enabled: true },
+      omp: { enabled: false },
+    });
+    await expect(providerEnablement(b)).resolves.toEqual({ codex: true, omp: false });
 
     const aUpdates: SessionOutboundMessage[] = [];
     const bUpdates: SessionOutboundMessage[] = [];
@@ -490,7 +511,17 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect(restartedA.getLastServerInfoMessage()?.serverId).toBe(entries[0].serverId);
     expect(restartedB.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     await expect(restartedA.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
-    await expect(restartedB.getDaemonConfig()).resolves.toMatchObject({ config: patchB });
+    await expect(restartedB.getDaemonConfig()).resolves.toMatchObject({
+      config: { ...patchB, providers: { ...patchB.providers, omp: { enabled: false } } },
+    });
+    await expect(providerEnablement(restartedB)).resolves.toEqual({ codex: true, omp: false });
+    const resetB = await restartedB.patchDaemonConfig({ removeProviders: ["omp"] });
+    expect(resetB.config.providers?.omp).toEqual({ enabled: true });
+    await expect(providerEnablement(restartedB)).resolves.toEqual({ codex: true, omp: true });
+    const storedBProviders = loadPersistedConfig(
+      join(root, ".paseo", "logical-hosts", `host-${entries[1].scope}`),
+    ).agents?.providers;
+    expect(storedBProviders).toEqual(patchB.providers);
     const [storedA, storedB, storedWorkspacesA, storedWorkspacesB] = await Promise.all([
       restartedA.fetchAgents({ scope: "active" }),
       restartedB.fetchAgents({ scope: "active" }),
@@ -501,6 +532,18 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect(storedB.entries.map(({ agent }) => agent.title)).toEqual(["Worker B"]);
     expect(storedWorkspacesA.entries.map(({ title }) => title)).toEqual(["renamed-workspace-a"]);
     expect(storedWorkspacesB.entries.map(({ title }) => title)).toEqual(["renamed-workspace-b"]);
+
+    // An installed-set change alone fences the old Host even when the Pod did not change.
+    cp.workers.set("a.test", { ...current, workerProviders: ["omp", "codex"], lifetimeMs: 12_000 });
+    const mixed = makeClient(daemon.port, "a.test", rotatedPassword, "mixed-provider-client");
+    await mixed.connect();
+    await expect(providerEnablement(mixed)).resolves.toEqual({ codex: true, omp: true });
+    await expect.poll(() => restartedA.isConnected).toBe(false);
+
+    // CP can also report the change on a successful renewal, without a new handshake.
+    cp.workers.set("a.test", current);
+    await expect.poll(() => mixed.isConnected, { timeout: 8_000 }).toBe(false);
+    expect(restartedB.isConnected).toBe(true);
   } finally {
     await Promise.allSettled(clients.map((client) => client.close()));
     try {

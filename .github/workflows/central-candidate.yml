@@ -135,6 +135,7 @@ jobs:
               response.end(JSON.stringify({
                 workerId: "ctr-000000000001", serverId,
                 target: { url: "wss://worker.invalid:4601/v1/process", tlsServerName: "worker.invalid", podUid: "fake-pod" },
+                workerProviders: ["codex"],
                 permissions: ["daemon.read"], grant: randomUUID(), expiresAt: Date.now() + 60_000,
               }));
             } catch {

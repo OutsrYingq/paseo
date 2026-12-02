@@ -40,7 +40,10 @@ export class LogicalHost {
     readonly identity: LogicalHostConfig,
     home: string,
     private readonly logger: Logger,
-    workerTarget?: WorkerBridgeTarget,
+    private readonly worker?: {
+      target: WorkerBridgeTarget;
+      providers: PaseoLease["workerProviders"];
+    },
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -65,7 +68,11 @@ export class LogicalHost {
         agentProfiles: persisted.daemon?.agentProfiles ?? [],
       },
       logger,
-      { startupPersisted: persisted, relayEnabledMutable: false },
+      {
+        startupPersisted: persisted,
+        relayEnabledMutable: false,
+        installedWorkerProviders: worker?.providers,
+      },
     );
     this.agents = new AgentStorage(join(this.home, "agents"), logger);
     this.projects = new FileBackedProjectRegistry(
@@ -76,8 +83,13 @@ export class LogicalHost {
       join(this.home, "projects", "workspaces.json"),
       logger,
     );
-    if (workerTarget) {
-      this.workerRuntime = createWorkerHostRuntime(this, workerTarget, this.logger);
+    if (worker) {
+      this.workerRuntime = createWorkerHostRuntime(
+        this,
+        worker.target,
+        worker.providers,
+        this.logger,
+      );
     }
   }
 
@@ -129,10 +141,12 @@ export class LogicalHost {
       providers:
         providers &&
         Object.fromEntries(
-          Object.entries(providers).map(([id, provider]) => [
-            id,
-            LogicalProviderSchema.strict().parse(provider),
-          ]),
+          Object.entries(providers).map(([id, provider]) => {
+            if (this.worker && !this.worker.providers.some((installed) => installed === id)) {
+              throw new Error(`Provider '${id}' is not installed on this Worker`);
+            }
+            return [id, LogicalProviderSchema.strict().parse(provider)];
+          }),
         ),
     });
   }
@@ -171,7 +185,7 @@ export class LogicalHost {
 interface WorkerGeneration {
   host: LogicalHost;
   admittedExpiry: number;
-  target: Pick<PaseoLease, "workerId" | "serverId" | "target">;
+  target: Pick<PaseoLease, "workerId" | "serverId" | "target" | "workerProviders">;
   leases: Set<LiveWorkerLease>;
   closing?: Promise<void>;
 }
@@ -210,13 +224,18 @@ export class CentralWorkerHosts {
       // Keep the scope tied to the AP Worker ID, never to its Pod or the supplied authority.
       const generation: WorkerGeneration = {
         admittedExpiry: admission.expiresAt,
-        target: { workerId: scope, serverId: admission.serverId, target: admission.target },
+        target: {
+          workerId: scope,
+          serverId: admission.serverId,
+          target: admission.target,
+          workerProviders: admission.workerProviders,
+        },
         leases: new Set(),
         host: new LogicalHost(
           { scope, serverId: admission.serverId, hostname: authority },
           this.home,
           this.logger,
-          this.client.bridgeTarget(admission),
+          { target: this.client.bridgeTarget(admission), providers: admission.workerProviders },
         ),
       };
       this.active.set(scope, generation);

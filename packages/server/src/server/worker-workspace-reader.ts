@@ -1,5 +1,5 @@
 import type { IncomingMessage } from "node:http";
-import { Agent, get } from "node:https";
+import { Agent, request } from "node:https";
 import { posix } from "node:path";
 import { z } from "zod";
 import {
@@ -50,6 +50,69 @@ interface ReadLocation {
   cwd: string;
   path: string;
   signal: AbortSignal;
+}
+
+export function workerWorkspaceDirectoryExists(
+  target: WorkerBridgeTarget,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  return requestWorkerWorkspace(
+    target,
+    "/v1/workspace/directory",
+    { method: "HEAD", cwd, signal },
+    (response) => {
+      if (response.statusCode === 404) return false;
+      checkStatus(response, 204);
+      return true;
+    },
+  );
+}
+
+export type WorkerDirectoryCreateResult = "created" | "parent_missing" | "already_exists";
+
+export function createWorkerWorkspaceDirectory(
+  target: WorkerBridgeTarget,
+  cwd: string,
+  name: string,
+  signal: AbortSignal,
+): Promise<WorkerDirectoryCreateResult> {
+  return requestWorkerWorkspace<WorkerDirectoryCreateResult>(
+    target,
+    "/v1/workspace/directory",
+    { method: "POST", cwd, name, signal },
+    (response) => {
+      if (response.statusCode === 404) return "parent_missing";
+      if (
+        response.statusCode === 409 &&
+        response.headers["x-ap-directory-error"] === "already_exists"
+      ) {
+        return "already_exists";
+      }
+      checkStatus(response, 201);
+      return "created";
+    },
+  );
+}
+
+function checkStatus(response: IncomingMessage, expected: number, maxBytes?: number): void {
+  const status = response.statusCode;
+  if (status === expected) return;
+  switch (status) {
+    case 400:
+    case 404:
+    case 409:
+    case 500:
+    case 503:
+      throw new WorkerWorkspaceReadError(status);
+    case 413:
+      throw new WorkerWorkspaceReadError(
+        status,
+        maxBytes === undefined ? undefined : "File is too large to display",
+      );
+    default:
+      throw new WorkerWorkspaceReadError(500, "Unexpected Worker bridge HTTP status");
+  }
 }
 
 export async function listWorkerWorkspaceEntries(
@@ -122,18 +185,44 @@ export async function readWorkerWorkspaceFile(
   );
 }
 
-async function readWorkerWorkspace<T>(
+function readWorkerWorkspace<T>(
   target: WorkerBridgeTarget,
   endpoint: "/v1/workspace/entries" | "/v1/workspace/file",
   location: ReadLocation,
   decode: (response: IncomingMessage, path: string) => Promise<T>,
   maxBytes?: number,
 ): Promise<T> {
+  return requestWorkerWorkspace(
+    target,
+    endpoint,
+    { method: "GET", ...location, maxBytes },
+    (response) => {
+      checkStatus(response, 200, maxBytes);
+      return decode(response, posix.normalize(location.path).replace(/\/$/, "") || ".");
+    },
+  );
+}
+
+async function requestWorkerWorkspace<T>(
+  target: WorkerBridgeTarget,
+  endpoint: "/v1/workspace/entries" | "/v1/workspace/file" | "/v1/workspace/directory",
+  location: { cwd: string; signal: AbortSignal } & (
+    | { method: "GET"; path: string; maxBytes?: number }
+    | { method: "HEAD" }
+    | { method: "POST"; name: string }
+  ),
+  decode: (response: IncomingMessage) => T | Promise<T>,
+): Promise<T> {
   const url = new URL(endpoint, `https://${new URL(target.url).host}`);
   url.searchParams.set("podUid", target.podUid);
   url.searchParams.set("cwd", location.cwd);
-  url.searchParams.set("path", location.path);
-  if (maxBytes !== undefined) url.searchParams.set("maxBytes", String(maxBytes));
+  if (location.method === "GET") {
+    url.searchParams.set("path", location.path);
+    if (location.maxBytes !== undefined)
+      url.searchParams.set("maxBytes", String(location.maxBytes));
+  } else if (location.method === "POST") {
+    url.searchParams.set("name", location.name);
+  }
 
   const signal = AbortSignal.any([location.signal, AbortSignal.timeout(TIMEOUT_MS)]);
   let agent: Agent | undefined;
@@ -141,29 +230,11 @@ async function readWorkerWorkspace<T>(
     const tls = await loadWorkerBridgeTlsOptions(target, signal);
     signal.throwIfAborted();
     agent = new Agent(tls);
-    // https.get returns redirects as responses and never follows them.
+    // https.request does not follow redirects.
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      get(url, { agent, signal }, resolve).once("error", reject);
+      request(url, { agent, signal, method: location.method }, resolve).once("error", reject).end();
     });
-    const status = response.statusCode;
-    if (status !== 200) {
-      switch (status) {
-        case 400:
-        case 404:
-        case 409:
-        case 500:
-        case 503:
-          throw new WorkerWorkspaceReadError(status);
-        case 413:
-          throw new WorkerWorkspaceReadError(
-            status,
-            maxBytes === undefined ? undefined : "File is too large to display",
-          );
-        default:
-          throw new WorkerWorkspaceReadError(500, "Unexpected Worker bridge HTTP status");
-      }
-    }
-    return await decode(response, posix.normalize(location.path).replace(/\/$/, "") || ".");
+    return await decode(response);
   } catch (cause) {
     if (cause instanceof WorkerWorkspaceReadError) throw cause;
     throw new WorkerWorkspaceReadError(503, undefined, { cause });

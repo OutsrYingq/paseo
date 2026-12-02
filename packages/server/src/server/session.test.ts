@@ -2508,12 +2508,15 @@ test("Worker OMP refresh reopens the same native file once across connections an
       root,
       logger,
       {
-        url: `wss://${scope}.test/v1/process`,
-        podUid: scope,
-        tlsServerName: `${scope}.test`,
-        workerCaFile: "unused",
-        clientCertFile: "unused",
-        clientKeyFile: "unused",
+        providers: ["omp"],
+        target: {
+          url: `wss://${scope}.test/v1/process`,
+          podUid: scope,
+          tlsServerName: `${scope}.test`,
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
       },
     );
     const cwd = `/workspace/${scope}`;
@@ -2605,7 +2608,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
     await refresh(first, "foreign");
     expect(messages).toContainEqual({
       type: "rpc_error",
-      payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_failed" }),
+      payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_rejected" }),
     });
     const original = await a.create();
     const pending = second.handleMessage({
@@ -2622,7 +2625,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
       type: "rpc_error",
       payload: expect.objectContaining({
         requestId: "pending-refresh",
-        code: "agent_refresh_failed",
+        code: "agent_refresh_rejected",
       }),
     });
     expect(a.live()?.session).toBe(original.session);
