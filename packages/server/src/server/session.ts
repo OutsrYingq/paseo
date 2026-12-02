@@ -9756,6 +9756,22 @@ export class Session {
     return requested ?? "queue";
   }
 
+  private async assertWorkerAgentMessage(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
+    if (msg.attachments?.length || msg.sourceAgentId || msg.sourceAgentServerId) {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+    if (!msg.images?.length) return;
+    const provider =
+      this.agentManager.getAgent(agentId)?.config.provider ??
+      (await this.agentStorage.get(agentId))?.provider;
+    if (provider !== "codex") {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
@@ -9775,15 +9791,7 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
-      if (
-        this.workerHost &&
-        (msg.images?.length ||
-          msg.attachments?.length ||
-          msg.sourceAgentId ||
-          msg.sourceAgentServerId)
-      ) {
-        throw new Error("Worker agents accept text prompts from the active Host only");
-      }
+      if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,

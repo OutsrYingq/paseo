@@ -3626,6 +3626,15 @@ interface CodexTextElement {
   placeholder: string | null;
 }
 
+const MAX_CODEX_INLINE_IMAGES = 4;
+const MAX_CODEX_INLINE_IMAGE_BYTES = 1024 * 1024;
+const CODEX_INLINE_IMAGE_MIME_TYPES: Record<string, true> = {
+  "image/png": true,
+  "image/jpeg": true,
+  "image/webp": true,
+  "image/gif": true,
+};
+
 type CodexAppServerUserInput =
   | {
       type: "text";
@@ -3636,17 +3645,23 @@ type CodexAppServerUserInput =
       type: "localImage";
       path: string;
     }
+  | {
+      type: "image";
+      url: string;
+    }
   | CodexSkillPromptBlock;
 
 export async function codexAppServerTurnInputFromPrompt(
   prompt: CodexPromptInput,
   logger: Logger,
+  imageTransport: "local" | "inline" = "local",
 ): Promise<CodexAppServerUserInput[]> {
   if (typeof prompt === "string") {
     return [toCodexTextInput(prompt)];
   }
 
   const output: CodexAppServerUserInput[] = [];
+  let inlineImageCount = 0;
   let previousTextBlock = false;
   for (const block of prompt) {
     if (block.type === "text") {
@@ -3660,6 +3675,16 @@ export async function codexAppServerTurnInputFromPrompt(
       continue;
     }
     if (block.type === "image") {
+      if (imageTransport === "inline") {
+        if (++inlineImageCount > MAX_CODEX_INLINE_IMAGES) {
+          throw new Error(
+            `Worker Codex accepts at most ${MAX_CODEX_INLINE_IMAGES} inline images per message`,
+          );
+        }
+        output.push(toCodexInlineImageInput(block));
+        previousTextBlock = false;
+        continue;
+      }
       try {
         const filePath = (
           await materializeProviderImage({
@@ -3683,6 +3708,36 @@ export async function codexAppServerTurnInputFromPrompt(
     previousTextBlock = true;
   }
   return output;
+}
+
+function toCodexInlineImageInput({
+  data,
+  mimeType,
+}: Extract<AgentPromptContentBlock, { type: "image" }>): Extract<
+  CodexAppServerUserInput,
+  { type: "image" }
+> {
+  if (!Object.hasOwn(CODEX_INLINE_IMAGE_MIME_TYPES, mimeType)) {
+    throw new Error(
+      "Worker Codex inline image has unsupported MIME type; use PNG, JPEG, WebP or GIF",
+    );
+  }
+  let padding = 0;
+  if (data.endsWith("==")) padding = 2;
+  else if (data.endsWith("=")) padding = 1;
+  if ((data.length * 3) / 4 - padding > MAX_CODEX_INLINE_IMAGE_BYTES) {
+    throw new Error("Worker Codex inline image exceeds 1 MiB");
+  }
+  // Check canonical base64 without allocating a decoded copy. Codex consumes the same string.
+  if (
+    data.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||
+    (padding === 2 && !"AQgw".includes(data.charAt(data.length - 3))) ||
+    (padding === 1 && !"AEIMQUYcgkosw048".includes(data.charAt(data.length - 2)))
+  ) {
+    throw new Error("Worker Codex inline image must contain valid base64");
+  }
+  return { type: "image", url: `data:${mimeType};base64,${data}` };
 }
 
 function toCodexTextInput(text: string): Extract<CodexAppServerUserInput, { type: "text" }> {
@@ -6205,10 +6260,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async buildUserInput(prompt: CodexPromptInput): Promise<CodexAppServerUserInput[]> {
-    if (typeof prompt === "string") {
-      return [toCodexTextInput(prompt)];
-    }
-    return await codexAppServerTurnInputFromPrompt(prompt, this.logger);
+    return codexAppServerTurnInputFromPrompt(
+      prompt,
+      this.logger,
+      this.deps.workerBridge ? "inline" : "local",
+    );
   }
 
   private emitEvent(event: AgentStreamEvent): void {
