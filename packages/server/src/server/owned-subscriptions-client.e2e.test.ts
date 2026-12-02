@@ -358,6 +358,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
           enabled,
         ]),
       );
+    expect(a.getLastServerInfoMessage()?.features?.providersSnapshot).toBe(true);
     await expect(providerEnablement(a)).resolves.toEqual({ codex: true });
     await expect(providerEnablement(b)).resolves.toEqual({ codex: true, omp: true });
     await expect(a.patchDaemonConfig({ providers: { omp: { enabled: true } } })).rejects.toThrow(
@@ -476,6 +477,11 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     await expect
       .poll(async () => (await a.fetchAgent({ agentId }))?.agent.requiresAttention)
       .toBe(true);
+    await editor.clearAgentAttention(agentId);
+    await expect
+      .poll(async () => (await a.fetchAgent({ agentId }))?.agent.requiresAttention)
+      .toBe(false);
+    await editor.markWorkspaceUnread(workspaceId);
     await editor.clearWorkspaceAttention(workspaceId);
     await expect
       .poll(async () => (await a.fetchAgent({ agentId }))?.agent.requiresAttention)
