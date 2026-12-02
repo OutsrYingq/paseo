@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createSecureContext, type ConnectionOptions, type SecureContext } from "node:tls";
 import { DaemonPermissionSchema } from "@getpaseo/protocol/messages";
 import { z } from "zod";
+import { parsePaseoAdmissionOrigin, type PaseoAdmissionConfig } from "./config-environment.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 
 const MAX_LEASE_MS = 60_000;
@@ -31,52 +32,31 @@ const Lease = z.object({
 });
 
 export type PaseoLease = z.infer<typeof Lease>;
-export interface PaseoAdmissionConfig {
-  origin: string;
-  tlsDirectory: string;
-  bridgeDirectory: string;
-}
 
-export function resolvePaseoAdmissionConfig(
-  env: NodeJS.ProcessEnv,
-): PaseoAdmissionConfig | undefined {
-  const raw = env.PASEO_CP_URL;
-  if (raw === undefined) {
-    if (env.PASEO_LOGICAL_HOSTS !== undefined) {
-      throw new Error(
-        "Central requires PASEO_CP_URL; static logical Hosts are no longer supported",
-      );
-    }
-    return undefined;
-  }
-  return {
-    origin: parseOrigin(raw).origin,
-    tlsDirectory: "/etc/paseo-admission",
-    bridgeDirectory: "/etc/paseo-central/bridge",
-  };
-}
-
-function parseOrigin(raw: string): URL {
-  try {
-    const url = new URL(raw);
-    if (
-      url.protocol === "https:" &&
-      url.pathname === "/" &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-    )
-      return url;
-  } catch {
-    // Do not report the supplied URL.
-  }
-  throw new Error("PASEO_CP_URL must be an HTTPS origin");
-}
+const AdmissionRejection = z.object({
+  code: z.enum([
+    "invalid_request",
+    "invalid_credentials",
+    "authorization_revoked",
+    "unknown_worker",
+    "worker_released",
+    "target_changed",
+    "target_unavailable",
+    "temporarily_unavailable",
+  ]),
+});
 
 export class AdmissionError extends Error {
-  constructor(readonly transient: boolean) {
-    super(transient ? "Worker admission temporarily unavailable" : "Worker admission rejected");
+  constructor(readonly code: z.infer<typeof AdmissionRejection>["code"] | "invalid_response") {
+    super(
+      code === "temporarily_unavailable"
+        ? "Worker admission temporarily unavailable"
+        : "Worker admission rejected",
+    );
+  }
+
+  get transient(): boolean {
+    return this.code === "temporarily_unavailable";
   }
 }
 
@@ -88,7 +68,7 @@ export class PaseoAdmissionClient {
   ) {}
 
   static async create(config: PaseoAdmissionConfig): Promise<PaseoAdmissionClient> {
-    const origin = parseOrigin(config.origin);
+    const origin = parsePaseoAdmissionOrigin(config.origin);
     try {
       const [ca, cert, key] = await Promise.all(
         ["ca.crt", "tls.crt", "tls.key"].map((name) => readFile(join(config.tlsDirectory, name))),
@@ -105,7 +85,7 @@ export class PaseoAdmissionClient {
 
   admit(host: string, password: string, signal?: AbortSignal): Promise<PaseoLease> {
     if (!host || Buffer.byteLength(host) > 253 || !password || Buffer.byteLength(password) > 1024) {
-      throw new AdmissionError(false);
+      throw new AdmissionError("invalid_credentials");
     }
     return this.post("remote-admit", { host, password }, signal);
   }
@@ -153,29 +133,27 @@ export class PaseoAdmissionClient {
       let size = 0;
       for await (const chunk of response as AsyncIterable<Buffer>) {
         size += chunk.length;
-        if (size > MAX_RESPONSE_BYTES) throw new AdmissionError(false);
+        if (size > MAX_RESPONSE_BYTES) throw new AdmissionError("invalid_response");
         chunks.push(chunk);
       }
       output = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
     } catch (error) {
       if (error instanceof AdmissionError) throw error;
       // Once CP sent a rejection, a truncated or malformed body cannot extend a lease.
-      throw new AdmissionError(
-        status === undefined || (status === 200 && !(error instanceof SyntaxError)),
-      );
+      const unavailable =
+        status === undefined || (status === 200 && !(error instanceof SyntaxError));
+      throw new AdmissionError(unavailable ? "temporarily_unavailable" : "invalid_response");
     }
     if (status !== 200) {
-      throw new AdmissionError(
-        status === 503 &&
-          z.object({ code: z.literal("temporarily_unavailable") }).safeParse(output).success,
-      );
+      const rejection = AdmissionRejection.safeParse(output);
+      throw new AdmissionError(rejection.success ? rejection.data.code : "invalid_response");
     }
     const result = Lease.safeParse(output);
-    if (!result.success) throw new AdmissionError(false);
+    if (!result.success) throw new AdmissionError("invalid_response");
     const lease = result.data;
     const now = Date.now();
     if (lease.expiresAt <= now || lease.expiresAt > now + MAX_LEASE_MS + REQUEST_TIMEOUT_MS) {
-      throw new AdmissionError(false);
+      throw new AdmissionError("invalid_response");
     }
     // CP and Central may run on different machines. Skew must not lengthen a local lease.
     lease.expiresAt = Math.min(lease.expiresAt, now + MAX_LEASE_MS);

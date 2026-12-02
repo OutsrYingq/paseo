@@ -84,14 +84,21 @@ jobs:
           }
           issue cp IP:127.0.0.1 serverAuth
           issue tls URI:spiffe://agent-platform/paseo-admission/central clientAuth
+          issue workerops DNS:workerops.test serverAuth
+          mkdir "$tls/listener"
+          mv "$tls/workerops.crt" "$tls/listener/tls.crt"
+          mv "$tls/workerops.key" "$tls/listener/tls.key"
           rm "$tls/ca.key" "$tls/"*.csr
           chmod 755 "$tls"
-          sudo chown 1000:1000 "$tls/"*.key
+          sudo chown 1000:1000 "$tls/"*.key "$tls/listener/tls.key"
           container=$(docker run -d --network none \
             --mount "type=bind,src=$tls,dst=/etc/paseo-admission,readonly" \
+            -e PASEO_WORKEROPS_TLS_DIR=/etc/paseo-admission/listener \
             -e PASEO_CP_URL=https://127.0.0.1:8091 -e PASEO_RELAY_ENABLED=false "$IMAGE")
           deadline=$((SECONDS + 30))
-          while ! docker exec "$container" curl -fsS --max-time 1 http://127.0.0.1:6767/api/health 2>/dev/null \
+          while ! docker exec "$container" curl -fsS --max-time 1 --noproxy '*' \
+              --cacert /etc/paseo-admission/ca.crt --resolve workerops.test:6767:127.0.0.1 \
+              https://workerops.test:6767/api/health 2>/dev/null \
             | jq -e '.status == "ok"' >/dev/null; do
             if (( SECONDS >= deadline )) || [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
               echo "Central did not become ready before CP started"
@@ -136,10 +143,12 @@ jobs:
           });
           const timer = setTimeout(() => process.exit(1), 15_000);
           const client = new DaemonClient({
-            url: "ws://127.0.0.1:6767/ws", appVersion: "0.18.2", password, clientId: "central-smoke",
+            url: "wss://127.0.0.1:6767/ws", appVersion: "0.18.2", password, clientId: "central-smoke",
             reconnect: { enabled: false },
             webSocketFactory: (url, options) =>
-              new WebSocket(url, options?.protocols, { headers: { ...options?.headers, Host: host } }),
+              new WebSocket(url, options?.protocols, {
+                ca: tls("ca.crt"), servername: "workerops.test", headers: { ...options?.headers, Host: host },
+              }),
           });
           try {
             const listening = once(cp, "listening");

@@ -12,7 +12,13 @@ import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js"
 import type { PluginRegistries } from "@getpaseo/protocol/plugin-registry";
 import { describeHookWorkspace } from "./plugins/lifecycle/index.js";
 import express from "express";
-import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
+import {
+  createServer as createHTTPServer,
+  type IncomingMessage,
+  type Server as HTTPServer,
+  type ServerResponse,
+} from "http";
+import { createServer as createHTTPSServer } from "node:https";
 import { constants, existsSync, unlinkSync } from "fs";
 import { open, rm, stat } from "fs/promises";
 import { randomUUID } from "node:crypto";
@@ -42,7 +48,7 @@ import {
 
 function resolveBoundListenTarget(
   listenTarget: ListenTarget,
-  httpServer: ReturnType<typeof createHTTPServer>,
+  httpServer: Pick<HTTPServer, "address">,
 ): ListenTarget {
   if (listenTarget.type !== "tcp") {
     return listenTarget;
@@ -117,7 +123,9 @@ import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CentralWorkerHosts } from "./logical-hosts.js";
-import { PaseoAdmissionClient, type PaseoAdmissionConfig } from "./paseo-admission.js";
+import { PaseoAdmissionClient } from "./paseo-admission.js";
+import type { PaseoAdmissionConfig } from "./config-environment.js";
+import { loadCentralListenerTLS } from "./paseo-listener-tls.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
@@ -938,7 +946,10 @@ export async function createPaseoDaemon(
     void handleFileDownload(req, res);
   });
 
-  const httpServer = createHTTPServer(app);
+  const tlsDirectory = config.paseoAdmission?.listenerTLSDirectory;
+  const httpServer = tlsDirectory
+    ? createHTTPSServer(await loadCentralListenerTLS(tlsDirectory), app)
+    : createHTTPServer(app);
   const listeners = createDaemonListeners({
     http: httpServer,
     listen: config.listen,

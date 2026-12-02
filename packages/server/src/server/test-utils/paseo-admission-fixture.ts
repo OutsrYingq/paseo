@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { promisify } from "node:util";
-import type { PaseoAdmissionConfig, PaseoLease } from "../paseo-admission.js";
+import type { PaseoAdmissionConfig } from "../config-environment.js";
+import type { PaseoLease } from "../paseo-admission.js";
 
 const run = promisify(execFile);
 const centralUri = "spiffe://agent-platform/paseo-admission/central";
@@ -21,16 +22,20 @@ type Worker = Pick<PaseoLease, "workerId" | "serverId" | "target"> & {
   password: string;
   lifetimeMs?: number;
   renewUnavailable?: boolean;
+  released?: boolean;
 };
 
-function rejectedRenewal(previous: Worker | undefined, current: Worker) {
-  if (previous?.password !== current.password) {
+function rejectedWorker(current: Worker, previous: Worker | undefined) {
+  if (previous && previous.password !== current.password) {
     return { status: 403, code: "authorization_revoked" };
   }
-  if (previous.target.podUid !== current.target.podUid) {
+  if (current.released) {
+    return { status: 409, code: "worker_released" };
+  }
+  if (previous && previous.target.podUid !== current.target.podUid) {
     return { status: 409, code: "target_changed" };
   }
-  if (current.renewUnavailable) {
+  if (previous && current.renewUnavailable) {
     return { status: 503, code: "temporarily_unavailable" };
   }
   return undefined;
@@ -164,7 +169,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         reply(worker ? 401 : 404, { code: worker ? "invalid_credentials" : "unknown_worker" });
         return;
       }
-      const rejected = renew ? rejectedRenewal(previous?.worker, worker) : undefined;
+      const rejected = rejectedWorker(worker, previous?.worker);
       if (rejected) {
         reply(rejected.status, { code: rejected.code });
         return;

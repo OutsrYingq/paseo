@@ -20,6 +20,7 @@ import { CreationService } from "./creation/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, Server as HTTPServer } from "http";
+import type { Server as HTTPSServer } from "node:https";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
@@ -714,7 +715,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   constructor(
-    server: HTTPServer,
+    server: HTTPServer | HTTPSServer,
     logger: pino.Logger,
     serverId: string,
     agentManager: AgentManager,
@@ -999,7 +1000,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private createWebSocketServer(
-    server: HTTPServer,
+    server: HTTPServer | HTTPSServer,
     wsConfig: WebSocketServerConfig,
     auth: DaemonAuthConfig | undefined,
   ): WebSocketServer {
@@ -2088,13 +2089,29 @@ export class VoiceAssistantWebSocketServer {
         pending.connectionLogger.error({ err: error }, "Failed to resolve hello credential");
       if (this.pendingConnections.get(ws) === pending) {
         this.clearPendingConnection(ws);
-        if (error instanceof AdmissionError && error.transient) {
-          ws.close(1013, "Worker admission temporarily unavailable");
+        const failure = this.logicalHosts ? this.workerAdmissionCloseReason(error) : null;
+        if (failure) {
+          ws.close(1013, failure);
           return false;
         }
         await this.rejectHello(ws, message, "incorrect_password");
       }
       return false;
+    }
+  }
+
+  private workerAdmissionCloseReason(error: unknown): string | null {
+    switch (error instanceof AdmissionError ? error.code : "invalid_response") {
+      case "invalid_credentials":
+      case "unknown_worker":
+      case "authorization_revoked":
+        return null;
+      case "worker_released":
+        return "Worker is released. Wake it in AgentPlatform and reconnect.";
+      case "target_changed":
+        return "Worker connection changed. Reconnect to the replacement.";
+      default:
+        return "Worker is unavailable. Try again shortly.";
     }
   }
 

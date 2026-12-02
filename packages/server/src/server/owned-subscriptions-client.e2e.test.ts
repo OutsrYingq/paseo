@@ -7,7 +7,8 @@ import { expect, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { get } from "node:https";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -204,8 +205,23 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
   ] as const;
   const root = await mkdtemp(join(tmpdir(), "paseo-logical-hosts-"));
   const cp = await createPaseoAdmissionFixture(root);
+  const listenerTLSDirectory = join(root, "central-listener-tls");
+  await cp.workerCertificate(listenerTLSDirectory, "workerops");
+  await Promise.all([
+    copyFile(join(listenerTLSDirectory, "server.pem"), join(listenerTLSDirectory, "tls.crt")),
+    copyFile(join(listenerTLSDirectory, "server.key"), join(listenerTLSDirectory, "tls.key")),
+  ]);
+  const ca = await readFile(join(listenerTLSDirectory, "ca.pem"));
+  const tls = { ca, servername: "workerops.test" };
+  const httpStatus = (port: number, path: string) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      get(`https://127.0.0.1:${port}${path}`, tls, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on("error", reject);
+    });
   const options = {
-    paseoAdmission: cp.config,
+    paseoAdmission: { ...cp.config, listenerTLSDirectory },
     paseoHomeRoot: root,
     staticDir: root,
     cleanup: false,
@@ -223,13 +239,14 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     sockets?: WebSocket[],
   ) => {
     const client = new PublicDaemonClient({
-      url: `ws://127.0.0.1:${port}/ws`,
+      url: `wss://127.0.0.1:${port}/ws`,
       clientId,
       appVersion: "0.18.2",
       password,
       reconnect: { enabled: false },
       webSocketFactory: (url, socketOptions) => {
         const socket = new WebSocket(url, socketOptions?.protocols, {
+          ...tls,
           headers: { ...socketOptions?.headers, Host: host },
         });
         sockets?.push(socket);
@@ -242,7 +259,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
   let daemon: TestPaseoDaemon | undefined;
   try {
     daemon = await createTestPaseoDaemon(options);
-    expect((await fetch(`http://127.0.0.1:${daemon.port}/api/health`)).status).toBe(200);
+    expect(await httpStatus(daemon.port, "/api/health")).toBe(200);
     expect(cp.admitCount).toBe(0);
     for (const entry of entries) {
       cp.workers.set(entry.host, {
@@ -299,9 +316,17 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     const editor = makeClient(daemon.port, "a.test", passwordA, "separate-editor");
     const unknown = makeClient(daemon.port, "unknown.test", passwordA, "unknown-host");
     const wrong = makeClient(daemon.port, "b.test", passwordA, "wrong-password");
-    await Promise.all([a.connect(), b.connect(), editor.connect()]);
-    await expect(unknown.connect()).rejects.toThrow();
+    const released = makeClient(daemon.port, "b.test", passwordB, "released-worker");
+    const workerB = cp.workers.get("b.test")!;
+    cp.workers.set("b.test", { ...workerB, released: true });
     await expect(wrong.connect()).rejects.toMatchObject({ reason: "incorrect_password" });
+    await expect(released.connect()).rejects.toThrow(
+      /Worker is released. Wake it in AgentPlatform/,
+    );
+    expect(released.getLastServerInfoMessage()).toBeNull();
+    await expect(unknown.connect()).rejects.toThrow();
+    cp.workers.set("b.test", workerB);
+    await Promise.all([a.connect(), b.connect(), editor.connect()]);
     expect(unknown.getLastServerInfoMessage()).toBeNull();
     expect(a.getLastServerInfoMessage()?.serverId).toBe(entries[0].serverId);
     const sourceA = a.getLastServerInfoMessage()?.sourceId;
@@ -400,7 +425,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     await expect(a.readFile("/workspace/unregistered", "file")).rejects.toThrow(
       /workspace not found/,
     );
-    expect((await fetch(`http://127.0.0.1:${daemon.port}/api/status`)).status).toBe(404);
+    expect(await httpStatus(daemon.port, "/api/status")).toBe(404);
 
     const oldSubscription = aAgents.subscriptionId;
     aSockets[0]!.terminate();

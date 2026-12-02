@@ -55,6 +55,7 @@ export const DAEMON_SETTING_ENV_KEYS = [
   "PASEO_VOICE_TURN_DETECTION_PROVIDER",
   "PASEO_WEB_UI_DIST_DIR",
   "PASEO_WEB_UI_ENABLED",
+  "PASEO_WORKEROPS_TLS_DIR",
   "PORT",
   "STT_CONFIDENCE_THRESHOLD",
   "STT_MODEL",
@@ -94,4 +95,49 @@ export function daemonLaunchEnvironment(input: {
   env.PASEO_HOME = input.home;
   if (input.desktopManaged) env.PASEO_DESKTOP_MANAGED = "1";
   return env;
+}
+
+export interface PaseoAdmissionConfig {
+  origin: string;
+  tlsDirectory: string;
+  bridgeDirectory: string;
+  listenerTLSDirectory?: string;
+}
+
+export function resolvePaseoAdmissionConfig(
+  env: NodeJS.ProcessEnv,
+): PaseoAdmissionConfig | undefined {
+  const raw = env.PASEO_CP_URL;
+  if (raw === undefined) {
+    if (env.PASEO_LOGICAL_HOSTS !== undefined) {
+      throw new Error(
+        "Central requires PASEO_CP_URL; static logical Hosts are no longer supported",
+      );
+    }
+    return undefined;
+  }
+  return {
+    origin: parsePaseoAdmissionOrigin(raw).origin,
+    tlsDirectory: "/etc/paseo-admission",
+    bridgeDirectory: "/etc/paseo-central/bridge",
+    listenerTLSDirectory: env.PASEO_WORKEROPS_TLS_DIR,
+  };
+}
+
+export function parsePaseoAdmissionOrigin(raw: string): URL {
+  try {
+    const url = new URL(raw);
+    if (
+      url.protocol === "https:" &&
+      url.pathname === "/" &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash
+    )
+      return url;
+  } catch {
+    // Do not report the supplied URL.
+  }
+  throw new Error("PASEO_CP_URL must be an HTTPS origin");
 }
