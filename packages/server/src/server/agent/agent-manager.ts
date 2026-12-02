@@ -2365,7 +2365,10 @@ export class AgentManager {
       this.runLifecycleMutation(agentId, async () => {
         if (!this.resolveWorkerWorkspaceCwd) throw ineligible();
         if (restoreArchived) {
-          const record = await this.readWorkerAgentRecord(agentId);
+          const record = await this.readWorkerAgentRecord(agentId).catch((error: unknown) => {
+            if (error instanceof AgentNotFoundError) throw ineligible();
+            throw error;
+          });
           if (record.archivedAt) return this.restoreWorkerAgentSessionUnlocked(record);
         }
         const existing = this.agents.get(agentId);

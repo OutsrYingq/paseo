@@ -2548,6 +2548,16 @@ test("Worker OMP refresh reopens the same native file once across connections an
       session.canStopRuntime = async () => true;
       return session;
     };
+    const resume = client.resumeSession.bind(client);
+    client.resumeSession = async (handle, ...args) => {
+      const session = await resume(handle, ...args);
+      const describePersistence = session.describePersistence.bind(session);
+      session.describePersistence = () => {
+        const resumed = describePersistence();
+        return resumed && { ...resumed, nativeHandle: handle.nativeHandle };
+      };
+      return session;
+    };
     const agentStorage = logicalHost.agents;
     const agentManager = new AgentManager({
       clients: { omp: client },
