@@ -167,6 +167,8 @@ describe("Worker project directory suggestions", () => {
 
   it.each([
     ["~/", "/workspace"],
+    ["/workspace", "/workspace"],
+    ["/workspace/", "/workspace"],
     ["/workspace/Engineering/", "/workspace/Engineering"],
   ])("lists addable child directories under %s", async (query, parent) => {
     const modifiedAt = "2026-07-15T10:00:00Z";

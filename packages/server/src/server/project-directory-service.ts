@@ -94,6 +94,7 @@ export function createWorkerProjectDirectoryBackend(
       try {
         const explicitParent =
           query === "~" ||
+          query === WORKER_PROJECT_ROOT ||
           (query.endsWith("/") && (query.startsWith("~/") || query.startsWith("/")));
         if (
           !explicitParent ||
