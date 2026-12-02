@@ -163,8 +163,20 @@ test("Worker directory provisioning writes POSIX placement without a central che
     null,
     project.projectId,
   );
+  const untrustedSource = {
+    kind: "change_request",
+    forge: "github",
+    number: 1,
+    headRepository: "fork/repo",
+  } as const;
+  await workspaceRegistry.upsert({
+    ...explicit,
+    archivedAt: new Date().toISOString(),
+    untrustedSource,
+  });
   const implicit = await workerProvisioning.createWorkspaceForDirectory(cwd);
   expect(explicit.workspaceId).not.toBe(implicit.workspaceId);
+  expect(implicit.untrustedSource).toEqual(untrustedSource);
   for (const workspace of await workspaceRegistry.listActive()) {
     expect(workspace).toMatchObject({ cwd, projectId: project.projectId, kind: "directory" });
   }

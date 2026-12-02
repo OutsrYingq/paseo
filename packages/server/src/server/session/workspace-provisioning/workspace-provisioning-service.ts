@@ -328,7 +328,7 @@ export function createWorkspaceProvisioningService(deps: {
     checkout: ProjectCheckoutLitePayload | null,
   ) {
     if (!checkout) {
-      const untrustedSource = (await workspaceRegistry.listActive()).find((candidate) => {
+      const untrustedSource = (await workspaceRegistry.listAll()).find((candidate) => {
         if (!candidate.untrustedSource) return false;
         const root = posix.resolve(candidate.worktreeRoot ?? candidate.cwd);
         return cwd === root || cwd.startsWith(`${root}/`);
