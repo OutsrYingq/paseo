@@ -168,9 +168,9 @@ export class AgentConfigSession {
    * Rolling back would re-invoke the setters that just failed, most often
    * against a session that is already gone. Pre-flight validation would restate
    * each provider's model-dependent checks somewhere they would drift from the
-   * setters that own them. What sending the bundle in one request does remove is
-   * the multi-round-trip failure class: interruption between hops, and
-   * interleaving with another client's mutation.
+   * setters that own them. One request removes the client round trips, but
+   * each setter takes the agent's lifecycle lane separately, so concurrent
+   * requests can still interleave between steps.
    */
   private async applyBundle(
     agentId: string,

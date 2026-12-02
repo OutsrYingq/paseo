@@ -229,6 +229,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
   };
   const workspaceId = "wks_shared";
   const agentId = "agt_shared";
+  const archivedAgentId = "agt_previously_archived";
   const projectId = "prj_shared";
   const timestamp = "2026-01-01T00:00:00.000Z";
   const clients: PublicDaemonClient[] = [];
@@ -280,7 +281,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
       await scope.projects.upsert(
         createPersistedProjectRecord({
           projectId,
-          kind: "git",
+          kind: "non_git",
           rootPath: cwd,
           displayName: entry.hostname,
           createdAt: timestamp,
@@ -292,7 +293,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
           workspaceId,
           projectId,
           cwd,
-          kind: "local_checkout",
+          kind: "directory",
           displayName: entry.hostname,
           title: entry.hostname,
           createdAt: timestamp,
@@ -308,7 +309,20 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
           title: entry.hostname,
           createdAt: timestamp,
           updatedAt: timestamp,
-          lastStatus: "running",
+          lastStatus: "idle",
+        }),
+      );
+      await scope.agents.upsert(
+        parseStoredAgentRecord({
+          id: archivedAgentId,
+          workspaceId,
+          cwd,
+          provider: "codex",
+          title: "Earlier conversation",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          archivedAt: timestamp,
+          lastStatus: "closed",
         }),
       );
     }
@@ -335,7 +349,7 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect(sourceA).toEqual(expect.any(String));
     expect(b.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
-    expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).not.toBe(true);
+    expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).toBe(true);
 
     const providerEnablement = async (client: PublicDaemonClient) =>
       Object.fromEntries(
@@ -443,6 +457,40 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
       );
     expect(JSON.stringify(aUpdates)).not.toMatch(/model-b|renamed-workspace-b/);
     expect(JSON.stringify(bUpdates)).not.toMatch(/model-a|renamed-workspace-a|renamed-agent-a/);
+    const projectName = "Orchard maintainer";
+    await expect(editor.renameProject(projectId, ` ${projectName} `)).resolves.toEqual({
+      customName: projectName,
+    });
+    const { pinnedAt } = await editor.setWorkspacePinned(workspaceId, true);
+    await expect
+      .poll(() => aUpdates)
+      .toContainEqual(
+        expect.objectContaining({
+          type: "workspace_update",
+          payload: expect.objectContaining({
+            workspace: expect.objectContaining({ id: workspaceId, pinnedAt }),
+          }),
+        }),
+      );
+    await editor.markWorkspaceUnread(workspaceId);
+    await expect
+      .poll(async () => (await a.fetchAgent({ agentId }))?.agent.requiresAttention)
+      .toBe(true);
+    await editor.clearWorkspaceAttention(workspaceId);
+    await expect
+      .poll(async () => (await a.fetchAgent({ agentId }))?.agent.requiresAttention)
+      .toBe(false);
+    const history = await a.fetchAgentHistory({ search: projectName, page: { limit: 1 } });
+    expect(history.entries.map(({ agent }) => agent.id)).toEqual([agentId]);
+    expect(history.pageInfo.nextCursor).toEqual(expect.any(String));
+    const older = await a.fetchAgentHistory({
+      search: projectName,
+      page: { limit: 1, cursor: history.pageInfo.nextCursor! },
+    });
+    expect(older.entries.map(({ agent }) => [agent.id, agent.archivedAt])).toEqual([
+      [archivedAgentId, timestamp],
+    ]);
+    expect((await b.fetchAgentHistory({ search: projectName })).entries).toEqual([]);
     await expect(a.readFile("/workspace/unregistered", "file")).rejects.toThrow(
       /workspace not found/,
     );
@@ -532,6 +580,23 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect(storedB.entries.map(({ agent }) => agent.title)).toEqual(["Worker B"]);
     expect(storedWorkspacesA.entries.map(({ title }) => title)).toEqual(["renamed-workspace-a"]);
     expect(storedWorkspacesB.entries.map(({ title }) => title)).toEqual(["renamed-workspace-b"]);
+    expect(storedWorkspacesA.entries[0]).toMatchObject({
+      projectDisplayName: "Orchard maintainer",
+      pinnedAt: expect.any(String),
+    });
+    await expect(restartedA.removeProject(projectId)).resolves.toEqual({
+      removedWorkspaceIds: [workspaceId],
+    });
+    expect((await restartedA.fetchWorkspaces()).entries).toEqual([]);
+    expect(
+      (await restartedA.fetchAgentHistory({ search: "Orchard maintainer" })).entries.map(
+        ({ agent }) => [agent.id, agent.archivedAt],
+      ),
+    ).toEqual([
+      [agentId, expect.any(String)],
+      [archivedAgentId, timestamp],
+    ]);
+    expect((await restartedB.fetchWorkspaces()).entries.map(({ id }) => id)).toEqual([workspaceId]);
 
     // An installed-set change alone fences the old Host even when the Pod did not change.
     cp.workers.set("a.test", { ...current, workerProviders: ["omp", "codex"], lifetimeMs: 12_000 });

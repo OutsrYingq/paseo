@@ -1,11 +1,16 @@
 import { mkdir, rmdir, stat } from "node:fs/promises";
 import { isAbsolute, posix, relative, resolve, sep, win32 } from "node:path";
-import type { ProjectCreateDirectoryErrorCode } from "@getpaseo/protocol/messages";
+import type {
+  DirectorySuggestionsRequest,
+  DirectorySuggestionsResponse,
+  ProjectCreateDirectoryErrorCode,
+} from "@getpaseo/protocol/messages";
 import { expandTilde } from "../utils/path.js";
 import type { PersistedProjectRecord } from "./workspace-registry.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import {
   createWorkerWorkspaceDirectory,
+  listWorkerWorkspaceEntries,
   workerWorkspaceDirectoryExists,
   type WorkerDirectoryCreateResult,
 } from "./worker-workspace-reader.js";
@@ -45,6 +50,9 @@ interface CreateProjectDirectoryDependencies {
 export interface ProjectDirectoryBackend {
   resolvePath(path: string): string;
   isDirectory(path: string): Promise<boolean>;
+  suggestDirectories?(
+    request: DirectorySuggestionsRequest,
+  ): Promise<DirectorySuggestionsResponse["payload"]>;
   createDirectory(
     input: CreateProjectDirectoryInput,
     dependencies: Pick<CreateProjectDirectoryDependencies, "registerProject">,
@@ -79,6 +87,46 @@ export function createWorkerProjectDirectoryBackend(
     resolvePath: resolveWorkerProjectDirectory,
     async isDirectory(path) {
       return workerWorkspaceDirectoryExists(await resolveTarget(), path, getSignal());
+    },
+    async suggestDirectories(request) {
+      const { cwd, includeDirectories, includeFiles, matchMode, limit = 30, requestId } = request;
+      const query = request.query.trim();
+      try {
+        const explicitParent =
+          query === "~" ||
+          (query.endsWith("/") && (query.startsWith("~/") || query.startsWith("/")));
+        if (
+          !explicitParent ||
+          cwd !== undefined ||
+          includeDirectories === false ||
+          includeFiles === true ||
+          matchMode === "suffix"
+        ) {
+          throw new Error(
+            "Worker folder search requires ~/ or a parent path ending in /. You can also enter an exact path to add it.",
+          );
+        }
+        const parent = resolveWorkerProjectDirectory(query);
+        const listing = await listWorkerWorkspaceEntries(await resolveTarget(), {
+          cwd: parent,
+          path: ".",
+          signal: getSignal(),
+        });
+        const directories: string[] = [];
+        const entries: DirectorySuggestionsResponse["payload"]["entries"] = [];
+        for (const { kind, name } of listing.entries) {
+          if (kind !== "directory") continue;
+          // The picker trims suggestions, and the Worker project resolver rejects backslashes.
+          if (name !== name.trimEnd() || name.includes("\\")) continue;
+          const path = `${parent}/${name}`;
+          directories.push(path);
+          entries.push({ path, kind });
+          if (entries.length === limit) break;
+        }
+        return { directories, entries, error: null, requestId };
+      } catch (error) {
+        return { directories: [], entries: [], error: errorMessage(error), requestId };
+      }
     },
     async createDirectory({ parentPath, name }, { registerProject }) {
       validateDirectoryName(name);

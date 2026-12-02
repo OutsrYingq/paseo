@@ -347,7 +347,7 @@ export class ProviderCatalogSession {
     return entry;
   }
 
-  private buildDraftAgentSessionConfig(draftConfig: {
+  private async buildDraftAgentSessionConfig(draftConfig: {
     provider: AgentProvider;
     cwd: string;
     modeId?: string;
@@ -355,12 +355,14 @@ export class ProviderCatalogSession {
     thinkingOptionId?: string;
     featureValues?: Record<string, unknown>;
     providerOptions?: ProviderOptions;
-  }): AgentSessionConfig {
+  }): Promise<AgentSessionConfig> {
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
     const { providerOptions } = foldFeatureValues(draftConfig);
     return {
       provider: draftConfig.provider,
-      cwd: expandTilde(draftConfig.cwd),
+      cwd: this.resolveWorkerCwd
+        ? await this.resolveWorkerCwd(draftConfig.cwd)
+        : expandTilde(draftConfig.cwd),
       ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
       ...(draftConfig.model ? { model: draftConfig.model } : {}),
       ...(draftConfig.thinkingOptionId ? { thinkingOptionId: draftConfig.thinkingOptionId } : {}),
@@ -375,7 +377,7 @@ export class ProviderCatalogSession {
     const provider = msg.draftConfig.provider;
     try {
       const { controls, options } = await this.host.listDraftControls(
-        this.buildDraftAgentSessionConfig(msg.draftConfig),
+        await this.buildDraftAgentSessionConfig(msg.draftConfig),
       );
       this.host.emit({
         type: "provider.controls.list.response",
@@ -400,7 +402,7 @@ export class ProviderCatalogSession {
     const fetchedAt = new Date().toISOString();
     try {
       const { controls, options } = await this.host.listDraftControls(
-        this.buildDraftAgentSessionConfig(msg.draftConfig),
+        await this.buildDraftAgentSessionConfig(msg.draftConfig),
       );
       this.host.emit({
         type: "list_provider_features_response",

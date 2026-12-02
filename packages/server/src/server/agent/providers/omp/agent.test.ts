@@ -1,4 +1,4 @@
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1894,18 +1894,79 @@ describe("OMP agent client and session", () => {
     await expect(omp.setMode("ask")).rejects.toThrow("OMP launch failed");
     expect(await omp.currentMode()).toBe("full");
     expect(omp.runtimeLaunches()).toHaveLength(1);
+    await omp.startTurn("continue after the failed mode change");
+    expect(omp.runtimeLaunches()[1]?.modeId).toBe("full");
+    expect(omp.threadStartedSessionIds()).toEqual([]);
   });
 
   test("rejects a running approval-mode change until the turn ends", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "full" });
     await omp.requireStartTurn("work");
-    await expect(omp.setMode("ask")).resolves.toEqual({
-      type: "warning",
-      message: "Change approval mode once the current turn ends",
-    });
+    await expect(omp.setMode("ask")).rejects.toThrow(/once OMP is idle/);
     expect(omp.runtimeLaunches()).toHaveLength(1);
     expect(await omp.currentMode()).toBe("full");
+  });
+
+  test("does not launch a new OMP writer until the old runtime has closed", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const old = omp.runtime();
+    const { sessionFile, sessionId } = old.state;
+    const closing = Promise.withResolvers<void>();
+    const reportClosed = Promise.withResolvers<void>();
+    vi.spyOn(old, "close").mockImplementation(async () => {
+      closing.resolve();
+      await reportClosed.promise;
+      old.closed = true;
+    });
+
+    const change = omp.setMode("ask");
+    await closing.promise;
+    expect(omp.runtimeLaunches()).toHaveLength(1);
+    expect(await omp.currentMode()).toBe("full");
+    reportClosed.resolve();
+    await change;
+    expect(omp.runtimeLaunches()[1]?.session).toBe(sessionFile);
+    expect(omp.requireSession().describePersistence()).toMatchObject({
+      sessionId,
+      nativeHandle: sessionFile,
+      metadata: { modeId: "ask" },
+    });
+    expect(omp.threadStartedSessionIds()).toEqual([]);
+  });
+
+  test("keeps the original OMP handle when a replacement opens a different session", async () => {
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ runtime, logger: createTestLogger() });
+    const session = await client.createSession({
+      provider: "omp",
+      cwd: "/workspace/project",
+      modeId: "full",
+    });
+    const handle = session.describePersistence();
+    runtime.queueSessionSetup((next) => {
+      next.state = { ...next.state, sessionId: "unexpected-id" };
+    });
+
+    await expect(session.setMode("ask")).rejects.toThrow(/different native session/);
+    expect(runtime.latestSession().closed).toBe(true);
+    expect(session.describePersistence()).toEqual(handle);
+    expect(await session.getCurrentMode()).toBe("full");
+  });
+
+  test("does not relaunch OMP when the bridge cannot confirm the old writer stopped", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const session = omp.requireSession();
+    const handle = session.describePersistence();
+    vi.spyOn(omp.runtime(), "close").mockRejectedValue(new Error("Bridge missed FINISHED"));
+
+    await expect(omp.setMode("ask")).rejects.toThrow(/could not confirm/i);
+    await expect(omp.setMode("write")).rejects.toThrow(/could not confirm/i);
+    await expect(session.close()).rejects.toThrow(/could not confirm/i);
+    expect(omp.runtimeLaunches()).toHaveLength(1);
+    expect(session.describePersistence()).toEqual(handle);
   });
 
   test("rewinds natively, interrupts, and shuts down", async () => {
@@ -2415,8 +2476,8 @@ test.each([
     onTestFinished(() => session.close());
     const native = runtime.latestSession();
     const response = { ...native.state };
-    if (hasPendingAsyncWork !== undefined) response.hasPendingAsyncWork = hasPendingAsyncWork;
-    if (isSettled !== undefined) response.isSettled = isSettled;
+    response.hasPendingAsyncWork = hasPendingAsyncWork;
+    response.isSettled = isSettled;
     // Legacy get_state responses stay valid; missing safety fields never imply settlement.
     native.state = OmpSessionStateSchema.parse(response);
     expect(native.state.hasPendingAsyncWork).toBe(hasPendingAsyncWork);

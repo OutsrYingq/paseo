@@ -228,6 +228,7 @@ export class FakeOmpSession implements OmpRuntimeSession {
       thinkingLevel: "medium",
       isStreaming: false,
       isCompacting: false,
+      ...asyncWorkState(0),
       autoCompactionEnabled: true,
       fastModeEnabled: false,
       fastModeActive: false,

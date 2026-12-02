@@ -37,9 +37,12 @@ export async function assertWorkspaceAutomationAllowedForWorkspace(
   assertWorkspaceAutomationAllowed(workspace.untrustedSource);
 }
 
-export function requireWorkerWorkspacePath(workspace: PersistedWorkspaceRecord | null): string {
+export function requireWorkerWorkspacePath(
+  workspace: PersistedWorkspaceRecord | null,
+  purpose: "history" | "interactive" = "interactive",
+): string {
   if (!workspace) throw new Error("Worker workspace not found");
-  if (workspace.archivedAt)
+  if (workspace.archivedAt && purpose !== "history")
     throw new Error(`Worker workspace is archived: ${workspace.workspaceId}`);
   assertWorkspaceAutomationAllowed(workspace.untrustedSource);
   if (!posix.isAbsolute(workspace.cwd)) {
