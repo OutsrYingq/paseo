@@ -2,6 +2,8 @@ import { setMaxListeners } from "node:events";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
+import { createApTerminalManager } from "../terminal/ap-terminal-manager.js";
+import type { DaemonTerminalManager } from "../terminal/worker-terminal-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
 import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
@@ -93,6 +95,8 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
+  readonly terminals?: DaemonTerminalManager;
+  terminalAvailable = false;
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
   private readonly workerRuntime?: WorkerHostRuntime;
   private readonly retiring = new AbortController();
@@ -101,6 +105,8 @@ export class LogicalHost {
   private readonly sendAdmissions = new Map<string, Promise<unknown>>();
   private sessionCount = 0;
 
+  private idleTimer?: NodeJS.Timeout;
+
   constructor(
     readonly identity: LogicalHostConfig,
     home: string,
@@ -108,6 +114,7 @@ export class LogicalHost {
     private readonly worker?: {
       target: WorkerBridgeTarget;
       providers: PaseoAdmission["workerProviders"];
+      terminalUrl?: string;
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -152,6 +159,13 @@ export class LogicalHost {
     );
     if (worker) {
       setMaxListeners(0, this.signal);
+      this.terminalAvailable = worker.terminalUrl !== undefined;
+      this.terminals = createApTerminalManager({
+        url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
+        workerId: identity.scope,
+        target: worker.target,
+        signal: this.signal,
+      });
       this.workerRuntime = createWorkerHostRuntime(
         this,
         worker.target,
@@ -173,6 +187,7 @@ export class LogicalHost {
   }
 
   stopAccepting(): void {
+    clearTimeout(this.idleTimer);
     this.retiring.abort();
   }
 
@@ -181,10 +196,11 @@ export class LogicalHost {
   }
 
   retainSession(): () => void {
+    clearTimeout(this.idleTimer);
     this.sessionCount++;
     return () => {
       this.sessionCount--;
-      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+      this.checkIdle();
     };
   }
 
@@ -192,7 +208,7 @@ export class LogicalHost {
     this.operations.add(operation);
     const release = () => {
       this.operations.delete(operation);
-      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+      this.checkIdle();
     };
     void operation.then(release, release);
     return operation;
@@ -213,6 +229,17 @@ export class LogicalHost {
     return this.track(operation);
   }
 
+  private checkIdle(): void {
+    if (this.sessionCount || this.operations.size || this.signal.aborted) return;
+    if (!this.terminals?.listDirectories().length) {
+      this.onIdle?.();
+      return;
+    }
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.onIdle?.(), 10 * 60_000);
+    this.idleTimer.unref();
+  }
+
   getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
     const runtime = this.workerRuntime;
     if (!runtime) return [];
@@ -227,6 +254,9 @@ export class LogicalHost {
   }
 
   async close(): Promise<void> {
+    await this.terminals?.closeTerminals().catch((err: unknown) => {
+      this.logger.warn({ err }, "Could not close retired Worker terminals");
+    });
     await this.workerRuntime?.close();
     // A response may have detached while its native or durable work was still settling.
     while (this.operations.size) await Promise.allSettled(this.operations);
@@ -321,6 +351,7 @@ export class CentralWorkerHosts {
         }
         prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
         if (sameTarget && !prior.closing) {
+          prior.host.terminalAvailable ||= admission.terminalUrl !== undefined;
           return {
             host: prior.host,
             permissions: admission.permissions,
@@ -348,7 +379,11 @@ export class CentralWorkerHosts {
           { scope, serverId: admission.serverId, hostname: authority },
           this.home,
           this.logger,
-          { target: this.client.bridgeTarget(admission), providers: admission.workerProviders },
+          {
+            target: this.client.bridgeTarget(admission),
+            providers: admission.workerProviders,
+            terminalUrl: admission.terminalUrl,
+          },
           () => this.retire(scope, generation),
           this.workerSends,
         ),

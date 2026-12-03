@@ -79,6 +79,12 @@ Desktop app updates and version-mismatch restarts stop the daemon with "keep ter
 
 On Windows every desktop stop closes terminals. In the desktop app the worker runs as `Paseo.exe` with `ELECTRON_RUN_AS_NODE`, and a surviving one would lock the install folder the NSIS update replaces. Restarts, crashes and npm self-updates keep terminals on Windows too.
 
+## AP Worker hosts
+
+AP admission advertises the private terminal port after an authenticated probe of the current Pod. Central checks the active workspace registry and uses the existing Desktop terminal RPCs and stream frames. The private connection verifies the Worker certificate against the admitted Pod UID and binds the upgrade to that UID and Worker ID.
+
+The first terminal starts the node-pty worker inside the Pod. Its fixed Bash shell runs with a fresh environment, private network and process namespaces, and a mount of the selected workspace. Local terminal profiles and daemon CLI hooks apply to standalone terminals. While the Pod survives, a disconnected Desktop can reattach to the same PTY and replay its retained history.
+
 ## Known limits
 
 - On macOS `ps` has no session id, so a HUP-ignoring child of a shell that had already exited before cleanup started (re-parented to launchd) is not found. Linux reaches it through the session; a program that `exec`s keeps its entry on every OS.

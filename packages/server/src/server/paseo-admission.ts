@@ -32,6 +32,11 @@ const Admission = z.object({
     podUid: z.string().regex(/^[a-z0-9-]+$/),
     tlsServerName: z.string().regex(/^[a-z0-9.-]+$/),
   }),
+  terminalUrl: z
+    .string()
+    .url()
+    .regex(/^https:\/\/[a-z0-9.-]+:4602\/v1\/terminal$/)
+    .optional(),
   workerProviders: WorkerProviders,
   permissions: z.array(DaemonPermissionSchema),
 });
@@ -148,6 +153,11 @@ export class PaseoAdmissionClient {
     }
     const result = Admission.safeParse(output);
     if (!result.success) throw new AdmissionError("invalid_response");
+    if (
+      result.data.terminalUrl &&
+      result.data.terminalUrl !== `https://${result.data.target.tlsServerName}:4602/v1/terminal`
+    )
+      throw new AdmissionError("invalid_response");
     return result.data;
   }
 }

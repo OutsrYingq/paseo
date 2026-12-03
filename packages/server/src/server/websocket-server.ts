@@ -927,7 +927,7 @@ export class VoiceAssistantWebSocketServer {
         workspaceRegistry: logicalHost.workspaces,
         directorySync: logicalHost.directorySync,
         daemonConfigStore: logicalHost.configStore,
-        terminalManager: null,
+        terminalManager: logicalHost.terminals ?? null,
         serverId: logicalHost.identity.serverId,
       };
     }
@@ -2325,6 +2325,17 @@ export class VoiceAssistantWebSocketServer {
         sourceId: session.getHostSourceId(),
         permissions: session.getPermissions(),
         features: {
+          ...(logicalHost.terminalAvailable && session.getPermissions().includes("workspace.write")
+            ? {
+                workspaceTerminals: true,
+                terminalCollection: true,
+                "terminal-restore-modes": true,
+                "terminal-input-mode-replay": true,
+                "terminal-size-ownership": true,
+                "terminal-palette-ownership": true,
+                "terminal-grapheme-widths": true,
+              }
+            : {}),
           ...(logicalHost.getWorkerRuntime()
             ? {
                 creationLifecycle: true,

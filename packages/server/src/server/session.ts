@@ -64,7 +64,10 @@ import type {
   TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import type { TerminalSession } from "../terminal/terminal.js";
-import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import {
+  isTerminalMessage,
+  TerminalSessionController,
+} from "../terminal/terminal-session-controller.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { BinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import {
@@ -1373,6 +1376,7 @@ export class Session {
         this.supportsForSource(CLIENT_CAPS.terminalChunkedReplay, source),
       isPathWithinRoot: (rootPath, candidatePath) => this.isPathWithinRoot(rootPath, candidatePath),
       sessionLogger: this.sessionLogger,
+      requireRegisteredWorkspace: this.logicalHost !== undefined,
       listTerminalWorkspaceRefs: () => this.listActiveWorkspaceRefs(),
       isScriptTerminal: (terminal) =>
         this.scriptRuntimeStore
@@ -2765,6 +2769,19 @@ export class Session {
     return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
   }
 
+  private allowsHostRequest(msg: SessionInboundMessage): boolean {
+    return (
+      !this.logicalHost ||
+      Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) ||
+      (this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type)) ||
+      Boolean(
+        this.logicalHost.terminalAvailable &&
+        isTerminalMessage(msg) &&
+        workerAdmission.getStore()?.hasPermission("workspace.write"),
+      )
+    );
+  }
+
   private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
@@ -2795,11 +2812,7 @@ export class Session {
         }
         return;
       }
-      if (
-        this.logicalHost &&
-        !Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) &&
-        !(this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type))
-      ) {
+      if (!this.allowsHostRequest(msg)) {
         const requestId = sessionRequestId(msg);
         if (requestId) {
           this.emit({
@@ -4120,7 +4133,13 @@ export class Session {
   }
 
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
-    if (this.logicalHost) return;
+    if (
+      this.logicalHost &&
+      (binaryFrame.kind !== "terminal" ||
+        !this.logicalHost.terminalAvailable ||
+        this.logicalHost.signal.aborted)
+    )
+      return;
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
       return;
