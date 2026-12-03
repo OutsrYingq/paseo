@@ -55,8 +55,11 @@ export function createWorkerHostRuntime(
   const agentManager = new AgentManager({
     ...providerSnapshotManager.getAgentManagerProviderState(),
     registry: host.agents,
-    resolveWorkerWorkspaceCwd: async (workspaceId) =>
-      requireWorkerWorkspacePath(workspaceId ? await host.workspaces.get(workspaceId) : null),
+    resolveWorkerWorkspaceCwd: async (workspaceId, purpose) =>
+      requireWorkerWorkspacePath(
+        workspaceId ? await host.workspaces.get(workspaceId) : null,
+        purpose,
+      ),
     paseoToolsEnabled: false,
     logger,
   });

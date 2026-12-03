@@ -22,7 +22,6 @@ import {
   type AgentMode,
   type AgentPermissionRequest,
   type AgentPermissionResponse,
-  type AgentProviderNotice,
   type AgentPersistenceHandle,
   type AgentPromptInput,
   type AgentProvider,
@@ -93,7 +92,13 @@ import {
   ompBackgroundJobKillCommand,
   parseOmpBackgroundWorkStatus,
 } from "./background-work-extension.js";
-import type { OmpRuntime, OmpRuntimeSession, OmpStartSessionInput } from "./runtime.js";
+import {
+  OmpRuntimeTerminationError,
+  sameWorkerOmpFile,
+  type OmpRuntime,
+  type OmpRuntimeSession,
+  type OmpStartSessionInput,
+} from "./runtime.js";
 import { OmpMcpBridge, type OmpBridgedToolIdentity } from "./mcp-bridge.js";
 import type {
   OmpAgentSessionEvent,
@@ -218,18 +223,21 @@ interface StartTurnResult {
   turnId: string;
 }
 
+interface OmpReplacementRuntime {
+  runtimeSession: OmpRuntimeSession;
+  state: OmpSessionState;
+  hostTools?: OmpHostToolRouter;
+  canStopBackgroundJobs: boolean;
+}
+
 interface OmpAgentSessionOptions {
   runtimeSession: OmpRuntimeSession;
   worker?: boolean;
   hostTools?: OmpHostToolRouter;
   restartRuntime: (
-    sessionFile: string | null,
+    handle: { sessionFile: string; sessionId: string } | null,
     modeId: string,
-  ) => Promise<{
-    runtimeSession: OmpRuntimeSession;
-    hostTools?: OmpHostToolRouter;
-    canStopBackgroundJobs: boolean;
-  }>;
+  ) => Promise<OmpReplacementRuntime>;
   config: AgentSessionConfig;
   initialState: OmpSessionState;
   canStopBackgroundJobs: boolean;
@@ -640,6 +648,19 @@ function createRuntime(
   });
 }
 
+async function closeUninstalledOmpRuntime(
+  runtime: OmpRuntimeSession,
+  hostTools: OmpHostToolRouter | undefined,
+): Promise<void> {
+  try {
+    await runtime.close();
+  } catch (error) {
+    throw new OmpRuntimeTerminationError(error);
+  } finally {
+    await hostTools?.close();
+  }
+}
+
 class OmpHistorySession implements AgentSession {
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
@@ -754,6 +775,8 @@ export class OmpAgentSession implements AgentSession {
   private state: OmpSessionState;
   private currentModeId: string | null;
   private runtimeDead = false;
+  private runtimeStopped = false;
+  private runtimeTerminationError: OmpRuntimeTerminationError | null = null;
   private canStopBackgroundJobs: boolean;
   private replacingRuntime: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
@@ -945,6 +968,8 @@ export class OmpAgentSession implements AgentSession {
     streamingBehavior?: "steer" | "followUp";
     announceTurn?: boolean;
   }): Promise<StartTurnResult> {
+    if (this.replacingRuntime) await this.replacingRuntime.catch(() => undefined);
+    if (this.closed) throw new Error("OMP session is closed");
     if (this.activeTurnId) {
       throw new Error("An OMP turn is already active");
     }
@@ -1149,60 +1174,93 @@ export class OmpAgentSession implements AgentSession {
     return this.currentModeId;
   }
 
-  async setMode(modeId: string): Promise<void | AgentProviderNotice> {
+  async setMode(modeId: string): Promise<void> {
     if (!OMP_MODES.some((mode) => mode.id === modeId)) {
       throw new Error(`Invalid OMP mode '${modeId}'`);
     }
+    if (this.replacingRuntime) throw new Error("An OMP runtime replacement is already in progress");
+    if (this.runtimeTerminationError) throw this.runtimeTerminationError;
     if (modeId === this.currentModeId) return;
-    if (this.activeTurnId || this.state.isStreaming || this.state.isCompacting) {
-      return { type: "warning", message: "Change approval mode once the current turn ends" };
-    }
-    await this.replaceRuntime(modeId);
+    await this.replaceRuntime(modeId, { requireIdle: true });
   }
 
-  private async replaceRuntime(modeId: string): Promise<void> {
+  private replacementSessionHandle(): { sessionFile: string; sessionId: string } | null {
+    if (this.config.internal) return null;
+    const { sessionFile, sessionId } = this.state;
+    if (!sessionFile || !sessionId) {
+      throw new Error("Cannot replace OMP without its native session file and ID");
+    }
+    return { sessionFile, sessionId };
+  }
+
+  private async replaceRuntime(
+    modeId: string,
+    { requireIdle = false }: { requireIdle?: boolean } = {},
+  ): Promise<void> {
+    if (this.runtimeTerminationError) throw this.runtimeTerminationError;
+    if (this.closed) throw new Error("OMP session is closed");
     if (this.replacingRuntime) return this.replacingRuntime;
     const replace = async () => {
       const old = this.runtimeSession;
-      const oldHostTools = this.hostTools;
-      const previousSessionId = this.state.sessionId;
-      const restarted = await this.restartRuntime(
-        this.config.internal ? null : (this.state.sessionFile ?? null),
-        modeId,
-      );
-      const next = restarted.runtimeSession;
+      // Runtime events can arrive after canStopRuntime resolves and before this continuation.
+      if (
+        requireIdle &&
+        !this.runtimeStopped &&
+        (!(await this.canStopRuntime()) || this.hasPendingRuntimeWork())
+      ) {
+        throw new Error("Change approval mode once OMP is idle and all approvals are resolved");
+      }
+      if (this.closed) throw new Error("OMP session is closed");
+      const sessionId = this.state.sessionId;
+      const handle = this.replacementSessionHandle();
+
+      this.unsubscribeRuntime?.();
+      this.unsubscribeRuntime = null;
+      this.runtimeDead = true;
+      if (!this.runtimeStopped) {
+        try {
+          await old.close();
+          this.runtimeStopped = true;
+        } catch (error) {
+          this.runtimeTerminationError = new OmpRuntimeTerminationError(error);
+          throw this.runtimeTerminationError;
+        }
+      }
+      await this.hostTools?.close();
+      this.subagentIndex.clear(old);
+      if (this.closed) throw new Error("OMP session is closed");
+
+      let restarted: OmpReplacementRuntime;
       try {
-        if (this.closed) throw new Error("OMP session is closed");
-        const state = await next.getState();
-        if (this.closed) throw new Error("OMP session is closed");
-        this.unsubscribeRuntime?.();
-        // Request ids restart with each OMP process, so results held for the old one cannot
-        // correlate with prompts sent to the new one.
-        this.pendingPromptResults.clear();
-        this.backgroundJobKillRequestIds.clear();
-        this.runtimeSession = next;
-        this.hostTools = restarted.hostTools;
-        this.canStopBackgroundJobs = restarted.canStopBackgroundJobs;
-        this.installState(state);
-        this.currentModeId = modeId;
-        this.config.modeId = modeId;
-        this.runtimeDead = false;
-        this.clearBackgroundWork();
-        this.attachRuntime(next);
-        this.subagentIndex.clear(old);
-        await oldHostTools?.close();
-        await old.close().catch(() => undefined);
-        if (state.sessionId !== previousSessionId) {
-          this.emit({
-            type: "thread_started",
-            provider: this.provider,
-            sessionId: state.sessionId,
-          });
+        restarted = await this.restartRuntime(handle, modeId);
+        if (this.closed) {
+          await closeUninstalledOmpRuntime(restarted.runtimeSession, restarted.hostTools);
+          throw new Error("OMP session is closed");
         }
       } catch (error) {
-        await restarted.hostTools?.close();
-        await next.close().catch(() => undefined);
+        if (error instanceof OmpRuntimeTerminationError) this.runtimeTerminationError = error;
         throw error;
+      }
+
+      // Request ids restart with each process and cannot correlate across runtimes.
+      this.pendingPromptResults.clear();
+      this.backgroundJobKillRequestIds.clear();
+      this.runtimeSession = restarted.runtimeSession;
+      this.hostTools = restarted.hostTools;
+      this.canStopBackgroundJobs = restarted.canStopBackgroundJobs;
+      this.currentModeId = modeId;
+      this.config.modeId = modeId;
+      this.runtimeDead = false;
+      this.runtimeStopped = false;
+      this.clearBackgroundWork();
+      this.installState(restarted.state);
+      this.attachRuntime(restarted.runtimeSession);
+      if (!handle && restarted.state.sessionId !== sessionId) {
+        this.emit({
+          type: "thread_started",
+          provider: this.provider,
+          sessionId: restarted.state.sessionId,
+        });
       }
     };
     this.replacingRuntime = replace().finally(() => {
@@ -1377,18 +1435,25 @@ export class OmpAgentSession implements AgentSession {
     this.activeToolCalls.clear();
   }
 
-  async canStopRuntime(): Promise<boolean> {
-    if (
+  private hasPendingRuntimeWork(): boolean {
+    return (
       this.closed ||
-      this.activeTurnId ||
-      this.activeToolCalls.size ||
-      this.pendingExtensionUiRequests.size ||
-      this.pendingClientMessages.length ||
-      this.pendingNoTurnOutputs.length ||
-      this.pendingNoTurnCompletionAbort
-    )
-      return false;
-    return isOmpSessionSettled(await this.runtimeSession.getState());
+      this.activeTurnId !== null ||
+      this.activeToolCalls.size > 0 ||
+      this.pendingExtensionUiRequests.size > 0 ||
+      this.pendingClientMessages.length > 0 ||
+      this.pendingNoTurnOutputs.length > 0 ||
+      this.pendingNoTurnCompletionAbort !== null ||
+      this.manualCompactionRunning
+    );
+  }
+
+  async canStopRuntime(): Promise<boolean> {
+    if (this.hasPendingRuntimeWork()) return false;
+    if (this.runtimeTerminationError) throw this.runtimeTerminationError;
+    if (this.runtimeStopped) return true;
+    const state = await this.runtimeSession.getState();
+    return !this.hasPendingRuntimeWork() && isOmpSessionSettled(state);
   }
 
   close(): Promise<void> {
@@ -1398,13 +1463,15 @@ export class OmpAgentSession implements AgentSession {
 
   private async closeRuntime(): Promise<void> {
     this.closed = true;
+    await this.replacingRuntime?.catch(() => undefined);
     this.unsubscribeRuntime?.();
     this.usagePoller.close();
     this.cancelNoTurnPromptCompletion();
     this.clearPendingExtensionUiRequests();
     this.clearBackgroundWork();
     try {
-      await this.runtimeSession.close();
+      if (this.runtimeTerminationError) throw this.runtimeTerminationError;
+      if (!this.runtimeStopped) await this.runtimeSession.close();
     } finally {
       await this.hostTools?.close();
       this.clearOmpSessionState();
@@ -2599,7 +2666,9 @@ export class OmpAgentSession implements AgentSession {
   }
 
   private async refreshState(): Promise<void> {
-    this.installState(await this.runtimeSession.getState());
+    const runtime = this.runtimeSession;
+    const state = await runtime.getState();
+    if (runtime === this.runtimeSession && !this.runtimeDead) this.installState(state);
   }
 
   // The runtime owns Fast: whatever it reports is what the session now runs with, so every state
@@ -2888,7 +2957,7 @@ export class OmpAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launchContext?: AgentLaunchContext,
   ): OmpAgentSessionOptions["restartRuntime"] {
-    return async (sessionFile, modeId) => {
+    return async (handle, modeId) => {
       const launchMode = this.resolveLaunchMode(modeId, config.providerOptions);
       const next = await this.resolveRuntime(config.providerOptions).startSession({
         ...startInput,
@@ -2897,23 +2966,28 @@ export class OmpAgentClient implements AgentClient {
         modeId: launchMode.modeId,
         extraArgs: launchMode.extraArgs,
         modelRoles: launchMode.modelRoles,
-        ...(!startInput.noSession && sessionFile ? { session: sessionFile } : {}),
+        session: handle?.sessionFile,
       });
       let hostTools: OmpHostToolRouter | undefined;
       try {
+        const canStopBackgroundJobs = await supportsOmpBackgroundJobKill(next, this.logger);
+        const state = await next.getState();
+        const sameFile = this.launchWorker
+          ? sameWorkerOmpFile(state.sessionFile, handle?.sessionFile)
+          : state.sessionFile === handle?.sessionFile;
+        if (handle && (!sameFile || state.sessionId !== handle.sessionId)) {
+          throw new Error("OMP reopened a different native session");
+        }
         hostTools = await this.configureNativePaseoTools(
           next,
           launchContext?.paseoTools,
           config,
           startInput,
         );
-        const state = await next.getState();
-        await this.restoreFastMode(next, config, state);
-        const canStopBackgroundJobs = await supportsOmpBackgroundJobKill(next, this.logger);
-        return { runtimeSession: next, hostTools, canStopBackgroundJobs };
+        const restoredState = await this.restoreFastMode(next, config, state);
+        return { runtimeSession: next, hostTools, canStopBackgroundJobs, state: restoredState };
       } catch (error) {
-        await hostTools?.close();
-        await next.close().catch(() => undefined);
+        await closeUninstalledOmpRuntime(next, hostTools);
         throw error;
       }
     };

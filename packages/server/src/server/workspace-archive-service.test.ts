@@ -14,12 +14,14 @@ import {
 } from "../utils/worktree-metadata.js";
 import { archiveCommand } from "./worktree/commands.js";
 import { createWorktree, listPaseoWorktrees, type WorktreeConfig } from "../utils/worktree.js";
-import type { ManagedAgent } from "./agent/agent-manager.js";
-import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
+import { AgentManager, type ManagedAgent } from "./agent/agent-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import {
   archiveByScope,
+  archiveWorkspaceContents,
   unarchiveWorkspaceAgents,
   type ActiveWorkspaceRef,
   type ArchiveDependencies,
@@ -1636,6 +1638,64 @@ test("uses the operation timestamp for live agents, snapshots, and the workspace
   expect(stamps).toHaveLength(3);
   expect(typeof stamps[0]).toBe("string");
   expect(new Set(stamps).size).toBe(1);
+});
+
+test("strict Worker teardown reports a failed close and restores only agents with its stamp", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "worker-workspace-archive-"));
+  cleanupPaths.push(root);
+  const logger = pino({ level: "silent" });
+  const agentStorage = new AgentStorage(path.join(root, "agents"), logger);
+  const agentManager = new AgentManager({
+    clients: createTestAgentClients(),
+    registry: agentStorage,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/shared",
+    logger,
+  });
+  const config = { provider: "codex", cwd: "/workspace/shared" } as const;
+  const workspaceId = "target";
+  const stamp = "2026-11-09T10:00:00.000Z";
+  const earlier = "2026-11-09T09:59:59.000Z";
+  const good = await agentManager.createAgent(config, undefined, { workspaceId });
+  const bad = await agentManager.createAgent(config, undefined, { workspaceId });
+  const closed = await agentManager.createAgent(config, undefined, { workspaceId });
+  const sibling = await agentManager.createAgent(config, undefined, { workspaceId: "sibling" });
+  await agentManager.archiveAgent(closed.id, earlier);
+
+  try {
+    vi.spyOn(bad.session!, "close").mockRejectedValueOnce(new Error("native close failed"));
+    await expect(
+      archiveWorkspaceContents(
+        { agentStorage, agentManager, killTerminalsForWorkspace: async () => {} },
+        workspaceId,
+        stamp,
+        { strict: true },
+      ),
+    ).rejects.toThrow("Workspace teardown failed");
+    expect((await agentStorage.get(good.id))?.archivedAt).toBe(stamp);
+    expect((await agentStorage.get(bad.id))?.archivedAt ?? null).toBeNull();
+    expect(agentManager.getAgent(bad.id)?.session).toBe(bad.session);
+    expect(agentManager.getAgent(sibling.id)?.session).toBe(sibling.session);
+    expect((await agentStorage.get(sibling.id))?.archivedAt ?? null).toBeNull();
+
+    expect(await agentManager.unarchiveSnapshot(good.id, { expectedArchivedAt: earlier })).toBe(
+      false,
+    );
+    await unarchiveWorkspaceAgents({
+      workspaceId,
+      archivedAt: stamp,
+      allowLegacyFallback: false,
+      strict: true,
+      agentStorage,
+      unarchiveAgent: (id, archivedAt) =>
+        agentManager.unarchiveSnapshot(id, { expectedArchivedAt: archivedAt }),
+    });
+    expect((await agentStorage.get(good.id))?.archivedAt).toBeNull();
+    expect((await agentStorage.get(closed.id))?.archivedAt).toBe(earlier);
+  } finally {
+    await Promise.all(agentManager.listAgents().map((agent) => agentManager.closeAgent(agent.id)));
+    await agentManager.flush();
+    await agentStorage.flush();
+  }
 });
 
 test.each([

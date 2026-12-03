@@ -96,6 +96,7 @@ async function registerWorkspace(client: DaemonClient) {
     source: { kind: "directory", projectId: project.projectId, path: project.projectRootPath },
   });
   expect(created.workspace?.id).toBe(workspaceId);
+  return project;
 }
 
 function connect(port: number, scope: string, password: string) {
@@ -172,7 +173,7 @@ test.runIf(candidateImage)(
       expect(aInfo?.serverId).toBe(entryA.serverId);
       expect(bInfo?.serverId).toBe(entryB.serverId);
       expect(aInfo?.sourceId).not.toBe(bInfo?.sourceId);
-      await registerWorkspace(a);
+      const projectA = await registerWorkspace(a);
 
       // Provider discovery must work before any project, workspace, or agent exists on B.
       await b.refreshProvidersSnapshot({ cwd: "/workspace", providers: ["codex"] });
@@ -308,6 +309,33 @@ test.runIf(candidateImage)(
         serverId: bInfo!.serverId,
         sourceId: bInfo!.sourceId,
       });
+
+      const sibling = await a.createWorkspace({
+        source: {
+          kind: "directory",
+          projectId: projectA.projectId,
+          path: projectA.projectRootPath,
+        },
+        title: "Archive undo",
+      });
+      if (!sibling.workspace)
+        throw new Error(sibling.error ?? "Could not create sibling workspace");
+      const siblingId = sibling.workspace.id;
+      expect(siblingId).not.toBe(workspaceId);
+      expect(await a.archiveWorkspace(siblingId)).toMatchObject({
+        archivedAt: expect.any(String),
+        error: null,
+      });
+      expect((await a.fetchWorkspaces()).entries.map(({ id }) => id)).toEqual([workspaceId]);
+      expect(await a.inspectWorkspaceRecovery(siblingId)).toMatchObject({
+        kind: "recoverable",
+        action: "unarchive",
+      });
+      await a.undoWorkspaceArchive(siblingId);
+      expect((await a.fetchWorkspaces()).entries.map(({ id }) => id).sort()).toEqual(
+        [workspaceId, siblingId].sort(),
+      );
+      expect(await readFile(join(volumeA, "witness.bin"))).toEqual(Buffer.from(binary));
     } finally {
       await Promise.allSettled(clients.map((client) => client.close()));
       await daemon?.close();

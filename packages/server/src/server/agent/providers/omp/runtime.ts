@@ -15,6 +15,16 @@ import type {
 } from "./rpc-types.js";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
 
+// resident-start links both native homes to the state volume. The bridge launches
+// the resolved path, while a newly created OMP session reports its home path.
+export function sameWorkerOmpFile(left?: string | null, right?: string | null): boolean {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const home =
+    /^\/(?:run\/omp-data\/omp|root\/\.omp\/agent)\/(?=(?:sessions|custom-session-files)\/)/;
+  return left.replace(home, "/var/lib/omp-state/") === right.replace(home, "/var/lib/omp-state/");
+}
+
 export interface OmpRuntimeLaunch {
   cwd: string;
   argv: string[];
@@ -90,6 +100,12 @@ export interface OmpRuntimeSession {
 
 export interface OmpRuntime {
   startSession(input: OmpStartSessionInput): Promise<OmpRuntimeSession>;
+}
+
+export class OmpRuntimeTerminationError extends Error {
+  constructor(cause: unknown) {
+    super("Could not confirm that the OMP runtime stopped", { cause });
+  }
 }
 
 export function buildOmpLaunch(input: {

@@ -36,7 +36,7 @@ export type AgentLoaderManager = Pick<
   | "hydrateTimelineFromProvider"
   | "resumeAgentFromPersistence"
 > &
-  Partial<Pick<AgentManager, "waitForAgentClose">>;
+  Partial<Pick<AgentManager, "waitForAgentClose" | "loadWorkerAgentSession">>;
 
 export interface EnsureAgentLoadedDeps {
   agentManager: AgentLoaderManager;
@@ -55,6 +55,9 @@ export async function ensureUnarchivedAgentLoaded(
     agentManager: AgentLoaderManager & Pick<AgentManager, "closeAgent">;
   },
 ): Promise<ManagedAgent> {
+  if (deps.requirePersistence)
+    return ensureAgentLoaded(agentId, { ...deps, purpose: "interactive" });
+
   const record = await deps.agentStorage.get(agentId);
   if (record?.archivedAt) {
     throw new Error(`Agent is archived: ${agentId}`);
@@ -76,6 +79,10 @@ export async function ensureAgentLoaded(
   agentId: string,
   deps: EnsureAgentLoadedDeps,
 ): Promise<ManagedAgent> {
+  if (deps.requirePersistence) {
+    if (!deps.agentManager.loadWorkerAgentSession) throw new AgentNotFoundError(agentId);
+    return deps.agentManager.loadWorkerAgentSession(agentId, deps);
+  }
   let pendingAgentInitializations = pendingInitializationsByManager.get(deps.agentManager);
   if (!pendingAgentInitializations) {
     pendingAgentInitializations = new Map();
@@ -144,7 +151,7 @@ export async function ensureAgentLoaded(
           : undefined,
       );
       deps.logger.info({ agentId, provider: record.provider }, "Agent resumed from persistence");
-    } else if (deps.requirePersistence || deps.resumeOverrides) {
+    } else if (deps.resumeOverrides) {
       throw new Error(`Agent ${agentId} has no saved native session`);
     } else {
       // No provider handle to resume: this starts the agent's first session rather than

@@ -58,6 +58,7 @@ export type JsonlRpcProcessOptions = {
   logger: Logger;
   diagnosticName?: string;
   defaultRequestTimeoutMs?: number;
+  requireConfirmedExit?: boolean;
 } & (
   | { launch: JsonlRpcLaunch; spawn?: (launch: JsonlRpcLaunch) => ChildProcessWithoutNullStreams }
   | { worker: WorkerBridgeProcess }
@@ -249,7 +250,7 @@ export class JsonlRpcProcess {
     if ("worker" in this.options) {
       this.closing = this.closeWorker(error);
     } else {
-      if (this.disposed) return;
+      if (this.exited || (this.disposed && !this.options.requireConfirmedExit)) return;
       this.failAll(error);
       this.closing = this.terminate();
     }
@@ -283,6 +284,9 @@ export class JsonlRpcProcess {
       },
     });
     if (result === "kill-timeout") {
+      if (this.options.requireConfirmedExit) {
+        throw new Error(`${this.diagnosticName} process did not report exit after SIGKILL`);
+      }
       this.options.logger.warn(
         { timeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS },
         `${this.diagnosticName} process did not report exit after SIGKILL`,

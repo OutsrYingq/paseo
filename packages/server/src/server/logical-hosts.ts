@@ -20,6 +20,7 @@ import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
+import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
@@ -30,6 +31,7 @@ export class LogicalHost {
   readonly projects: FileBackedProjectRegistry;
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
+  readonly workspaceOrganization?: WorkerWorkspaceOrganization;
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
   private readonly workerRuntime?: WorkerHostRuntime;
   private readonly retiring = new AbortController();
@@ -90,6 +92,13 @@ export class LogicalHost {
         worker.providers,
         this.logger,
       );
+      this.workspaceOrganization = new WorkerWorkspaceOrganization({
+        projects: this.projects,
+        workspaces: this.workspaces,
+        agentStorage: this.agents,
+        agentManager: this.workerRuntime.agentManager,
+        sessionLogger: this.logger,
+      });
     }
   }
 

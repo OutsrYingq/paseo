@@ -17,6 +17,7 @@ import {
 import { establishOmpProtocol } from "./protocol-session.js";
 import {
   buildOmpLaunch,
+  OmpRuntimeTerminationError,
   type OmpRuntime,
   type OmpRuntimeLaunch,
   type OmpRuntimeSession,
@@ -110,7 +111,7 @@ export class OmpCliRuntime implements OmpRuntime {
       try {
         await process.close(startupError);
       } catch (failure) {
-        if (failure !== startupError) throw failure;
+        throw new OmpRuntimeTerminationError(failure);
       } finally {
         await backgroundWorkExtension?.cleanup();
       }
@@ -182,6 +183,7 @@ export class OmpCliRuntime implements OmpRuntime {
       logger: this.options.logger,
       diagnosticName: "OMP RPC",
       defaultRequestTimeoutMs: this.options.requestTimeoutMs,
+      requireConfirmedExit: true,
       ...(spawn ? { spawn: () => spawn(launch) } : {}),
     });
     return { env, process };

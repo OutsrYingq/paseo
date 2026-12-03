@@ -168,6 +168,98 @@ test("explicit resume overrides cannot join an opening session or change a live 
   }
 });
 
+test("Worker history survives archive and failed restore, then reopens the same native session", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-restore-"));
+  const logger = createTestLogger();
+  const agentStorage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClients().codex!;
+  let failResume = false;
+  const historyRead = Promise.withResolvers<void>();
+  const releaseHistory = Promise.withResolvers<void>();
+  const agentManager = new AgentManager({
+    registry: agentStorage,
+    logger,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/registered",
+    clients: {
+      codex: {
+        provider: base.provider,
+        capabilities: base.capabilities,
+        createSession: base.createSession.bind(base),
+        fetchCatalog: base.fetchCatalog.bind(base),
+        isAvailable: base.isAvailable.bind(base),
+        async resumeSession(handle, config, context, options) {
+          if (failResume) throw new Error("native resume failed");
+          const session = await base.resumeSession(handle, config, context);
+          if (options?.purpose === "history") {
+            session.streamHistory = async function* () {
+              historyRead.resolve();
+              await releaseHistory.promise;
+              yield {
+                type: "timeline",
+                provider: "codex",
+                item: { type: "assistant_message", text: "earlier answer" },
+              };
+            };
+          }
+          return session;
+        },
+      },
+    },
+  });
+  const id = "00000000-0000-4000-8000-000000000405";
+  const deps = { agentManager, agentStorage, logger, requirePersistence: true };
+  const archivedAt = "2026-11-09T10:00:00.000Z";
+
+  try {
+    const created = await agentManager.createAgent({ provider: "codex", cwd: root }, id, {
+      workspaceId: "workspace-a",
+    });
+    await agentManager.closeAgent(id);
+    const archiving = agentManager.archiveSnapshot(id, archivedAt);
+    const protectedRefresh = agentManager.refreshWorkerAgentSession(id, () => false);
+    await expect(protectedRefresh).rejects.toThrow("not an eligible persisted");
+    await archiving;
+    expect((await agentStorage.get(id))?.archivedAt).toBe(archivedAt);
+
+    const reading = ensureAgentLoaded(id, { ...deps, purpose: "history" });
+    await Promise.race([historyRead.promise, reading]);
+    const configure = ensureAgentLoaded(id, { ...deps, purpose: "interactive" });
+    const rejected = expect(configure).rejects.toThrow("Agent is archived");
+    releaseHistory.resolve();
+    expect((await reading).persistence?.sessionId).toBe(created.persistence?.sessionId);
+    await rejected;
+    expect(agentManager.getTimeline(id)).toContainEqual({
+      type: "assistant_message",
+      text: "earlier answer",
+    });
+    expect((await agentStorage.get(id))?.archivedAt).toBe(archivedAt);
+
+    failResume = true;
+    await expect(agentManager.refreshWorkerAgentSession(id, () => false, true)).rejects.toThrow(
+      "native resume failed",
+    );
+    expect((await agentStorage.get(id))?.archivedAt).toBe(archivedAt);
+
+    failResume = false;
+    const restored = await agentManager.refreshWorkerAgentSession(id, () => false, true);
+    expect(restored.persistence?.sessionId).toBe(created.persistence?.sessionId);
+    expect((await agentStorage.get(id))?.archivedAt).toBeNull();
+    expect(agentManager.getTimeline(id)).toContainEqual({
+      type: "assistant_message",
+      text: "earlier answer",
+    });
+    await expect(agentManager.refreshWorkerAgentSession(id, () => true, true)).rejects.toThrow(
+      "busy or has pending work",
+    );
+  } finally {
+    releaseHistory.resolve();
+    await agentManager.closeAgent(id);
+    await agentManager.flush();
+    await agentStorage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("resuming a stored agent keeps its unread flag and its last-activity time", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agent-loading-resume-"));
   const logger = createTestLogger();
