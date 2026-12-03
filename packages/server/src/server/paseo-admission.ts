@@ -11,8 +11,8 @@ import type { LogicalHost } from "./logical-hosts.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 
 const REQUEST_TIMEOUT_MS = 8_000;
-const MAX_RESPONSE_BYTES = 8192;
-const WorkerProvider = z.enum(["codex", "omp"]);
+const MAX_RESPONSE_BYTES = 32 * 1024;
+const WorkerProvider = z.enum(["ap-omp", "codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
   .min(1)
@@ -20,6 +20,17 @@ const WorkerProviders = z
   .refine((providers) => providers.length === new Set(providers).size)
   .transform((providers) => providers.sort())
   .readonly();
+
+const CustomOmpDefinitionSchema = z.object({
+  configId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+  revision: z.number().int().positive(),
+  name: z.string().min(1).max(100),
+  model: z
+    .string()
+    .regex(/^[^/\s]+\/\S+$/)
+    .max(160),
+});
+export type CustomOmpDefinition = z.infer<typeof CustomOmpDefinitionSchema>;
 
 const Admission = z.object({
   workerId: z.string().regex(/^ctr-[a-f0-9]{12}$/),
@@ -38,6 +49,7 @@ const Admission = z.object({
     .regex(/^https:\/\/[a-z0-9.-]+:4602\/v1\/terminal$/)
     .optional(),
   workerProviders: WorkerProviders,
+  customOmpAgents: z.array(CustomOmpDefinitionSchema).max(16).optional(),
   permissions: z.array(DaemonPermissionSchema),
 });
 
@@ -123,7 +135,11 @@ export class PaseoAdmissionClient {
         secureContext: this.secureContext,
         rejectUnauthorized: true,
         signal,
-        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          "ap-paseo-capabilities": "custom-omp/1",
+        },
       };
       const url = new URL("/internal/paseo/v1/remote-admit", this.origin);
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
@@ -163,7 +179,10 @@ export class PaseoAdmissionClient {
 }
 
 export function sameWorkerTarget(
-  a: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">,
+  a: Pick<
+    PaseoAdmission,
+    "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents"
+  >,
   b: PaseoAdmission,
 ): boolean {
   return (
@@ -172,6 +191,7 @@ export function sameWorkerTarget(
     a.target.podUid === b.target.podUid &&
     a.target.url === b.target.url &&
     a.target.tlsServerName === b.target.tlsServerName &&
+    JSON.stringify(a.customOmpAgents) === JSON.stringify(b.customOmpAgents) &&
     a.workerProviders.length === b.workerProviders.length &&
     a.workerProviders.every((provider, index) => provider === b.workerProviders[index])
   );

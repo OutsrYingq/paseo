@@ -15,6 +15,7 @@ import { MessageReceipts } from "./message-receipts/index.js";
 import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
+import { createWorkerCustomOmp } from "./worker-custom-omp.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
 
 export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
@@ -24,6 +25,7 @@ export function createWorkerHostRuntime(
   target: WorkerBridgeTarget,
   installedProviders: PaseoAdmission["workerProviders"],
   logger: Logger,
+  customOmpAgents?: PaseoAdmission["customOmpAgents"],
 ) {
   const processes = new Set<WorkerBridgeProcess>();
   const browserGrants = new WorkerBrowserGrants(host);
@@ -43,6 +45,10 @@ export function createWorkerHostRuntime(
   const providerSnapshotManager = new ProviderSnapshotManager({
     logger,
     workerProvidersOnly: true,
+    workerRegistrations:
+      installedProviders.includes("ap-omp") && customOmpAgents?.length
+        ? [createWorkerCustomOmp(customOmpAgents, launch)]
+        : [],
     providerOverrides: host.configStore.get().providers,
     extraClients: {
       ...(installedProviders.includes("codex") && {

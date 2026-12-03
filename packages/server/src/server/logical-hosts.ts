@@ -115,6 +115,7 @@ export class LogicalHost {
       target: WorkerBridgeTarget;
       providers: PaseoAdmission["workerProviders"];
       terminalUrl?: string;
+      customOmpAgents?: PaseoAdmission["customOmpAgents"];
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -171,6 +172,7 @@ export class LogicalHost {
         worker.target,
         worker.providers,
         this.logger,
+        worker.customOmpAgents,
       );
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
         projects: this.projects,
@@ -320,7 +322,10 @@ export class LogicalHost {
 interface WorkerGeneration {
   host: LogicalHost;
   latestAdmission: number;
-  target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
+  target: Pick<
+    PaseoAdmission,
+    "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents"
+  >;
   closing?: Promise<void>;
 }
 
@@ -374,6 +379,7 @@ export class CentralWorkerHosts {
           serverId: admission.serverId,
           target: admission.target,
           workerProviders: admission.workerProviders,
+          customOmpAgents: admission.customOmpAgents,
         },
         host: new LogicalHost(
           { scope, serverId: admission.serverId, hostname: authority },
@@ -383,6 +389,7 @@ export class CentralWorkerHosts {
             target: this.client.bridgeTarget(admission),
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
+            customOmpAgents: admission.customOmpAgents,
           },
           () => this.retire(scope, generation),
           this.workerSends,
