@@ -185,6 +185,35 @@ export class AgentManagerShuttingDownError extends Error {
 /** A Worker refresh refused before touching the native session. */
 export class WorkerRefreshRejectedError extends Error {}
 
+export class WorkerRefreshScopeChangedError extends WorkerRefreshRejectedError {}
+
+export interface WorkerRefreshScope {
+  provider: "codex" | "omp";
+  workspaceId: string;
+  cwd: string;
+}
+
+function assertWorkerRefreshScope(
+  agentId: string,
+  actual: {
+    provider: string;
+    workspaceId?: string | null;
+    cwd: string;
+    labels: Readonly<Record<string, string>>;
+  },
+  expected: WorkerRefreshScope | undefined,
+): void {
+  if (
+    expected &&
+    (actual.provider !== expected.provider ||
+      actual.workspaceId !== expected.workspaceId ||
+      actual.cwd !== expected.cwd ||
+      Object.hasOwn(actual.labels, PARENT_AGENT_ID_LABEL))
+  ) {
+    throw new WorkerRefreshScopeChangedError(`Worker refresh target changed: ${agentId}`);
+  }
+}
+
 /** A persisted Worker session is stopped and will load configuration when reopened. */
 export class WorkerRefreshNextStartError extends Error {}
 
@@ -1613,6 +1642,7 @@ export class AgentManager {
     if (client.listControls) {
       return await client.listControls(normalizedConfig);
     }
+    if (this.resolveWorkerWorkspaceCwd) return { controls: [], options };
 
     const session = await client.createSession(normalizedConfig);
     try {
@@ -2360,6 +2390,7 @@ export class AgentManager {
     agentId: string,
     hasPendingDelivery: () => boolean,
     restoreArchived = false,
+    expected?: WorkerRefreshScope,
   ): Promise<ManagedAgent> {
     const requestedSession = this.agents.get(agentId)?.session;
     const ineligible = () =>
@@ -2378,7 +2409,7 @@ export class AgentManager {
         }
         const existing = this.agents.get(agentId);
         if (!existing && !requestedSession) {
-          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery);
+          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery, expected);
         }
         const handle = existing && getWorkerResumeHandle(existing.provider, existing.persistence);
         if (
@@ -2390,6 +2421,7 @@ export class AgentManager {
         ) {
           throw ineligible();
         }
+        assertWorkerRefreshScope(agentId, existing, expected);
 
         const assertIdle = () => {
           if (
@@ -2403,7 +2435,7 @@ export class AgentManager {
           }
         };
         assertIdle();
-        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle);
+        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle, expected);
 
         assertIdle();
         this.refreshingWorkerRuntimes.add(agentId);
@@ -2431,6 +2463,7 @@ export class AgentManager {
   private async checkStoppedWorkerRefresh(
     agentId: string,
     hasPendingDelivery: () => boolean,
+    expected: WorkerRefreshScope | undefined,
   ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
     const saved = record && getWorkerResumeHandle(record.provider, record.persistence);
@@ -2446,7 +2479,7 @@ export class AgentManager {
     }
     if (hasPendingDelivery())
       throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
-    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved);
+    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved, expected);
     throw new WorkerRefreshNextStartError(
       `Agent is stopped and will load configuration on next start: ${agentId}`,
     );
@@ -2456,6 +2489,7 @@ export class AgentManager {
     agentId: string,
     workspaceId: string,
     handle: AgentPersistenceHandle,
+    expected: WorkerRefreshScope | undefined,
   ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
     if (
@@ -2470,6 +2504,7 @@ export class AgentManager {
         `Agent is not registered and unarchived on this Worker Host: ${agentId}`,
       );
     }
+    assertWorkerRefreshScope(agentId, record, expected);
   }
 
   private reloadAgentSessionInternal(
@@ -4416,6 +4451,9 @@ export class AgentManager {
 
     const result = agent.session.steerActiveTurn
       ? await this.runSteerAdmission(agent, expectedTurnId, async () => {
+          if (workerAdmission.getStore() && promptStart?.admit?.() === false) {
+            throw new Error("Queued agent message was withdrawn");
+          }
           const admission = await agent.session.steerActiveTurn!(prompt, {
             ...toProviderSteerOptions(options),
             expectedTurnId,
@@ -5014,6 +5052,34 @@ export class AgentManager {
       return (await this.durableTimelineStore?.getLastAssistantMessage(agentId)) ?? null;
     }
     return await this.getLastAssistantMessageFromStores(agentId);
+  }
+
+  readWorkerAssistantResult(
+    record: StoredAgentRecord,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    return this.runLifecycleMutation(record.id, async () => {
+      const current = await this.readWorkerAgentRecord(record.id);
+      if (
+        current.archivedAt ||
+        current.workspaceId !== record.workspaceId ||
+        current.cwd !== record.cwd ||
+        current.provider !== record.provider ||
+        getParentAgentIdFromLabels(current.labels) !== getParentAgentIdFromLabels(record.labels)
+      ) {
+        throw new Error("Worker child changed before its result could be read");
+      }
+      if (this.agents.has(record.id)) return this.getLastAssistantMessage(record.id);
+      if (!current.persistence) return null;
+      const handle = this.requireWorkerResumeHandle(current);
+      const cwd = await this.resolveWorkerWorkspaceCwd!(current.workspaceId);
+      if (cwd !== record.cwd) throw new Error("Worker child workspace changed");
+      signal?.throwIfAborted();
+      const client = this.requireClient(current.provider);
+      if (!client.readWorkerAssistantResult)
+        throw new Error("Worker result reading is unavailable");
+      return client.readWorkerAssistantResult(handle, { agentId: current.id, cwd, signal });
+    });
   }
 
   private getLastAssistantMessageFromTimeline(
@@ -7336,6 +7402,7 @@ export class AgentManager {
     const useNativeTools =
       this.paseoToolsEnabled &&
       isPaseoToolPolicyEnabled(paseoToolPolicy) &&
+      this.allowsNativeToolsForOpening(opening) &&
       client.capabilities.supportsNativePaseoTools;
     if (
       this.paseoToolCatalogFactory &&
@@ -7349,6 +7416,19 @@ export class AgentManager {
       if (useNativeTools) context.paseoTools = catalog;
     }
     return context;
+  }
+
+  private allowsNativeToolsForOpening(opening?: {
+    purpose: PluginSessionOpenRequest["purpose"];
+    workspaceId?: string | null;
+    labels?: Record<string, string>;
+  }): boolean {
+    if (!this.resolveWorkerWorkspaceCwd) return true;
+    return Boolean(
+      opening?.purpose === "interactive" &&
+      opening.workspaceId &&
+      !getParentAgentIdFromLabels(opening.labels),
+    );
   }
 
   private resolveProviderLaunchConfig(

@@ -3,7 +3,7 @@ import {
   DaemonClient as PublicDaemonClient,
   type WebSocketLike,
 } from "@getpaseo/client/internal/daemon-client";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
@@ -226,6 +226,135 @@ test("an unattached Worker generation retires after its last accepted operation 
   } finally {
     work.resolve();
     await hosts.close();
+    await cp.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a projected Custom OMP catalog update keeps the admitted Host and its active work", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-catalog-"));
+  const cp = await createPaseoAdmissionFixture(root);
+  const hosts = new CentralWorkerHosts(
+    await PaseoAdmissionClient.create(cp.config),
+    root,
+    pino({ level: "silent" }),
+  );
+  const turn = Promise.withResolvers<void>();
+  const signal = new AbortController().signal;
+  const worker = {
+    workerId: "ctr-00000000000a",
+    serverId: "srv_00000000000a",
+    password: randomUUID(),
+    target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
+  };
+  const v1 = { configId: "review", revision: 1, name: "Review", model: "worker/model" };
+  const v2 = { ...v1, revision: 2 };
+  try {
+    cp.workers.set("a.test", { ...worker, workerProviders: ["omp"] });
+    const first = await hosts.admit("a.test", worker.password, signal);
+    first.host.track(turn.promise);
+    cp.workers.set("a.test", {
+      ...worker,
+      workerProviders: ["ap-omp", "omp"],
+      customOmpAgents: [v1],
+    });
+    const second = await hosts.admit("a.test", worker.password, signal);
+    expect(second.host).toBe(first.host);
+    const manager = second.host.getWorkerRuntime()?.providerSnapshotManager;
+    if (!manager) throw new Error("missing Worker runtime");
+    const models = async () =>
+      (await manager.listModels({ provider: "ap-omp", cwd: "/workspace/review", wait: true })).map(
+        ({ id }) => id,
+      );
+    expect(await models()).toEqual(["review@1"]);
+
+    cp.workers.set("a.test", {
+      ...worker,
+      workerProviders: ["ap-omp", "omp"],
+      customOmpAgents: [v1, v2],
+    });
+    const third = await hosts.admit("a.test", worker.password, signal);
+    expect(third.host).toBe(first.host);
+    expect(first.host.signal.aborted).toBe(false);
+    await expect.poll(models).toEqual(["review@1", "review@2"]);
+    turn.resolve();
+    await turn.promise;
+    first.release();
+    second.release();
+    third.release();
+  } finally {
+    turn.resolve();
+    await hosts.close();
+    await cp.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Central reclaims held queue budget only for permanently purged Worker identities", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-purge-"));
+  const cp = await createPaseoAdmissionFixture(root);
+  const client = await PaseoAdmissionClient.create(cp.config);
+  const purgeRead = vi.spyOn(client, "purgedWorkers");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const hosts = new CentralWorkerHosts(client, root, pino({ level: "silent" }));
+  const signal = new AbortController().signal;
+  const worker = {
+    workerId: "ctr-00000000000a",
+    serverId: "srv_00000000000a",
+    password: randomUUID(),
+    workerProviders: ["codex"] as const,
+    target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
+  };
+  const other = { ...worker, workerId: "ctr-00000000000b", serverId: "srv_00000000000b" };
+  const binding = {
+    workspaceId: "work",
+    cwd: "/workspace/work",
+    workspaceCreatedAt: "1",
+    agentCreatedAt: "1",
+  };
+  try {
+    cp.workers.set("a.test", worker);
+    cp.workers.set("b.test", other);
+    const first = await hosts.admit("a.test", worker.password, signal);
+    const second = await hosts.admit("b.test", other.password, signal);
+    const queue = first.host.workerSends;
+    const key = first.host.workerSendKey("agent");
+    const otherKey = second.host.workerSendKey("agent");
+    for (let i = 0; i < 1023; i++) {
+      queue.reserve(key, binding, {
+        recipientId: "agent",
+        messageId: `${i}`,
+        prompt: "held",
+      }).state = "held";
+    }
+    const otherEntry = queue.reserve(otherKey, binding, {
+      recipientId: "agent",
+      messageId: "0",
+      prompt: "unrelated",
+    });
+    otherEntry.state = "held";
+    const canReserve = () =>
+      queue.reserve(otherKey, binding, { recipientId: "agent", messageId: "next", prompt: "next" });
+    first.release();
+    cp.workers.set("a.test", { ...worker, released: true });
+    vi.advanceTimersByTime(60_000);
+    await expect(purgeRead.mock.results[0]?.value).resolves.toEqual(new Set());
+    expect(canReserve).toThrow("queue is full");
+    cp.workers.set("a.test", { ...worker, target: { ...worker.target, podUid: "a-woken" } });
+    const woken = await hosts.admit("a.test", worker.password, signal);
+    expect(woken.host.workerSends.get(key)?.size).toBe(1023);
+    woken.release();
+
+    cp.workers.delete("a.test");
+    vi.advanceTimersByTime(60_000);
+    await expect(purgeRead.mock.results[1]?.value).resolves.toEqual(new Set([worker.workerId]));
+    expect(queue.get(key)).toBeUndefined();
+    expect(queue.get(otherKey)?.get("0")).toBe(otherEntry);
+    expect(canReserve().state).toBe("live");
+    second.release();
+  } finally {
+    await hosts.close();
+    vi.useRealTimers();
     await cp.close();
     await rm(root, { recursive: true, force: true });
   }

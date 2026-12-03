@@ -3166,10 +3166,16 @@ export const es: TranslationResources = {
           update: "Actualizar habilidad",
           delete: "Eliminar habilidad",
         },
+        workerManaged:
+          "Inyecte la habilidad paseo-worker-orchestration en el panel Skills del entorno de Agent Platform. Las sesiones nuevas la detectan al iniciar. Consulte las habilidades instaladas en Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instrucciones",
         toolsTitle: "Herramientas de agentes",
+        workerCreate: "Crear agente secundario del Worker",
+        workerResult: "Leer el resultado del agente secundario",
+        workerHint:
+          "La desactivación es inmediata. Inicie una sesión nueva para obtener herramientas que antes no tenía. Codex conserva las definiciones originales al reanudar.",
       },
       orchestration: {
         title: "Orquestación",

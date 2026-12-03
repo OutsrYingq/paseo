@@ -117,7 +117,7 @@ const create = (client: DaemonClient) =>
   client.createAgent({ provider: "codex", workspaceId, cwd: "/workspace" });
 
 test.runIf(candidateImage)(
-  "CP rollover cancels the old Worker generation and preserves native state without replay",
+  "Worker rollover and Stop preserve native state and replay only held sends",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "paseo-worker-binding-"));
     const names = new Set<string>();
@@ -349,6 +349,70 @@ test.runIf(candidateImage)(
         [workspaceId, siblingId].sort(),
       );
       expect(await readFile(join(volumeA, "witness.bin"))).toEqual(Buffer.from(binary));
+
+      await rm(join(volumeA, "release"));
+      await a.sendMessage(agentA.id, "hold-for-stop");
+      const container = [...names].find((name) => name.startsWith("paseo-worker-binding-a1-"))!;
+      const listProcesses = () => docker("top", container, "-eo", "pid,args");
+      const stoppedProcess = (await listProcesses())
+        .split("\n")
+        .find((line) => /^\s*\d+\s+paseo-stop-a1\s*$/.test(line));
+      expect(stoppedProcess).toBeDefined();
+      const nativeRunning = async () =>
+        (await listProcesses()).split("\n").includes(stoppedProcess!);
+      const stopOptions = { activeTurnBehavior: "queue" as const, images: [image] };
+      const firstId = randomUUID();
+      const secondId = randomUUID();
+      for (const [text, messageId] of [
+        ["held-first", firstId],
+        ["held-second", secondId],
+      ] as const) {
+        expect(
+          await a.sendAgentMessage(agentA.id, text, { ...stopOptions, messageId }),
+        ).toMatchObject({
+          deliveryStatus: "queued",
+        });
+      }
+      await a.cancelAgent(agentA.id);
+      expect(await a.waitForFinish(agentA.id, 5000)).toMatchObject({ status: "idle" });
+      await a.close();
+      const beforeRecovery = await nativeLog(volumeA, "image-turns");
+      expect(beforeRecovery).not.toContain("held-");
+      expect(await nativeRunning()).toBe(true);
+      await vi.waitFor(async () => expect(await nativeRunning()).toBe(false), {
+        timeout: 105_000,
+        interval: 1000,
+      });
+
+      a = connect(daemon.port, "a", passwords.A_PASSWORD);
+      clients.push(a);
+      await a.connect();
+      expect(await a.archiveWorkspace(workspaceId)).toMatchObject({ error: null });
+      await expect(
+        a.sendAgentMessage(agentA.id, "held-first", { ...stopOptions, messageId: firstId }),
+      ).rejects.toThrow();
+      await a.undoWorkspaceArchive(workspaceId);
+      expect(await nativeLog(volumeA, "image-turns")).toBe(beforeRecovery);
+      await expect(
+        a.sendAgentMessage(agentA.id, "wrong-body", { ...stopOptions, messageId: firstId }),
+      ).rejects.toThrow(/conflict/i);
+      expect(await nativeLog(volumeA, "image-turns")).toBe(beforeRecovery);
+      await a.sendAgentMessage(agentA.id, "held-second", { ...stopOptions, messageId: secondId });
+      await a.waitForFinish(agentA.id, 5000);
+      await a.sendAgentMessage(agentA.id, "held-first", { ...stopOptions, messageId: firstId });
+      await a.waitForFinish(agentA.id, 5000);
+      expect(await nativeLog(volumeA, "image-turns")).toBe(
+        `${beforeRecovery}held-first 1\nheld-second 1\n`,
+      );
+
+      await a.sendMessage(agentA.id, "hold-for-stop");
+      await a.sendAgentMessage(agentA.id, "held-for-fresh-send", stopOptions);
+      await a.cancelAgent(agentA.id);
+      await a.sendMessage(agentA.id, "fresh-send");
+      await a.waitForFinish(agentA.id, 5000);
+      expect(await nativeLog(volumeA, "requests")).toMatch(
+        /a1 hold-for-stop\na1 held-for-fresh-send\na1 fresh-send\n$/,
+      );
     } finally {
       await Promise.allSettled(clients.map((client) => client.close()));
       await daemon?.close();
@@ -357,5 +421,5 @@ test.runIf(candidateImage)(
       await rm(root, { recursive: true, force: true });
     }
   },
-  60_000,
+  165_000,
 );

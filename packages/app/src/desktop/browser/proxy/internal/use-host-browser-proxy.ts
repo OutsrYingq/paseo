@@ -2,8 +2,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { getIsElectron } from "@/constants/platform";
 import { getDesktopHost, type DesktopBrowserProxyStatus } from "@/desktop/host";
 import { resolveBrowserRoutingMode, type BrowserRoutingMode } from "@/desktop/browser/store";
-import { useHostRuntimeSnapshot, useHosts } from "@/runtime/host-runtime";
-import { useSessionStore } from "@/stores/session-store";
+import { type HostRuntimeSnapshot, useHostRuntimeSnapshot, useHosts } from "@/runtime/host-runtime";
 import { normalizeHostLabel } from "@/types/host-connection";
 import {
   ensureHostBrowserProxy,
@@ -184,6 +183,21 @@ export function resolveBrowserProxyPaneState(input: {
   };
 }
 
+function readLiveBrowserNegotiation(snapshot: HostRuntimeSnapshot | null) {
+  const connectionStatus = snapshot?.connectionStatus ?? "offline";
+  // The session store retains server info across disconnects. Only use the live handshake
+  // to change which network an implicit browser tab uses.
+  const serverInfo =
+    connectionStatus === "online" ? (snapshot?.client?.getLastServerInfoMessage() ?? null) : null;
+  const networkTunnel = serverInfo?.features?.networkTunnel;
+  return {
+    connectionStatus:
+      connectionStatus === "online" && !serverInfo ? "connecting" : connectionStatus,
+    supportsNetworkTunnel: serverInfo ? networkTunnel === true : null,
+    networkTunnel,
+  } as const;
+}
+
 export function useHostBrowserProxy(input: {
   serverId: string;
   routingMode?: BrowserRoutingMode;
@@ -196,10 +210,8 @@ export function useHostBrowserProxy(input: {
   );
   const hostLabel = normalizeHostLabel(host?.label, serverId);
   const runtimeSnapshot = useHostRuntimeSnapshot(serverId);
-  const supportsNetworkTunnel = useSessionStore((state) => {
-    const serverInfo = state.sessions[serverId]?.serverInfo ?? null;
-    return serverInfo !== null ? serverInfo.features?.networkTunnel === true : null;
-  });
+  const { connectionStatus, supportsNetworkTunnel, networkTunnel } =
+    readLiveBrowserNegotiation(runtimeSnapshot);
 
   const proxyStatusSnapshot = useSyncExternalStore(
     useCallback((onChange) => subscribeBrowserProxyStatus(serverId, onChange), [serverId]),
@@ -217,14 +229,14 @@ export function useHostBrowserProxy(input: {
         connections: host?.connections ?? [],
         activeConnection: runtimeSnapshot?.activeConnection ?? null,
         activeConnectionId: runtimeSnapshot?.activeConnectionId ?? null,
-        connectionStatus: runtimeSnapshot?.connectionStatus ?? "offline",
+        connectionStatus,
         supportsNetworkTunnel,
       }),
     [
       host?.connections,
       runtimeSnapshot?.activeConnection,
       runtimeSnapshot?.activeConnectionId,
-      runtimeSnapshot?.connectionStatus,
+      connectionStatus,
       serverId,
       supportsNetworkTunnel,
     ],
@@ -233,6 +245,7 @@ export function useHostBrowserProxy(input: {
   const effectiveRoutingMode = resolveBrowserRoutingMode(
     { routingMode },
     routing.kind === "remote",
+    networkTunnel,
   );
   const supportedTarget =
     routing.kind === "remote" && routing.support === "supported" ? routing.target : null;

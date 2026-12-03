@@ -7,6 +7,7 @@ import { createTestLogger } from "../test-utils/test-logger.js";
 import { CodexAppServerClient } from "./agent/providers/codex/app-server-transport.js";
 import { JsonlRpcProcess } from "./agent/providers/jsonl-rpc-process.js";
 import { WorkerBridgeProcess } from "./worker-bridge-process.js";
+import { createWorkerCustomOmp } from "./worker-custom-omp.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:fs/promises")>()),
@@ -164,4 +165,72 @@ test("does not send START when the Worker still owns the same writer key", async
   } finally {
     await worker.terminate();
   }
+});
+
+test("custom OMP lists without launching and restores the saved revision after a new one is available", async () => {
+  const launch = vi.fn(() => {
+    throw new Error("fixture stops at launch");
+  });
+  const registration = createWorkerCustomOmp(
+    () => [
+      { configId: "review", revision: 2, name: "Review", model: "worker/model" },
+      { configId: "review", revision: 1, name: "Review", model: "worker/model" },
+    ],
+    launch,
+  );
+  const connection = await registration.connect({
+    versions: [1],
+    capabilities: ["session.persistence"],
+  });
+  const events = vi.fn();
+  connection.onEvent(events);
+  await connection.send({ type: "catalog", requestId: "list" });
+  expect(events).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "catalog",
+      catalog: expect.objectContaining({
+        models: expect.arrayContaining([
+          { id: "review@1", label: "Review · v1 · worker/model" },
+          { id: "review@2", label: "Review · v2 · worker/model" },
+        ]),
+      }),
+    }),
+  );
+  expect(launch).not.toHaveBeenCalled();
+  const options = {
+    type: "session.open",
+    sessionId: "registered-agent",
+    requestId: "open",
+    history: "replay",
+    config: {
+      cwd: "/workspace",
+      model: "review@2",
+      persist: true,
+      env: {},
+      mcpServers: {},
+      settings: {},
+    },
+  } as const;
+  await connection.send({
+    ...options,
+    persistence: { version: 2, data: { configId: "review", revision: 1, key: "original-key" } },
+  });
+  expect(launch).toHaveBeenCalledWith({
+    cwd: "/workspace",
+    launch: "omp-custom-agent",
+    writerKey: "registered-agent",
+    customOmp: { configId: "review", revision: 1 },
+  });
+  launch.mockClear();
+  await connection.send({
+    ...options,
+    persistence: { version: 2, data: { configId: "review", revision: 3, key: "other-key" } },
+  });
+  expect(launch).not.toHaveBeenCalled();
+  expect(events).toHaveBeenLastCalledWith({
+    type: "request.failed",
+    requestId: "open",
+    error: { message: "Custom OMP definition review@3 is unavailable on this Worker" },
+  });
+  await connection.close();
 });

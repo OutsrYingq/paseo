@@ -2118,6 +2118,15 @@ const RefreshActiveAgentRequestMessageSchema = RefreshAgentRequestMessageSchema.
   type: z.literal("refresh_active_agent_request"),
 });
 
+const RefreshScopedActiveAgentRequestMessageSchema = RefreshAgentRequestMessageSchema.extend({
+  type: z.literal("refresh_scoped_active_agent_request"),
+  expected: z.object({
+    provider: z.enum(["codex", "omp"]),
+    workspaceId: z.string().min(1),
+    cwd: z.string().min(1),
+  }),
+});
+
 export const CancelAgentRequestMessageSchema = z.object({
   type: z.literal("cancel_agent_request"),
   agentId: z.string(),
@@ -3634,6 +3643,12 @@ export const BrowserHostRegisterRequestSchema = z.object({
   hostKind: z.string().min(1),
   label: z.string().min(1).max(160).optional(),
   instanceId: z.uuid().optional(),
+  workerGrant: z
+    .object({
+      workspaceId: z.string().min(1).max(256),
+      browserId: z.string().min(1).max(256),
+    })
+    .optional(),
   supportedCommands: z.array(z.enum(BROWSER_AUTOMATION_COMMAND_NAMES)).min(1),
 });
 export const BrowserHostRegisterResponseSchema = z.object({
@@ -3767,6 +3782,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ImportAgentRequestMessageSchema,
   RefreshAgentRequestMessageSchema,
   RefreshActiveAgentRequestMessageSchema,
+  RefreshScopedActiveAgentRequestMessageSchema,
   CancelAgentRequestMessageSchema,
   ShutdownServerRequestMessageSchema,
   RestartServerRequestMessageSchema,
@@ -4102,6 +4118,7 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceLabels: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
         browserHosting: z.boolean().optional(),
+        workerBrowserHosting: z.boolean().optional(),
         // COMPAT(workspaceBaseBranch): added after v0.11.2, remove gate after 2027-10-14.
         workspaceBaseBranch: z.boolean().optional(),
         // COMPAT(checkoutWorktreeList): added after v0.16.2, remove gate after 2027-11-19.
@@ -4177,6 +4194,7 @@ export const ServerInfoStatusPayloadSchema = z
         usageReportUpdates: z.boolean().optional(),
         // COMPAT(skillManagement): added in v0.4.0, remove gate after 2027-08-16.
         skillManagement: z.boolean().optional(),
+        workerOrchestration: z.boolean().optional(),
         // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, remove gate after 2027-04-26.
         idleRuntimeCleanupSetting: z.boolean().optional(),
         // COMPAT(restartRecovery): added in v0.14.0, remove gate after 2027-04-28.

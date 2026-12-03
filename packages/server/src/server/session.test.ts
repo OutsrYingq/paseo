@@ -47,6 +47,7 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
+import { WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
@@ -2573,7 +2574,23 @@ test("Worker OMP refresh reopens the same native file once across connections an
       if (scope === "a" && observeSendAdmission) sendWaiting.resolve();
       await waitForClose(id);
     };
-    const agentMessages = createManagedAgentMessageDelivery(agentManager, agentStorage, logger);
+    const agentMessages = createManagedAgentMessageDelivery(
+      agentManager,
+      agentStorage,
+      logger,
+      true,
+    );
+    const runtime = logicalHost.getWorkerRuntime();
+    if (!runtime) throw new Error("Missing test Worker runtime");
+    runtime.agentMessages = agentMessages;
+    const receipts = runtime.messageReceipts;
+    const beginQueued = receipts.beginQueued.bind(receipts);
+    vi.spyOn(receipts, "beginQueued").mockImplementation(async (...args) => {
+      receiptStarted.resolve();
+      await releaseReceipt.promise;
+      return beginQueued(...args);
+    });
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
     return {
       connect: (messages: unknown[]) =>
         createSessionForTest({
@@ -2582,19 +2599,32 @@ test("Worker OMP refresh reopens the same native file once across connections an
           agentStorage,
           agentMessages,
           messages,
-          messageReceipts: {
-            async send({ send }) {
-              receiptStarted.resolve();
-              await releaseReceipt.promise;
-              await send(async () => {});
-            },
-          },
         }),
-      create: () =>
-        agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
+      send: (session: Session, request: SessionInboundMessage) =>
+        workerAdmission.run(authority, () => session.handleMessage(request)),
+      async create() {
+        const timestamp = new Date().toISOString();
+        await logicalHost.workspaces.upsert(
+          createPersistedWorkspaceRecord({
+            workspaceId,
+            projectId: `prj_${scope}`,
+            cwd,
+            kind: "directory",
+            displayName: scope,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          }),
+        );
+        return agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
           workspaceId,
-        }),
+        });
+      },
       live: () => agentManager.getAgent(agentId),
+      pendingDelivery: () => agentMessages.hasPending(agentId),
+      runtimeIdle: () =>
+        agentManager
+          .getRuntimeCleanupCandidates()
+          .some((candidate) => candidate.agentId === agentId && candidate.isEligible()),
       beforeResumeSession,
       prompts,
       async close() {
@@ -2613,6 +2643,13 @@ test("Worker OMP refresh reopens the same native file once across connections an
   const second = a.connect(messages);
   const refresh = (session: Session, requestId: string) =>
     session.handleMessage({ type: "refresh_agent_request", requestId, agentId });
+  const scopedRefresh = (session: Session, requestId: string, cwd = "/workspace/a") =>
+    session.handleMessage({
+      type: "refresh_scoped_active_agent_request",
+      requestId,
+      agentId,
+      expected: { provider: "omp", workspaceId, cwd },
+    });
   try {
     const remote = await b.create();
     await refresh(first, "foreign");
@@ -2621,7 +2658,16 @@ test("Worker OMP refresh reopens the same native file once across connections an
       payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_rejected" }),
     });
     const original = await a.create();
-    const pending = second.handleMessage({
+    await scopedRefresh(first, "moved", "/workspace/previous");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "moved",
+        code: "agent_refresh_scope_changed",
+      }),
+    });
+    expect(a.live()?.session).toBe(original.session);
+    const pending = a.send(second, {
       type: "send_agent_message_request",
       agentId,
       requestId: "pending",
@@ -2629,7 +2675,12 @@ test("Worker OMP refresh reopens the same native file once across connections an
       text: "queue before the swap",
       activeTurnBehavior: "queue",
     });
-    await receiptStarted.promise;
+    await Promise.race([
+      receiptStarted.promise,
+      pending.then(() => {
+        throw new Error(`Send returned before queue admission: ${JSON.stringify(messages)}`);
+      }),
+    ]);
     await refresh(first, "pending-refresh");
     expect(messages).toContainEqual({
       type: "rpc_error",
@@ -2643,21 +2694,21 @@ test("Worker OMP refresh reopens the same native file once across connections an
     // Let the queued prompt finish before testing the opposite admission order.
     releaseReceipt.resolve();
     await pending;
-    await second.handleMessage({
-      type: "wait_for_finish_request",
-      agentId,
-      requestId: "settled",
+    await vi.waitFor(() => {
+      expect(a.prompts).toEqual([expect.stringContaining("queue before the swap")]);
+      expect(a.pendingDelivery()).toBe(false);
+      expect(a.runtimeIdle()).toBe(true);
     });
-    const refreshing = refresh(first, "first");
+    const refreshing = scopedRefresh(first, "first");
     await Promise.race([
       closeStarted.promise,
       refreshing.then(() => {
         throw new Error(`Refresh returned before closing: ${JSON.stringify(messages)}`);
       }),
     ]);
-    const joining = refresh(second, "second");
+    const joining = scopedRefresh(second, "second");
     observeSendAdmission = true;
-    const sending = second.handleMessage({
+    const sending = a.send(second, {
       type: "send_agent_message_request",
       agentId,
       requestId: "send",

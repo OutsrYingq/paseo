@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
+import { isDeepStrictEqual } from "node:util";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
@@ -7,6 +8,7 @@ import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
 import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
+import { WorkerBrowserGrants } from "./browser-tools/worker-grants.js";
 import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
@@ -14,6 +16,7 @@ import { MessageReceipts } from "./message-receipts/index.js";
 import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
+import { createWorkerCustomOmp } from "./worker-custom-omp.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
 
 export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
@@ -23,8 +26,10 @@ export function createWorkerHostRuntime(
   target: WorkerBridgeTarget,
   installedProviders: PaseoAdmission["workerProviders"],
   logger: Logger,
+  customOmpAgents?: PaseoAdmission["customOmpAgents"],
 ) {
   const processes = new Set<WorkerBridgeProcess>();
+  const browserGrants = new WorkerBrowserGrants(host);
   const requireAuthority = () => {
     host.signal.throwIfAborted();
     const authority = workerAdmission.getStore();
@@ -38,9 +43,15 @@ export function createWorkerHostRuntime(
     void process.closed.then(() => processes.delete(process));
     return process;
   };
+  let catalog = customOmpAgents ?? [];
+  const customOmp = installedProviders.includes("omp")
+    ? createWorkerCustomOmp(() => catalog, launch)
+    : undefined;
+  let customOmpRegistered = customOmp !== undefined && catalog.length > 0;
   const providerSnapshotManager = new ProviderSnapshotManager({
     logger,
     workerProvidersOnly: true,
+    workerRegistrations: customOmp && customOmpRegistered ? [customOmp] : [],
     providerOverrides: host.configStore.get().providers,
     extraClients: {
       ...(installedProviders.includes("codex") && {
@@ -64,7 +75,14 @@ export function createWorkerHostRuntime(
     logger,
   });
   agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
-    createWorkerPaseoToolCatalog({ agentManager, host, callerAgentId, paseoToolPolicy, logger }),
+    createWorkerPaseoToolCatalog({
+      agentManager,
+      host,
+      browserGrants,
+      callerAgentId,
+      paseoToolPolicy,
+      logger,
+    }),
   );
   const detachStorage = attachAgentStoragePersistence(logger, agentManager, host.agents);
   const detachProviderConfig = attachMutableProviderConfigOwner({
@@ -93,10 +111,27 @@ export function createWorkerHostRuntime(
   );
   return {
     agentManager,
+    browserGrants,
     agentMessages,
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,
+    updateCustomOmpAgents(next: PaseoAdmission["customOmpAgents"]): void {
+      if (!customOmp || !next || isDeepStrictEqual(catalog, next)) return;
+      catalog = next;
+      if (!customOmpRegistered && catalog.length > 0) {
+        agentManager.updateProviderRegistry(
+          providerSnapshotManager.replacePluginProviders([customOmp]),
+        );
+        customOmpRegistered = true;
+      } else if (customOmpRegistered) {
+        void providerSnapshotManager
+          .refreshSettingsSnapshot({ providers: [customOmp.id] })
+          .catch((err) => {
+            logger.warn({ err }, "Could not refresh the Custom OMP catalog");
+          });
+      }
+    },
     async resolveTarget(): Promise<WorkerBridgeTarget> {
       requireAuthority();
       return target;

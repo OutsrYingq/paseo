@@ -518,3 +518,11 @@ AP deploys a single Central HTTPS listener using `PASEO_WORKEROPS_TLS_DIR` (`tls
 Central stores each Worker's config, Workspace/Agent records, and request receipts under `$PASEO_HOME/logical-hosts/host-<workerId>/`, using the AP `ctr-…` ID. `serverId` and owned subscriptions retain the Worker's logical identity, not the Pod identity. During standalone migration, stop the old writer and materialize the reviewed state directly into that directory; keep native sessions on their original Worker mounts. There is no secondary scope lookup or projected target file.
 
 Central exposes `/ws` and process-only `/api/health`. On a Worker Host, provider discovery can use the `/workspace` root before registration; Agent and file requests still require the owning registered Workspace. Network Tunnel, relay, routed Hosts, plugins, and native Schedule RPCs are not available in Central mode. With `PASEO_CP_URL` unset and no legacy static configuration, the ordinary single-Host daemon applies.
+
+Desktop defaults a manual browser tab to its local profile when the connected Worker explicitly advertises that Network Tunnel is unavailable. Explicit Local or Host choices take precedence.
+
+#### Worker Browser tools
+
+In Desktop, open the Worker Host’s provider settings and enable **Worker Browser tools** for Codex or OMP. Start a new agent session in the linked Workspace. Open a Browser tab in that Workspace, enter your test fixture URL (for example `http://127.0.0.1:4173`), choose **Grant Worker access**, and approve the Desktop dialog. The dialog identifies the connection that must also start the agent turn. Ask the agent to run `browser_list_tabs`, then `browser_snapshot` on the returned ID.
+
+Each grant covers one tab and one physical Desktop connection for one Workspace and Worker Pod generation. Desktop reloads the fixture in a memory-only session restricted to the approved loopback origin. Fixture page output passes through Central, so use only test data. Revoke access from the Browser tab or close the tab. After a disconnect, a Workspace trust or placement change, or a Pod replacement, grant access again. If two clients grant the same Workspace, revoke one grant before executing browser tools.

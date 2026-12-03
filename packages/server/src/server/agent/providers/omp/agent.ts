@@ -2990,6 +2990,49 @@ export class OmpAgentClient implements AgentClient {
     }
   }
 
+  async readWorkerAssistantResult(
+    handle: AgentPersistenceHandle,
+    { agentId, cwd, signal }: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null> {
+    if (!this.launchWorker || !handle.nativeHandle) {
+      throw new Error("Worker OMP result reading requires a saved native session");
+    }
+    const runtime = await this.resolveRuntime({ rpcTimeoutMs: 5_000 }).startSession({
+      cwd,
+      workerWriterKey: agentId,
+      protocolMode: "rpc-ui",
+      session: handle.nativeHandle,
+      signal,
+    });
+    try {
+      const state = await runtime.getState();
+      if (
+        state.sessionId !== handle.sessionId ||
+        !sameWorkerOmpFile(state.sessionFile, handle.nativeHandle)
+      ) {
+        throw new Error("Worker OMP opened a different native session");
+      }
+      signal?.throwIfAborted();
+      // OMP returns the active branch in one frame. The native transport caps its size and time.
+      const messages = await runtime.getMessages();
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        if (message?.role !== "assistant") continue;
+        let text = "";
+        for (const part of message.content) {
+          if (part.type !== "text" || !part.text.trim()) continue;
+          if (text) text += "\n\n".slice(0, 16_385 - text.length);
+          text += part.text.slice(0, 16_385 - text.length);
+          if (text.length >= 16_385) break;
+        }
+        if (text) return text;
+      }
+      return null;
+    } finally {
+      await runtime.close();
+    }
+  }
+
   private async applyResumeOverrides(
     runtime: OmpRuntimeSession,
     model: string | undefined,

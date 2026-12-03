@@ -2,7 +2,10 @@ import { setMaxListeners } from "node:events";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
+import { createApTerminalManager } from "../terminal/ap-terminal-manager.js";
+import type { DaemonTerminalManager } from "../terminal/worker-terminal-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
@@ -24,6 +27,87 @@ import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js"
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
+type QueuedPrompt = Pick<
+  Parameters<AgentMessageDelivery["enqueue"]>[0],
+  "recipientId" | "prompt" | "uploadedImages" | "sessionMode"
+> & { messageId: string };
+
+export interface WorkerSendBinding {
+  workspaceId: string;
+  cwd: string;
+  workspaceCreatedAt: string;
+  agentCreatedAt: string;
+}
+
+export interface WorkerQueuedSend {
+  binding: WorkerSendBinding;
+  prompt: QueuedPrompt;
+  fingerprint?: string;
+  bytes: number;
+  state: "live" | "held" | "attempted";
+}
+
+// Reserve capacity before acknowledging a queue entry, since any live entry may be held by Stop.
+// This store contains data only and outlives individual Host generations.
+class WorkerSendQueue {
+  private readonly queues = new Map<string, Map<string, WorkerQueuedSend>>();
+  private count = 0;
+  private bytes = 0;
+
+  get(key: string): ReadonlyMap<string, WorkerQueuedSend> | undefined {
+    return this.queues.get(key);
+  }
+
+  reserve(
+    key: string,
+    binding: WorkerSendBinding,
+    prompt: QueuedPrompt,
+    fingerprint?: string,
+  ): WorkerQueuedSend {
+    const bytes = Buffer.byteLength(JSON.stringify({ key, binding, prompt, fingerprint }));
+    if (this.count >= 1024 || this.bytes + bytes > 32 * 1024 * 1024) {
+      throw new Error("Central Worker message queue is full");
+    }
+    let queue = this.queues.get(key);
+    if (!queue) this.queues.set(key, (queue = new Map()));
+    const entry: WorkerQueuedSend = { binding, prompt, fingerprint, bytes, state: "live" };
+    queue.set(prompt.messageId, entry);
+    this.count++;
+    this.bytes += bytes;
+    return entry;
+  }
+
+  remove(key: string, entry: WorkerQueuedSend): void {
+    const queue = this.queues.get(key);
+    if (queue?.get(entry.prompt.messageId) !== entry) return;
+    queue.delete(entry.prompt.messageId);
+    if (!queue.size) this.queues.delete(key);
+    this.count--;
+    this.bytes -= entry.bytes;
+  }
+
+  heldWorkerIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const [key, queue] of this.queues) {
+      for (const entry of queue.values()) {
+        if (entry.state !== "held") continue;
+        ids.add(key.slice(0, key.indexOf("/")));
+        break;
+      }
+    }
+    return ids;
+  }
+
+  purgeHeld(workerIds: ReadonlySet<string>): void {
+    for (const [key, queue] of this.queues) {
+      if (!workerIds.has(key.slice(0, key.indexOf("/")))) continue;
+      for (const entry of queue.values()) {
+        if (entry.state === "held") this.remove(key, entry);
+      }
+    }
+  }
+}
+
 export class LogicalHost {
   readonly home: string;
   readonly configStore: DaemonConfigStore;
@@ -32,12 +116,17 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
+  readonly terminals?: DaemonTerminalManager;
+  terminalAvailable = false;
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
   private readonly workerRuntime?: WorkerHostRuntime;
   private readonly retiring = new AbortController();
   readonly signal = this.retiring.signal;
   private readonly operations = new Set<Promise<unknown>>();
+  private readonly sendAdmissions = new Map<string, Promise<unknown>>();
   private sessionCount = 0;
+
+  private idleTimer?: NodeJS.Timeout;
 
   constructor(
     readonly identity: LogicalHostConfig,
@@ -46,8 +135,11 @@ export class LogicalHost {
     private readonly worker?: {
       target: WorkerBridgeTarget;
       providers: PaseoAdmission["workerProviders"];
+      terminalUrl?: string;
+      customOmpAgents?: PaseoAdmission["customOmpAgents"];
     },
     private readonly onIdle?: () => void,
+    readonly workerSends = new WorkerSendQueue(),
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -89,11 +181,19 @@ export class LogicalHost {
     );
     if (worker) {
       setMaxListeners(0, this.signal);
+      this.terminalAvailable = worker.terminalUrl !== undefined;
+      this.terminals = createApTerminalManager({
+        url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
+        workerId: identity.scope,
+        target: worker.target,
+        signal: this.signal,
+      });
       this.workerRuntime = createWorkerHostRuntime(
         this,
         worker.target,
         worker.providers,
         this.logger,
+        worker.customOmpAgents,
       );
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
         projects: this.projects,
@@ -110,6 +210,7 @@ export class LogicalHost {
   }
 
   stopAccepting(): void {
+    clearTimeout(this.idleTimer);
     this.retiring.abort();
   }
 
@@ -118,10 +219,11 @@ export class LogicalHost {
   }
 
   retainSession(): () => void {
+    clearTimeout(this.idleTimer);
     this.sessionCount++;
     return () => {
       this.sessionCount--;
-      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+      this.checkIdle();
     };
   }
 
@@ -129,10 +231,36 @@ export class LogicalHost {
     this.operations.add(operation);
     const release = () => {
       this.operations.delete(operation);
-      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+      this.checkIdle();
     };
     void operation.then(release, release);
     return operation;
+  }
+
+  workerSendKey(agentId: string): string {
+    return `${this.identity.scope}/${JSON.stringify([this.identity.serverId, agentId])}`;
+  }
+
+  admitSend<T>(agentId: string, admit: () => Promise<T>): Promise<T> {
+    const previous = this.sendAdmissions.get(agentId);
+    const operation = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(admit);
+    this.sendAdmissions.set(agentId, operation);
+    const release = () => {
+      if (this.sendAdmissions.get(agentId) === operation) this.sendAdmissions.delete(agentId);
+    };
+    void operation.then(release, release);
+    return this.track(operation);
+  }
+
+  private checkIdle(): void {
+    if (this.sessionCount || this.operations.size || this.signal.aborted) return;
+    if (!this.terminals?.listDirectories().length) {
+      this.onIdle?.();
+      return;
+    }
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.onIdle?.(), 10 * 60_000);
+    this.idleTimer.unref();
   }
 
   getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
@@ -149,6 +277,9 @@ export class LogicalHost {
   }
 
   async close(): Promise<void> {
+    await this.terminals?.closeTerminals().catch((err: unknown) => {
+      this.logger.warn({ err }, "Could not close retired Worker terminals");
+    });
     await this.workerRuntime?.close();
     // A response may have detached while its native or durable work was still settling.
     while (this.operations.size) await Promise.allSettled(this.operations);
@@ -218,6 +349,7 @@ interface WorkerGeneration {
 
 export class CentralWorkerHosts {
   private readonly active = new Map<string, WorkerGeneration>();
+  private readonly workerSends = new WorkerSendQueue();
   private readonly shutdown = new AbortController();
   private admissionSequence = 0;
 
@@ -225,7 +357,23 @@ export class CentralWorkerHosts {
     private readonly client: PaseoAdmissionClient,
     private readonly home: string,
     private readonly logger: Logger,
-  ) {}
+  ) {
+    this.purgeCheck = setInterval(() => void this.reapPurgedWorkerSends(), 60_000);
+    this.purgeCheck.unref();
+  }
+
+  private readonly purgeCheck: NodeJS.Timeout;
+
+  private async reapPurgedWorkerSends(): Promise<void> {
+    const held = this.workerSends.heldWorkerIds();
+    if (!held.size || this.shutdown.signal.aborted) return;
+    try {
+      const purged = await this.client.purgedWorkers(held, this.shutdown.signal);
+      this.workerSends.purgeHeld(purged);
+    } catch (err) {
+      this.logger.debug({ err }, "Could not confirm permanent deletion of Workers with held sends");
+    }
+  }
 
   async admit(authority: string, password: string, disconnected: AbortSignal) {
     const sequence = ++this.admissionSequence;
@@ -240,8 +388,12 @@ export class CentralWorkerHosts {
         if (sequence < prior.latestAdmission && (prior.closing || !sameTarget)) {
           throw new Error("Stale Worker admission");
         }
+        const latest = sequence >= prior.latestAdmission;
         prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
         if (sameTarget && !prior.closing) {
+          prior.host.terminalAvailable ||= admission.terminalUrl !== undefined;
+          if (latest)
+            prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
           return {
             host: prior.host,
             permissions: admission.permissions,
@@ -269,8 +421,14 @@ export class CentralWorkerHosts {
           { scope, serverId: admission.serverId, hostname: authority },
           this.home,
           this.logger,
-          { target: this.client.bridgeTarget(admission), providers: admission.workerProviders },
+          {
+            target: this.client.bridgeTarget(admission),
+            providers: admission.workerProviders,
+            terminalUrl: admission.terminalUrl,
+            customOmpAgents: admission.customOmpAgents,
+          },
           () => this.retire(scope, generation),
+          this.workerSends,
         ),
       };
       this.active.set(scope, generation);
@@ -305,6 +463,7 @@ export class CentralWorkerHosts {
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    clearInterval(this.purgeCheck);
     await Promise.allSettled(
       [...this.active.values()].map((generation) =>
         this.retire(generation.host.identity.scope, generation),

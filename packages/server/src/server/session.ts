@@ -64,7 +64,10 @@ import type {
   TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import type { TerminalSession } from "../terminal/terminal.js";
-import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import {
+  isTerminalMessage,
+  TerminalSessionController,
+} from "../terminal/terminal-session-controller.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { BinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import {
@@ -109,6 +112,7 @@ import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
 import type { LogicalHost } from "./logical-hosts.js";
+import { sendWorkerMessage } from "./worker-message-send.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import {
@@ -135,6 +139,8 @@ import {
   AgentRunCancellationError,
   WorkerRefreshRejectedError,
   WorkerRefreshNextStartError,
+  WorkerRefreshScopeChangedError,
+  type WorkerRefreshScope,
 } from "./agent/agent-manager.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
@@ -535,6 +541,8 @@ const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>
 };
 
 const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  "browser.host.register.request": true,
+  "browser.automation.execute.response": true,
   "agent.create.request": true,
   "creation.subscribe.request": true,
   "project.add.request": true,
@@ -561,6 +569,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   resume_agent_request: true,
   refresh_agent_request: true,
   refresh_active_agent_request: true,
+  refresh_scoped_active_agent_request: true,
   directory_suggestions_request: true,
   archive_agent_request: true,
   set_agent_model_request: true,
@@ -827,6 +836,7 @@ function resolveWorkspaceLabelService(
 }
 
 function agentRefreshErrorCode(error: unknown): string {
+  if (error instanceof WorkerRefreshScopeChangedError) return "agent_refresh_scope_changed";
   if (error instanceof WorkerRefreshRejectedError) return "agent_refresh_rejected";
   return error instanceof WorktreeRequestError ? error.code : "agent_refresh_failed";
 }
@@ -873,7 +883,7 @@ function resolveAgentSubscriptionSnapshotIds(
 
 // Connections on one daemon share refreshes; independent managers own independent agents.
 const pendingAgentRefreshes = new WeakMap<AgentManager, Map<string, Promise<ManagedAgent>>>();
-// Direct sends and held queue receipts aren't reported by delivery.hasPending().
+// Worker sends can be preparing or committing receipts outside delivery.hasPending().
 const pendingWorkerSends = new WeakMap<AgentManager, Map<string, number>>();
 
 export class Session {
@@ -1366,6 +1376,7 @@ export class Session {
         this.supportsForSource(CLIENT_CAPS.terminalChunkedReplay, source),
       isPathWithinRoot: (rootPath, candidatePath) => this.isPathWithinRoot(rootPath, candidatePath),
       sessionLogger: this.sessionLogger,
+      requireRegisteredWorkspace: this.logicalHost !== undefined,
       listTerminalWorkspaceRefs: () => this.listActiveWorkspaceRefs(),
       isScriptTerminal: (terminal) =>
         this.scriptRuntimeStore
@@ -2758,6 +2769,19 @@ export class Session {
     return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
   }
 
+  private allowsHostRequest(msg: SessionInboundMessage): boolean {
+    return (
+      !this.logicalHost ||
+      Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) ||
+      (this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type)) ||
+      Boolean(
+        this.logicalHost.terminalAvailable &&
+        isTerminalMessage(msg) &&
+        workerAdmission.getStore()?.hasPermission("workspace.write"),
+      )
+    );
+  }
+
   private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
@@ -2788,11 +2812,7 @@ export class Session {
         }
         return;
       }
-      if (
-        this.logicalHost &&
-        !Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) &&
-        !(this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type))
-      ) {
+      if (!this.allowsHostRequest(msg)) {
         const requestId = sessionRequestId(msg);
         if (requestId) {
           this.emit({
@@ -2929,6 +2949,42 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "browser.host.register.request" }>,
     respond = true,
   ): Promise<void> {
+    if (this.workerHost) {
+      const authority = workerAdmission.getStore();
+      const grants = this.logicalHost?.getWorkerRuntime()?.browserGrants;
+      if (
+        !grants ||
+        !authority ||
+        !request.workerGrant ||
+        !this.delivery.isModern(this.delivery.currentSource)
+      ) {
+        throw new Error("Worker browser hosting requires an explicit Desktop workspace grant");
+      }
+      let unregister: (() => void) | undefined;
+      const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
+      try {
+        unregister = await grants.register(
+          authority,
+          request.workerGrant,
+          {
+            id: owner.id,
+            hostKind: "Desktop",
+            supportedCommands: request.supportedCommands,
+            sendBrowserAutomationRequest: (message) => owner.emitAndWait(message),
+          },
+          owner.signal,
+        );
+        this.emit({
+          type: "browser.host.register.response",
+          payload: { requestId: request.requestId, subscriptionId: owner.id },
+        });
+      } catch (error) {
+        await owner.release();
+        throw error;
+      }
+      return;
+    }
+    if (request.workerGrant) throw new Error("Worker browser grant requires a Worker Host");
     if (!this.browserToolsBroker) throw new Error("Browser hosting is unavailable");
     let unregister: (() => void) | undefined;
     const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
@@ -3025,11 +3081,14 @@ export class Session {
     if (msg.type === "provider.installation.update.subscribe.request")
       return this.subscribeProviderUpdates(msg);
     if (msg.type === "browser.automation.execute.response") {
-      if (source)
-        this.browserToolsBroker?.receiveResponse(
-          msg,
-          this.delivery.subscriptionIds(source, "browser-host"),
-        );
+      if (source) {
+        const ids = this.delivery.subscriptionIds(source, "browser-host");
+        if (this.workerHost) {
+          this.logicalHost?.getWorkerRuntime()?.browserGrants.receiveResponse(msg, ids);
+        } else {
+          this.browserToolsBroker?.receiveResponse(msg, ids);
+        }
+      }
       return Promise.resolve();
     }
     if (msg.type === "subscription.release.request") {
@@ -3647,6 +3706,7 @@ export class Session {
         return this.handleImportAgentRequest(msg);
       case "refresh_agent_request":
       case "refresh_active_agent_request":
+      case "refresh_scoped_active_agent_request":
         return this.handleRefreshAgentRequest(msg);
       case "cancel_agent_request":
         return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
@@ -4073,7 +4133,13 @@ export class Session {
   }
 
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
-    if (this.logicalHost) return;
+    if (
+      this.logicalHost &&
+      (binaryFrame.kind !== "terminal" ||
+        !this.logicalHost.terminalAvailable ||
+        this.logicalHost.signal.aborted)
+    )
+      return;
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
       return;
@@ -5758,14 +5824,19 @@ export class Session {
   private async handleRefreshAgentRequest(
     msg: Extract<
       SessionInboundMessage,
-      { type: "refresh_agent_request" | "refresh_active_agent_request" }
+      {
+        type:
+          | "refresh_agent_request"
+          | "refresh_active_agent_request"
+          | "refresh_scoped_active_agent_request";
+      }
     >,
   ): Promise<void> {
     const { agentId, requestId } = msg;
     this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);
 
     try {
-      if (msg.type === "refresh_active_agent_request" && !this.workerHost) {
+      if (msg.type !== "refresh_agent_request" && !this.workerHost) {
         throw new SessionRequestError("unavailable", "Active-agent refresh requires a Worker Host");
       }
       if (!this.workerHost) await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
@@ -5775,10 +5846,18 @@ export class Session {
       const refreshes =
         pendingAgentRefreshes.get(this.agentManager) ?? new Map<string, Promise<ManagedAgent>>();
       pendingAgentRefreshes.set(this.agentManager, refreshes);
-      const key = `${msg.type}:${agentId}`;
+      const expected =
+        msg.type === "refresh_scoped_active_agent_request" ? msg.expected : undefined;
+      const key = JSON.stringify([
+        msg.type,
+        agentId,
+        expected?.provider,
+        expected?.workspaceId,
+        expected?.cwd,
+      ]);
       let refresh = refreshes.get(key);
       if (!refresh) {
-        const started = this.refreshAgentFromPersistence(agentId, false);
+        const started = this.refreshAgentFromPersistence(agentId, false, expected);
         refresh = started;
         refreshes.set(key, started);
         void started
@@ -5844,6 +5923,7 @@ export class Session {
   private async refreshAgentFromPersistence(
     agentId: string,
     restoreArchived: boolean,
+    expected?: WorkerRefreshScope,
   ): Promise<ManagedAgent> {
     if (this.workerHost) {
       return this.agentManager.refreshWorkerAgentSession(
@@ -5852,6 +5932,7 @@ export class Session {
           pendingWorkerSends.get(this.agentManager)?.has(agentId) === true ||
           this.agentMessages.hasPending(agentId),
         restoreArchived,
+        expected,
       );
     }
     await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
@@ -9987,6 +10068,43 @@ export class Session {
         },
         "agent.session.send_agent_message",
       );
+      const host = this.logicalHost;
+      const worker = host?.getWorkerRuntime();
+      if (host && worker) {
+        const admission = host.admitSend(agentId, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg,
+            prompt: { prompt, uploadedImages },
+            agentManager: this.agentManager,
+            agentMessages: worker.agentMessages,
+            messageReceipts: worker.messageReceipts,
+            prepare: () => this.prepareAgentMessage(agentId, msg.text),
+            track: (sent) => this.trackWorkerSend(agentId, sent),
+            logger: this.sessionLogger,
+          }),
+        );
+        this.trackWorkerSend(agentId, admission);
+        const receipt = await admission;
+        this.emit({
+          type: "send_agent_message_response",
+          payload: {
+            requestId: msg.requestId,
+            agentId,
+            accepted: true,
+            ...(receipt
+              ? {
+                  deliveryStatus: receipt.status,
+                  activeTurnBehavior: receipt.activeTurnBehavior,
+                  guidance: receipt.guidance,
+                }
+              : {}),
+            error: null,
+          },
+        });
+        return;
+      }
       let queued!: () => void;
       const admitted = new Promise<void>((acceptAdmission) => {
         queued = acceptAdmission;
@@ -10044,7 +10162,7 @@ export class Session {
             this.agentManager,
             agentId,
             result.started,
-            this.workerHost ? this.logicalHost?.signal : this.delivery.requestSignal,
+            this.delivery.requestSignal,
           );
         }
       };
@@ -10064,10 +10182,6 @@ export class Session {
             send,
           })
         : send(async () => {});
-      if (this.workerHost) {
-        this.trackWorkerSend(agentId, sent);
-        this.logicalHost?.track(sent);
-      }
       void sent.catch((error) => {
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");

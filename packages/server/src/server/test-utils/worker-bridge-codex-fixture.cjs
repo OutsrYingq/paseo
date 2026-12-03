@@ -16,9 +16,11 @@ fs.appendFileSync("/workspace/starts", `${uid}\n`);
 
 function startTurn({ threadId, input }) {
   const text = input[0].text;
+  if (readThread(threadId).archived) throw new Error("Fixture thread is archived");
   const turn = { id: randomUUID(), status: "completed", error: null, items: [] };
   fs.appendFileSync("/workspace/requests", `${uid} ${text}\n`);
   const images = input.filter((block) => block.type === "image");
+  if (text === "hold-for-stop") process.title = `paseo-stop-${uid}`;
   if (images.length) fs.appendFileSync("/workspace/image-turns", `${text} ${images.length}\n`);
   notify("turn/started", { threadId, turn });
   const finish = () => {
@@ -31,14 +33,19 @@ function startTurn({ threadId, input }) {
     notify("item/completed", { threadId, turnId: turn.id, item });
     notify("turn/completed", { threadId, turn });
   };
-  if (text === "hold" || text === "hold-for-direct" || text === "image-a") {
+  if (
+    text === "hold" ||
+    text === "hold-for-direct" ||
+    text === "hold-for-stop" ||
+    text === "image-a"
+  ) {
     const gate = setInterval(() => {
       if (!fs.existsSync("/workspace/release")) return;
       clearInterval(gate);
       heldTurns.delete(turn.id);
       finish();
     }, 25);
-    if (text === "hold-for-direct") {
+    if (text === "hold-for-direct" || text === "hold-for-stop") {
       heldTurns.set(turn.id, () => {
         clearInterval(gate);
         heldTurns.delete(turn.id);
@@ -58,6 +65,7 @@ const handlers = {
   "collaborationMode/list": () => ({ data: [] }),
   "skills/list": () => ({ data: [] }),
   "thread/loaded/list": () => ({ data: [] }),
+  "thread/backgroundTerminals/list": () => ({ data: [], nextCursor: null }),
   "thread/start": () => {
     const thread = { id: randomUUID(), turns: [] };
     saveThread(thread);
@@ -66,6 +74,16 @@ const handlers = {
   "thread/read": ({ threadId, includeTurns }) => ({
     thread: includeTurns ? readThread(threadId) : { id: readThread(threadId).id },
   }),
+  "thread/archive": ({ threadId }) => {
+    const thread = readThread(threadId);
+    saveThread({ ...thread, archived: true });
+    return {};
+  },
+  "thread/unarchive": ({ threadId }) => {
+    const thread = { ...readThread(threadId), archived: false };
+    saveThread(thread);
+    return { thread };
+  },
   "thread/resume": ({ threadId }) => {
     fs.appendFileSync("/workspace/resumes", `${uid} ${threadId}\n`);
     return { thread: readThread(threadId) };
@@ -86,6 +104,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   try {
     send({ id, result: handlers[method](params) });
   } catch (error) {
-    send({ id, error: { code: -32000, message: String(error) } });
+    send({ id, error: { code: -32000, message: `${method}: ${String(error)}` } });
   }
 });

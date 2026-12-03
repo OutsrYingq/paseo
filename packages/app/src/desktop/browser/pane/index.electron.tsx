@@ -63,7 +63,7 @@ import { WORKSPACE_SECONDARY_HEADER_HEIGHT } from "@/constants/layout";
 import { defaultHostAppearance, resolveHostIcon } from "@/hosts/appearance";
 import { HostIconGlyph } from "@/hosts/host-icon-glyph";
 import { getOverlayRoot } from "@/lib/overlay-root";
-import { useHosts } from "@/runtime/host-runtime";
+import { useHosts, useHostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 import {
@@ -90,6 +90,7 @@ import {
 } from "../resident-webviews";
 import { useHostBrowserProxy, type BrowserProxyPaneState } from "../proxy";
 import { isAgentInputMovingFocus } from "../automation/focus-guard";
+import { grantWorkerFixture, useWorkerFixtureGrant } from "../automation/worker-grant.electron";
 import {
   createElementSelectorController,
   type BrowserElementSelection,
@@ -845,7 +846,14 @@ export function BrowserPane({
   const setBrowserViewport = useBrowserStore((state) => state.setBrowserViewport);
   const setBrowserRoutingMode = useBrowserStore((state) => state.setBrowserRoutingMode);
   const proxyState = useHostBrowserProxy({ serverId, routingMode: browser?.routingMode });
-  const activePartition = proxyState.kind === "ready" ? proxyState.partition : null;
+  const runtime = useHostRuntimeSnapshot(serverId);
+  const workerFixtureGrant = useWorkerFixtureGrant(serverId);
+  const fixture = workerFixtureGrant?.browserId === browserId ? workerFixtureGrant : undefined;
+  const activePartition =
+    fixture?.partition ?? (proxyState.kind === "ready" ? proxyState.partition : null);
+  const workerInfo = runtime?.client?.getLastServerInfoMessage();
+  const [grantPending, setGrantPending] = useState(false);
+  const [grantError, setGrantError] = useState<string | null>(null);
   const browserViewport = browser?.viewport ?? RESPONSIVE_BROWSER_VIEWPORT;
   const browserViewportRef = useRef(browserViewport);
   browserViewportRef.current = browserViewport;
@@ -879,6 +887,28 @@ export function BrowserPane({
   // scroll drift) and reused when the annotation card is submitted.
   const pendingScreenshotRef = useRef<AttachmentMetadata | undefined>(undefined);
   const [draftUrl, setDraftUrl] = useState(browser?.url ?? "https://example.com");
+  const handleGrant = useCallback(async () => {
+    setGrantError(null);
+    if (fixture) {
+      fixture.revoke();
+      return;
+    }
+    if (!runtime) return;
+    setGrantPending(true);
+    try {
+      await grantWorkerFixture({
+        snapshot: runtime,
+        workspaceId,
+        browserId,
+        cwd,
+        url: normalizeWorkspaceBrowserUrl(draftUrl),
+      });
+    } catch (error) {
+      setGrantError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setGrantPending(false);
+    }
+  }, [fixture, runtime, workspaceId, browserId, cwd, draftUrl]);
   const workspaceAttachmentScopeKey = useMemo(
     () => buildBrowserAttachmentScopeKey({ cwd, serverId, workspaceId }),
     [cwd, serverId, workspaceId],
@@ -1699,6 +1729,17 @@ export function BrowserPane({
       </View>
     );
   }
+  const desktopFixtureSupported = !!getDesktopHost()?.browser?.approveWorkerFixture;
+  const workerFixtureSupported = workerInfo?.features?.workerBrowserHosting === true;
+  let grantHint =
+    "Enter a loopback fixture URL above and grant it to the active Worker connection.";
+  if (!workerFixtureSupported) {
+    grantHint = "Update the Worker Host to grant Desktop browser access.";
+  } else if (!desktopFixtureSupported) {
+    grantHint = "Update the Desktop app to grant fixture access.";
+  } else if (fixture) {
+    grantHint = `Fixture access granted on ${runtime?.activeConnection?.endpoint ?? "this connection"}.`;
+  }
 
   return (
     <View style={styles.container}>
@@ -1804,6 +1845,29 @@ export function BrowserPane({
           </ToolbarButton>
         </View>
       </View>
+      {workerInfo?.features?.browserHosting === false ? (
+        <View style={styles.errorRow}>
+          <Button
+            size="sm"
+            variant="outline"
+            testID="worker-browser-fixture-grant"
+            disabled={
+              !fixture &&
+              (grantPending ||
+                !!workerFixtureGrant ||
+                !workerFixtureSupported ||
+                !runtime?.client?.isConnected ||
+                runtime.activeConnection?.type === "routed" ||
+                !desktopFixtureSupported ||
+                !workerInfo.permissions?.includes("workspace.write"))
+            }
+            onPress={handleGrant}
+          >
+            {fixture ? "Revoke Worker access" : "Grant Worker access"}
+          </Button>
+          <Text style={subtitleStyle}>{grantError ?? grantHint}</Text>
+        </View>
+      ) : null}
       {browser?.lastError ? (
         <View style={styles.errorRow}>
           <Text numberOfLines={1} style={errorTextStyle}>
@@ -1816,7 +1880,7 @@ export function BrowserPane({
         style={webviewWrapStyle}
         testID={`browser-webview-clip-${browserId}`}
       >
-        {proxyState.kind === "ready" ? (
+        {fixture || proxyState.kind === "ready" ? (
           <>
             {createElement("div", {
               ref: setWebviewHostNode,

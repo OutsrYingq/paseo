@@ -965,6 +965,11 @@ export interface AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
   ): Promise<AgentSession>;
+  /** Read one saved Worker result without registering a session or replaying its timeline. */
+  readWorkerAssistantResult?(
+    handle: AgentPersistenceHandle,
+    scope: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null>;
   /** Equal keys share availability and catalogue discovery within this configured client.
    * Include the execution environment and effective configuration; omit to use target identity.
    * force must not affect identity. Resolve before every cache lookup. */

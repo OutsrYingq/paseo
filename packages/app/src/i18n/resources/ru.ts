@@ -3154,10 +3154,16 @@ export const ru: TranslationResources = {
           update: "Обновить навык",
           delete: "Удалить навык",
         },
+        workerManaged:
+          "Добавьте навык paseo-worker-orchestration в разделе Skills среды Agent Platform. Новые сеансы обнаруживают его при запуске. Список установленных навыков отображается в Agent Platform.",
       },
       tools: {
         instructionsTitle: "Инструкции",
         toolsTitle: "Инструменты агентов",
+        workerCreate: "Создать дочернего агента Worker",
+        workerResult: "Прочитать результат дочернего агента Worker",
+        workerHint:
+          "Отключение действует сразу. Чтобы получить ранее недоступные инструменты, начните новый сеанс. Codex сохраняет исходные инструменты при возобновлении сеанса.",
       },
       orchestration: {
         title: "Оркестрация",

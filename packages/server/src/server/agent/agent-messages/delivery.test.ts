@@ -2,6 +2,44 @@ import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
 import { expect, test, vi } from "vitest";
 import { createAgentMessageDelivery, parseAgentMessages } from "./index.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
+import { workerMessageHeld } from "./delivery.js";
+
+test("Worker Stop retains queued work but leaves an unacknowledged provider attempt unknown", async () => {
+  let stop!: (id: string) => void;
+  const attempted = Promise.withResolvers<void>();
+  const provider = Promise.withResolvers<"steered">();
+  const lost = new Error("provider response lost");
+  const retained: string[] = [];
+  const delivery = createAgentMessageDelivery({
+    onStop: (notify) => {
+      stop = notify;
+      return () => {};
+    },
+    dispatch: async (request) => {
+      expect(request.messageIds).toEqual(["attempted"]);
+      expect(request.admit()).toBe(true);
+      attempted.resolve();
+      return provider.promise;
+    },
+    onError: () => {},
+  });
+  const enqueue = (messageId: string) =>
+    delivery.enqueue({
+      recipientId: "agent",
+      messageId,
+      prompt: messageId,
+      retainOnStop: () => retained.push(messageId),
+    });
+  const first = enqueue("attempted");
+  await attempted.promise;
+  const second = enqueue("held");
+  stop("agent");
+  provider.reject(lost);
+  await expect(first.dispatched).rejects.toBe(lost);
+  await expect(second.dispatched).rejects.toBe(workerMessageHeld);
+  expect(retained).toEqual(["held"]);
+  await delivery.close(new Error("Host retired"));
+});
 
 function createClock() {
   let now = 0;

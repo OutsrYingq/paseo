@@ -522,6 +522,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "workerBrowser": {
+                    "type": "boolean"
                   }
                 }
               },

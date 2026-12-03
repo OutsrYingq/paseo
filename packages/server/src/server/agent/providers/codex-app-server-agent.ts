@@ -9,6 +9,7 @@ import {
   type AgentCapabilityFlags,
   type AgentClient,
   type AgentCreateSessionOptions,
+  type AgentDraftControls,
   type AgentOptionControl,
   type AgentLaunchContext,
   type AgentResumeSessionOptions,
@@ -121,6 +122,7 @@ import {
   type CodexHistoryRow,
   type CodexHistoryStatus,
   CodexThreadHistoryTooLargeError,
+  readCodexLastAssistantResult,
   readCodexThreadHistory,
 } from "./codex/thread-history.js";
 import {
@@ -1090,6 +1092,39 @@ const CodexModelListResponseSchema = z.object({
     )
     .optional(),
 });
+
+function codexModelFor(models: readonly CodexModel[], modelId: string | undefined) {
+  return modelId
+    ? models.find((model) => model.id === modelId || model.model === modelId)
+    : (models.find((model) => model.isDefault) ?? models[0]);
+}
+
+function codexSupportsUnadvertisedFlex(userAgent: unknown): boolean {
+  return (
+    typeof userAgent === "string" &&
+    codexVersionAtLeast(userAgent, CODEX_UNADVERTISED_FLEX_MIN_VERSION)
+  );
+}
+
+function isCodexPlanMode(name: string): boolean {
+  const lowerName = name.toLowerCase();
+  return lowerName.includes("plan") || lowerName.includes("read");
+}
+
+function resolveCodexServiceTier(
+  requested: string | null,
+  tiers: readonly CodexServiceTier[],
+  hasModels: boolean,
+): string | null {
+  if (requested === "default") return requested;
+  // Flex needs catalog support or a Codex version that accepts it without a catalog entry.
+  if (!hasModels && requested !== "flex") return requested;
+  // `fast` names whichever tier the model calls Fast.
+  if (requested === "fast" && !tiers.some((tier) => tier.id === "fast")) {
+    return tiers.find((tier) => tier.name.toLowerCase() === "fast")?.id ?? null;
+  }
+  return tiers.some((tier) => tier.id === requested) ? requested : null;
+}
 
 /**
  * Read the newest `window.limit` threads Codex knows about.
@@ -4125,9 +4160,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     try {
       const userAgent = toObjectRecord(initialized)?.userAgent;
       this.threadRollbackAvailable = codexServerHasThreadRollback(userAgent);
-      this.supportsUnadvertisedFlex =
-        typeof userAgent === "string" &&
-        codexVersionAtLeast(userAgent, CODEX_UNADVERTISED_FLEX_MIN_VERSION);
+      this.supportsUnadvertisedFlex = codexSupportsUnadvertisedFlex(userAgent);
       this.supportsInstructionSnapshots =
         typeof userAgent === "string" && codexVersionAtLeast(userAgent, [0, 121, 0]);
       if (
@@ -4336,7 +4369,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.collaborationModes.find((entry) => predicate(entry.name.toLowerCase()));
 
     if (target === "plan") {
-      return findByName((name) => name.includes("plan") || name.includes("read")) ?? null;
+      return this.collaborationModes.find((entry) => isCodexPlanMode(entry.name)) ?? null;
     }
 
     return (
@@ -4357,11 +4390,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private validateWorkerResumeOptions(): void {
     const overrides = this.workerOverrides;
     if (!overrides?.model && !overrides?.thinkingOptionId) return;
-    const model = this.config.model
-      ? this.speedModels.find(
-          (entry) => entry.id === this.config.model || entry.model === this.config.model,
-        )
-      : (this.speedModels.find((entry) => entry.isDefault) ?? this.speedModels[0]);
+    const model = codexModelFor(this.speedModels, this.config.model);
     if (!model)
       throw new Error(`Unavailable Worker Codex model '${this.config.model ?? "default"}'`);
     if (
@@ -4409,11 +4438,7 @@ export class CodexAppServerAgentSession implements AgentSession {
    * below all read this, so what the control offers is what the session will run.
    */
   private offeredServiceTiers(): CodexServiceTier[] {
-    const selectedModel = this.config.model
-      ? this.speedModels.find(
-          (model) => model.id === this.config.model || model.model === this.config.model,
-        )
-      : (this.speedModels.find((model) => model.isDefault) ?? this.speedModels[0]);
+    const selectedModel = codexModelFor(this.speedModels, this.config.model);
     return codexSpeedTiers(selectedModel?.serviceTiers ?? [], this.supportsUnadvertisedFlex);
   }
 
@@ -4437,15 +4462,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private resolveServiceTier(requested: string | null): string | null {
-    if (requested === "default") return requested;
-    // Flex needs catalog support or a Codex version that can send it without a catalog entry.
-    if (this.speedModels.length === 0 && requested !== "flex") return requested;
-    const tiers = this.offeredServiceTiers();
-    // `fast` names whichever tier the model calls Fast.
-    if (requested === "fast" && !tiers.some((tier) => tier.id === "fast")) {
-      return tiers.find((tier) => tier.name.toLowerCase() === "fast")?.id ?? null;
-    }
-    return tiers.some((tier) => tier.id === requested) ? requested : null;
+    return resolveCodexServiceTier(
+      requested,
+      this.offeredServiceTiers(),
+      this.speedModels.length > 0,
+    );
   }
 
   private rememberPlanResult(item: ToolCallTimelineItem): void {
@@ -5084,7 +5105,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
-      const authority = this.workerTools?.tools.size ? workerAdmission.getStore() : undefined;
+      const authority =
+        this.workerTools?.tools.size &&
+        (!this.resumeHandle || this.resumeHandle.metadata?.workerNativeTools === true)
+          ? workerAdmission.getStore()
+          : undefined;
       if (authority) {
         this.workerToolTurn = {
           authority,
@@ -8351,6 +8376,7 @@ const WORKER_CODEX_CAPABILITIES: AgentCapabilityFlags = {
 
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
+  readonly listControls?: AgentClient["listControls"];
   get capabilities(): AgentCapabilityFlags {
     return this.deps.workerBridge ? WORKER_CODEX_CAPABILITIES : CODEX_APP_SERVER_CAPABILITIES;
   }
@@ -8396,7 +8422,9 @@ export class CodexAppServerAgentClient implements AgentClient {
     private readonly logger: Logger,
     private readonly runtimeSettings?: ProviderRuntimeSettings,
     private readonly deps: CodexAppServerAgentDeps = {},
-  ) {}
+  ) {
+    if (deps.workerBridge) this.listControls = (config) => this.listWorkerDraftControls(config);
+  }
 
   private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
     const installed = await this.resolveInstalledCommand();
@@ -8568,7 +8596,7 @@ export class CodexAppServerAgentClient implements AgentClient {
 
   private async startAppServer(
     options: { signal?: AbortSignal; workerCwd?: string; agentId?: string } = {},
-  ): Promise<CodexAppServerClient> {
+  ) {
     const environment = this.deps.workerBridge ? {} : buildCodexAppServerEnv(this.runtimeSettings);
     const spawn = await this.prepareAppServerSpawn({
       environment,
@@ -8576,7 +8604,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       agentId: options.agentId,
       workerCatalogProbe: options.agentId ? undefined : true,
     });
-    const { client } = await codexAppServerStartup.start({
+    return await codexAppServerStartup.start({
       stateDirKey: this.deps.workerBridge?.startupKey ?? codexStartupStateDirKey(environment),
       spawn,
       createClient: (child) => new CodexAppServerClient(child, this.logger),
@@ -8584,7 +8612,6 @@ export class CodexAppServerAgentClient implements AgentClient {
       logger: this.logger,
       signal: options.signal,
     });
-    return client;
   }
 
   async createSession(
@@ -8676,6 +8703,36 @@ export class CodexAppServerAgentClient implements AgentClient {
     );
     await session.connect();
     return session;
+  }
+
+  async readWorkerAssistantResult(
+    handle: AgentPersistenceHandle,
+    { agentId, cwd, signal }: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null> {
+    const bridge = this.deps.workerBridge;
+    if (!bridge) throw new Error("Worker Codex result reading is unavailable");
+    const spawn = await this.prepareAppServerSpawn({ environment: {}, agentId, workerCwd: cwd });
+    const { client } = await codexAppServerStartup.start({
+      stateDirKey: bridge.startupKey,
+      spawn: async () => spawn(),
+      createClient: (child) => new CodexAppServerClient(child, this.logger),
+      initializeParams: buildCodexAppServerInitializeParams(),
+      logger: this.logger,
+      signal,
+    });
+    try {
+      return await readCodexLastAssistantResult(
+        {
+          request: (method, params) => {
+            signal?.throwIfAborted();
+            return client.request(method, params, 5_000);
+          },
+        },
+        handle.sessionId,
+      );
+    } finally {
+      await client.dispose();
+    }
   }
 
   async listImportableSessions(
@@ -8805,7 +8862,7 @@ export class CodexAppServerAgentClient implements AgentClient {
 
     try {
       await runProviderRefreshActivity(context, "app-server.start", async () => {
-        client = await this.startAppServer({ signal: context?.signal, workerCwd });
+        ({ client } = await this.startAppServer({ signal: context?.signal, workerCwd }));
         if (context?.signal.aborted) await dispose();
       });
       if (!client) throw new Error("Codex app-server did not start");
@@ -8837,6 +8894,47 @@ export class CodexAppServerAgentClient implements AgentClient {
     }
   }
 
+  private async listWorkerDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
+    const options = config.providerOptions ?? {};
+    if (!config.model) return { controls: [], options };
+    if (config.modeId !== undefined) validateCodexMode(config.modeId);
+    const validatedOptions = validateProviderOptions("codex", CodexProviderOptionsSchema, options);
+    const requested = readCodexServiceTier(validatedOptions ?? {});
+
+    const { client, initialized } = await this.startAppServer({ workerCwd: config.cwd });
+    let draft: AgentDraftControls;
+    try {
+      const models = CodexModelListResponseSchema.parse(
+        await client.request("model/list", {}),
+      ).data;
+      if (!models) throw new Error("Codex model/list returned no model data");
+      const modes = z
+        .object({ data: z.array(z.object({ name: z.string() })) })
+        .parse(await client.request("collaborationMode/list", {})).data;
+      const model = codexModelFor(models, config.model);
+      const tiers = codexSpeedTiers(
+        model?.serviceTiers ?? [],
+        codexSupportsUnadvertisedFlex(toObjectRecord(initialized)?.userAgent),
+      );
+      const resolved = resolveCodexServiceTier(requested, tiers, models.length > 0);
+      draft = {
+        controls: buildCodexControls({
+          serviceTiers: tiers,
+          planModeAvailable: modes.some(({ name }) => isCodexPlanMode(name)),
+        }),
+        options:
+          requested === resolved ? options : { ...options, service_tier: resolved ?? "default" },
+      };
+    } catch (error) {
+      await client.dispose().catch((disposeError) => {
+        this.logger.warn({ err: disposeError }, "Failed to dispose Worker Codex draft probe");
+      });
+      throw error;
+    }
+    await client.dispose();
+    return draft;
+  }
+
   async archiveNativeSession(handle: AgentPersistenceHandle, agentId?: string): Promise<void> {
     await this.updateNativeThreadArchiveState(handle, "archive", agentId);
   }
@@ -8856,7 +8954,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       throw new Error("Worker Codex requires a stable agent ID to change native archive state");
     }
 
-    const client = await this.startAppServer({
+    const { client } = await this.startAppServer({
       agentId,
       workerCwd: typeof handle.metadata?.cwd === "string" ? handle.metadata.cwd : undefined,
     });

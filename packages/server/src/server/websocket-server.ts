@@ -496,7 +496,7 @@ interface SessionConnectionBase {
   permissionCeiling?: readonly DaemonPermission[];
   session: Session;
   logicalHost?: LogicalHost;
-  workerAuthority?: WorkerAuthority;
+  workerAuthorities?: WeakMap<WebSocketLike, WorkerAuthority>;
   releaseWorkerHost?: () => void;
   principalId: string;
   sessionKey: string;
@@ -927,7 +927,7 @@ export class VoiceAssistantWebSocketServer {
         workspaceRegistry: logicalHost.workspaces,
         directorySync: logicalHost.directorySync,
         daemonConfigStore: logicalHost.configStore,
-        terminalManager: null,
+        terminalManager: logicalHost.terminals ?? null,
         serverId: logicalHost.identity.serverId,
       };
     }
@@ -2034,7 +2034,9 @@ export class VoiceAssistantWebSocketServer {
     }
     connection.permissionCeiling = message.sessionPermissions;
     if (pending.logicalHost) {
-      connection.workerAuthority = new WorkerAuthority(pending.logicalHost, admitted.permissions);
+      connection.workerAuthorities = new WeakMap([
+        [ws, new WorkerAuthority(pending.logicalHost, admitted.permissions)],
+      ]);
       connection.releaseWorkerHost = releaseWorkerHost;
     }
     connection.session.setRouted(message.routed === true);
@@ -2252,6 +2254,12 @@ export class VoiceAssistantWebSocketServer {
     }
     existing.permissionCeiling = message.sessionPermissions;
     existing.session.setPermissions(pending.admission!.permissions);
+    if (existing.logicalHost && existing.workerAuthorities) {
+      existing.workerAuthorities.set(
+        ws,
+        new WorkerAuthority(existing.logicalHost, pending.admission!.permissions),
+      );
+    }
     existing.session.setRouted(message.routed === true);
     this.assignHostSource(existing, message, pending.admission!.principalId);
     const newAppVersion = message.appVersion ?? null;
@@ -2317,6 +2325,17 @@ export class VoiceAssistantWebSocketServer {
         sourceId: session.getHostSourceId(),
         permissions: session.getPermissions(),
         features: {
+          ...(logicalHost.terminalAvailable && session.getPermissions().includes("workspace.write")
+            ? {
+                workspaceTerminals: true,
+                terminalCollection: true,
+                "terminal-restore-modes": true,
+                "terminal-input-mode-replay": true,
+                "terminal-size-ownership": true,
+                "terminal-palette-ownership": true,
+                "terminal-grapheme-widths": true,
+              }
+            : {}),
           ...(logicalHost.getWorkerRuntime()
             ? {
                 creationLifecycle: true,
@@ -2335,7 +2354,9 @@ export class VoiceAssistantWebSocketServer {
                 agentTimelinePromptIndex: true,
                 agentConfigApply: true,
                 providerOptionControls: true,
+                networkTunnel: false,
                 providersSnapshot: true,
+                workerOrchestration: true,
                 entityMetadata: true,
               }
             : {}),
@@ -2343,6 +2364,7 @@ export class VoiceAssistantWebSocketServer {
           binaryChunkingV1: true,
           ownedSubscriptions: true,
           browserHosting: false,
+          ...(logicalHost.getWorkerRuntime() ? { workerBrowserHosting: true } : {}),
           explicitEventSubscriptions: true,
           stableProjectIdentity: true,
           workspaceSortTimes: true,
@@ -3195,7 +3217,7 @@ export class VoiceAssistantWebSocketServer {
       );
     }
     const startMs = performance.now();
-    const authority = activeConnection.workerAuthority;
+    const authority = activeConnection.workerAuthorities?.get(ws);
     if (authority) {
       authority.assertAllowed();
       await authority.track(

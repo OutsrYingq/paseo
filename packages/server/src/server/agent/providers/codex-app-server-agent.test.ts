@@ -218,6 +218,73 @@ function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStr
   };
 }
 
+test.each(["fast", "standard", "failed"] as const)(
+  "reads Worker Codex draft controls for %s and reaps the probe",
+  async (scenario) => {
+    const cwd = "/workspace/project";
+    const appServer = createFakeCodexAppServer({
+      "model/list": () => ({
+        data: [
+          { id: "standard", isDefault: true },
+          {
+            id: "fast",
+            serviceTiers: [{ id: "priority", name: "Fast", description: "Fast processing" }],
+          },
+        ],
+      }),
+      "collaborationMode/list": () => {
+        if (scenario === "failed") throw new Error("Worker collaboration modes unavailable");
+        return { data: [{ name: "Plan" }] };
+      },
+    });
+    const onExit = vi.fn();
+    appServer.child.once("exit", onExit);
+    const launch = vi.fn(() => appServer.child);
+    const logger = createTestLogger();
+    const provider = new CodexAppServerAgentClient(logger, undefined, {
+      workerBridge: { startupKey: `worker-draft-${scenario}`, launch },
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      resolveWorkerWorkspaceCwd: async () => cwd,
+      logger,
+    });
+
+    const result = manager.listDraftControls(
+      createConfig({
+        cwd,
+        model: scenario === "failed" ? "fast" : scenario,
+        providerOptions: { service_tier: "fast" },
+      }),
+    );
+    if (scenario === "failed") {
+      await expect(result).rejects.toThrow("Worker collaboration modes unavailable");
+    } else {
+      const draft = await result;
+      expect(draft.options).toEqual({
+        service_tier: scenario === "fast" ? "priority" : "default",
+      });
+      expect(draft.controls).toContainEqual(expect.objectContaining({ key: "plan_mode" }));
+      const speed = draft.controls.find((control) => control.key === "service_tier");
+      if (scenario === "fast") {
+        expect(speed).toMatchObject({
+          choices: expect.arrayContaining([{ value: "priority", label: "Fast" }]),
+        });
+      } else {
+        expect(speed).toBeUndefined();
+      }
+    }
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cwd, launch: "codex-app-server" }),
+    );
+    expect(appServer.requests().map(({ method }) => method)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^thread\//)]),
+    );
+    expect(onExit).toHaveBeenCalledOnce();
+    expect(manager.listAgents()).toEqual([]);
+  },
+);
+
 test("dispatches a same-workspace child and reads its result through Worker Codex tool calls", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "paseo-native-worker-tools-"));
   const logger = createTestLogger();
@@ -233,7 +300,19 @@ test("dispatches a same-workspace child and reads its result through Worker Code
   const childApp = createFakeCodexAppServer({
     "thread/start": () => ({ thread: { id: "child-thread" } }),
   });
-  const launches = [parentApp.child, childApp.child];
+  const coldChildApp = createFakeCodexAppServer({
+    "thread/read": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", includeTurns: false });
+      return { thread: { id: "child-thread", historyMode: "paginated" } };
+    },
+    "thread/items/list": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", sortDirection: "desc", limit: 32 });
+      return {
+        data: [{ turnId: "child-turn", item: { type: "agentMessage", text: "6×7 = 42" } }],
+      };
+    },
+  });
+  const launches = [parentApp.child, childApp.child, coldChildApp.child];
   const provider = new CodexAppServerAgentClient(logger, undefined, {
     workerBridge: {
       startupKey: home,
@@ -337,6 +416,27 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     const result = await invoke(1002, "get_agent_result", { agentId });
     expect(result.success).toBe(true);
     expect(JSON.parse(result.contentItems[0]!.text)).toMatchObject({ agentId, result: "6×7 = 42" });
+
+    await agentManager.closeAgent(agentId);
+    const cold = await invoke(1004, "get_agent_result", { agentId });
+    expect(cold.success).toBe(true);
+    expect(JSON.parse(cold.contentItems[0]!.text)).toMatchObject({
+      agentId,
+      status: "closed",
+      result: "6×7 = 42",
+    });
+    expect(agentManager.getAgent(agentId)).toBeNull();
+    expect(coldChildApp.requests().some((request) => request.method === "thread/resume")).toBe(
+      false,
+    );
+
+    await host.patchConfig({
+      providers: { codex: { paseoTools: { disabledTools: ["get_agent_result"] } } },
+    });
+    const disabled = await invoke(1005, "get_agent_result", { agentId });
+    expect(disabled.success).toBe(false);
+    expect(disabled.contentItems[0]?.text).toContain("disabled by provider policy");
+    await host.patchConfig({ providers: { codex: { paseoTools: { disabledTools: [] } } } });
 
     await host.workspaces.update(workspaceId, (record) => ({
       ...record,
