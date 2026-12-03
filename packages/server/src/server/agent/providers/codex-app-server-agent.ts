@@ -122,6 +122,7 @@ import {
   type CodexHistoryRow,
   type CodexHistoryStatus,
   CodexThreadHistoryTooLargeError,
+  readCodexLastAssistantResult,
   readCodexThreadHistory,
 } from "./codex/thread-history.js";
 import {
@@ -5104,7 +5105,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
-      const authority = this.workerTools?.tools.size ? workerAdmission.getStore() : undefined;
+      const authority =
+        this.workerTools?.tools.size &&
+        (!this.resumeHandle || this.resumeHandle.metadata?.workerNativeTools === true)
+          ? workerAdmission.getStore()
+          : undefined;
       if (authority) {
         this.workerToolTurn = {
           authority,
@@ -8698,6 +8703,36 @@ export class CodexAppServerAgentClient implements AgentClient {
     );
     await session.connect();
     return session;
+  }
+
+  async readWorkerAssistantResult(
+    handle: AgentPersistenceHandle,
+    { agentId, cwd, signal }: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null> {
+    const bridge = this.deps.workerBridge;
+    if (!bridge) throw new Error("Worker Codex result reading is unavailable");
+    const spawn = await this.prepareAppServerSpawn({ environment: {}, agentId, workerCwd: cwd });
+    const { client } = await codexAppServerStartup.start({
+      stateDirKey: bridge.startupKey,
+      spawn: async () => spawn(),
+      createClient: (child) => new CodexAppServerClient(child, this.logger),
+      initializeParams: buildCodexAppServerInitializeParams(),
+      logger: this.logger,
+      signal,
+    });
+    try {
+      return await readCodexLastAssistantResult(
+        {
+          request: (method, params) => {
+            signal?.throwIfAborted();
+            return client.request(method, params, 5_000);
+          },
+        },
+        handle.sessionId,
+      );
+    } finally {
+      await client.dispose();
+    }
   }
 
   async listImportableSessions(

@@ -100,6 +100,52 @@ async function readThreadMetadata(client: CodexThreadHistoryClient, threadId: st
   ).thread;
 }
 
+/** Read a bounded tail for Worker delegation. Legacy history has a single capped reply. */
+export async function readCodexLastAssistantResult(
+  client: CodexThreadHistoryClient,
+  threadId: string,
+): Promise<string | null> {
+  function assistantText(value: unknown): string | undefined {
+    if (!value || typeof value !== "object") return;
+    const item = value as Record<string, unknown>;
+    if (item.type === "agentMessage" && typeof item.text === "string" && item.text.trim()) {
+      return item.text;
+    }
+  }
+  const mode = await readCodexThreadHistoryMode(client, threadId);
+  if (mode === "legacy") {
+    const { thread } = CodexLegacyThreadReadSchema.parse(
+      await client.request("thread/read", { threadId, includeTurns: true }),
+    );
+    for (let i = thread.turns.length - 1; i >= 0; i--) {
+      const items = thread.turns[i]!.items;
+      for (let j = items.length - 1; j >= 0; j--) {
+        const text = assistantText(items[j]);
+        if (text !== undefined) return text;
+      }
+    }
+    return null;
+  }
+  let cursor: string | undefined;
+  for (let page = 0; page < 2; page++) {
+    const response = CodexItemsPageSchema.parse(
+      await client.request("thread/items/list", {
+        threadId,
+        limit: 32,
+        sortDirection: "desc",
+        cursor,
+      }),
+    );
+    for (const { item } of response.data) {
+      const text = assistantText(item);
+      if (text !== undefined) return text;
+    }
+    if (!response.nextCursor) return null;
+    cursor = response.nextCursor;
+  }
+  throw new Error("The latest assistant result is outside the Worker history read limit");
+}
+
 function readHistoryStatus(
   threadStatus: unknown,
   latestTurnStatus?: unknown,

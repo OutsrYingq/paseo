@@ -62,10 +62,13 @@ type TargetSkills = Map<string, SkillFiles>;
  */
 async function listBundledSkills(sourceDir: string): Promise<string[]> {
   const entries = await fs.readdir(sourceDir, { withFileTypes: true }).catch(() => []);
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort(compareStrings);
+  return (
+    entries
+      // AP owns delivery, inventory, and removal of the Worker skill.
+      .filter((entry) => entry.isDirectory() && entry.name !== "paseo-worker-orchestration")
+      .map((entry) => entry.name)
+      .sort(compareStrings)
+  );
 }
 
 /** Every name Paseo owns on disk: what it ships now plus what it used to ship. */

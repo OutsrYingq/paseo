@@ -5051,6 +5051,34 @@ export class AgentManager {
     return await this.getLastAssistantMessageFromStores(agentId);
   }
 
+  readWorkerAssistantResult(
+    record: StoredAgentRecord,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    return this.runLifecycleMutation(record.id, async () => {
+      const current = await this.readWorkerAgentRecord(record.id);
+      if (
+        current.archivedAt ||
+        current.workspaceId !== record.workspaceId ||
+        current.cwd !== record.cwd ||
+        current.provider !== record.provider ||
+        getParentAgentIdFromLabels(current.labels) !== getParentAgentIdFromLabels(record.labels)
+      ) {
+        throw new Error("Worker child changed before its result could be read");
+      }
+      if (this.agents.has(record.id)) return this.getLastAssistantMessage(record.id);
+      if (!current.persistence) return null;
+      const handle = this.requireWorkerResumeHandle(current);
+      const cwd = await this.resolveWorkerWorkspaceCwd!(current.workspaceId);
+      if (cwd !== record.cwd) throw new Error("Worker child workspace changed");
+      signal?.throwIfAborted();
+      const client = this.requireClient(current.provider);
+      if (!client.readWorkerAssistantResult)
+        throw new Error("Worker result reading is unavailable");
+      return client.readWorkerAssistantResult(handle, { agentId: current.id, cwd, signal });
+    });
+  }
+
   private getLastAssistantMessageFromTimeline(
     timeline: readonly AgentTimelineItem[],
   ): string | null {
@@ -7371,6 +7399,7 @@ export class AgentManager {
     const useNativeTools =
       this.paseoToolsEnabled &&
       isPaseoToolPolicyEnabled(paseoToolPolicy) &&
+      this.allowsNativeToolsForOpening(opening) &&
       client.capabilities.supportsNativePaseoTools;
     if (
       this.paseoToolCatalogFactory &&
@@ -7384,6 +7413,19 @@ export class AgentManager {
       if (useNativeTools) context.paseoTools = catalog;
     }
     return context;
+  }
+
+  private allowsNativeToolsForOpening(opening?: {
+    purpose: PluginSessionOpenRequest["purpose"];
+    workspaceId?: string | null;
+    labels?: Record<string, string>;
+  }): boolean {
+    if (!this.resolveWorkerWorkspaceCwd) return true;
+    return Boolean(
+      opening?.purpose === "interactive" &&
+      opening.workspaceId &&
+      !getParentAgentIdFromLabels(opening.labels),
+    );
   }
 
   private resolveProviderLaunchConfig(

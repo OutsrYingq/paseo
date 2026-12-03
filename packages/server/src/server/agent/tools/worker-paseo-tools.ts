@@ -38,27 +38,30 @@ export function createWorkerPaseoToolCatalog(options: {
     const permission = name === createName ? "workspace.write" : "workspace.read";
     if (!authority.hasPermission(permission)) throw new Error(`Worker tool requires ${permission}`);
     const parent = callerAgentId ? agentManager.getAgent(callerAgentId) : null;
-    if (
-      !parent?.workspaceId ||
-      parent.internal ||
-      parent.lifecycle === "closed" ||
-      getParentAgentIdFromLabels(parent.labels) ||
-      (parent.provider !== "codex" && parent.provider !== "omp")
-    ) {
+    if (!parent?.workspaceId) {
       throw new Error("Worker orchestration requires a root agent in a registered workspace");
-    }
-    const policy = resolvePaseoToolPolicy(parent.provider, host.configStore.get().providers);
-    if (!isPaseoToolEnabled(policy, name)) {
-      throw new Error("Worker tool disabled by provider policy");
     }
     const workspaceId = parent.workspaceId;
     const cwd = requireWorkerWorkspacePath(await host.workspaces.get(workspaceId));
-    if (parent.cwd !== cwd || agentManager.getAgent(parent.id)?.workspaceId !== workspaceId) {
+    const live = agentManager.getAgent(parent.id);
+    if (
+      !live ||
+      live.workspaceId !== workspaceId ||
+      live.cwd !== cwd ||
+      live.internal ||
+      live.lifecycle === "closed" ||
+      getParentAgentIdFromLabels(live.labels) ||
+      (live.provider !== "codex" && live.provider !== "omp")
+    ) {
       throw new Error("Worker parent is no longer in its registered workspace");
     }
     authority.assertAllowed();
     signal?.throwIfAborted();
-    return { authority, parent, workspaceId, cwd };
+    const policy = resolvePaseoToolPolicy(live.provider, host.configStore.get().providers);
+    if (!isPaseoToolEnabled(policy, name)) {
+      throw new Error("Worker tool disabled by provider policy");
+    }
+    return { authority, parent: live, workspaceId, cwd };
   }
 
   if (isPaseoToolEnabled(paseoToolPolicy, createName)) {
@@ -153,7 +156,7 @@ export function createWorkerPaseoToolCatalog(options: {
       inputSchema: resultInput,
       async handler(input, context) {
         const { agentId } = resultInput.parse(input);
-        const { parent, cwd, workspaceId } = await authorize(resultName, context);
+        const { authority, parent, cwd, workspaceId } = await authorize(resultName, context);
         const requireChild = async () => {
           const record = await host.agents.get(agentId);
           const child = agentManager.getAgent(agentId);
@@ -163,16 +166,28 @@ export function createWorkerPaseoToolCatalog(options: {
             record?.archivedAt ||
             target.internal ||
             target.workspaceId !== workspaceId ||
+            target.provider !== parent.provider ||
             target.cwd !== cwd ||
             getParentAgentIdFromLabels(target.labels) !== parent.id
           ) {
             throw new Error("Worker child is not available in this workspace");
           }
-          return child;
+          return { child, record };
         };
-        await requireChild();
-        const lastMessage = await agentManager.getLastAssistantMessage(agentId);
-        const child = await requireChild();
+        const { record } = await requireChild();
+        const lastMessage = record
+          ? await authority.track(
+              workerAdmission.run(authority, () =>
+                agentManager.readWorkerAssistantResult(
+                  record,
+                  context.signal
+                    ? AbortSignal.any([authority.signal, context.signal])
+                    : authority.signal,
+                ),
+              ),
+            )
+          : await agentManager.getLastAssistantMessage(agentId);
+        const { child } = await requireChild();
         const current = await authorize(resultName, context);
         if (current.workspaceId !== workspaceId || current.cwd !== cwd) {
           throw new Error("Worker workspace changed before child result was read");

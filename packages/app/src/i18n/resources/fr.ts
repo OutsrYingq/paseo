@@ -3168,10 +3168,16 @@ export const fr: TranslationResources = {
           update: "Mettre à jour le skill",
           delete: "Supprimer le skill",
         },
+        workerManaged:
+          "Injectez le skill paseo-worker-orchestration depuis le panneau Skills de l’environnement Agent Platform. Les nouvelles sessions le détectent au démarrage. Consultez les skills installés dans Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instructions",
         toolsTitle: "Outils des agents",
+        workerCreate: "Créer un agent enfant du Worker",
+        workerResult: "Lire le résultat de l’agent enfant",
+        workerHint:
+          "La désactivation est immédiate. Démarrez une nouvelle session pour obtenir les outils qu’elle n’avait pas. Codex conserve ses définitions d’outils initiales à la reprise.",
       },
       orchestration: {
         title: "Orchestration",

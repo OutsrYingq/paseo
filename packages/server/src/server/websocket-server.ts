@@ -2337,6 +2337,7 @@ export class VoiceAssistantWebSocketServer {
                 providerOptionControls: true,
                 networkTunnel: false,
                 providersSnapshot: true,
+                workerOrchestration: true,
                 entityMetadata: true,
               }
             : {}),

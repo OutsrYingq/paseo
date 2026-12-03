@@ -3065,10 +3065,16 @@ export const zhCN: TranslationResources = {
           update: "更新 skill",
           delete: "删除 skill",
         },
+        workerManaged:
+          "在 Agent Platform 的环境 Skills 面板中注入 paseo-worker-orchestration Skill。新会话在启动时发现它。请在 Agent Platform 查看已安装的 Skills。",
       },
       tools: {
         instructionsTitle: "指令",
         toolsTitle: "代理工具",
+        workerCreate: "创建 Worker 子 Agent",
+        workerResult: "读取 Worker 子 Agent 结果",
+        workerHint:
+          "禁用立即生效。启动新会话才能获得此前未加载的工具。Codex 恢复会话时保留原有工具定义。",
       },
       orchestration: {
         title: "编排",

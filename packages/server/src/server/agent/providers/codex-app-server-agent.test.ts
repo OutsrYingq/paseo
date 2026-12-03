@@ -300,7 +300,19 @@ test("dispatches a same-workspace child and reads its result through Worker Code
   const childApp = createFakeCodexAppServer({
     "thread/start": () => ({ thread: { id: "child-thread" } }),
   });
-  const launches = [parentApp.child, childApp.child];
+  const coldChildApp = createFakeCodexAppServer({
+    "thread/read": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", includeTurns: false });
+      return { thread: { id: "child-thread", historyMode: "paginated" } };
+    },
+    "thread/items/list": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", sortDirection: "desc", limit: 32 });
+      return {
+        data: [{ turnId: "child-turn", item: { type: "agentMessage", text: "6×7 = 42" } }],
+      };
+    },
+  });
+  const launches = [parentApp.child, childApp.child, coldChildApp.child];
   const provider = new CodexAppServerAgentClient(logger, undefined, {
     workerBridge: {
       startupKey: home,
@@ -404,6 +416,27 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     const result = await invoke(1002, "get_agent_result", { agentId });
     expect(result.success).toBe(true);
     expect(JSON.parse(result.contentItems[0]!.text)).toMatchObject({ agentId, result: "6×7 = 42" });
+
+    await agentManager.closeAgent(agentId);
+    const cold = await invoke(1004, "get_agent_result", { agentId });
+    expect(cold.success).toBe(true);
+    expect(JSON.parse(cold.contentItems[0]!.text)).toMatchObject({
+      agentId,
+      status: "closed",
+      result: "6×7 = 42",
+    });
+    expect(agentManager.getAgent(agentId)).toBeNull();
+    expect(coldChildApp.requests().some((request) => request.method === "thread/resume")).toBe(
+      false,
+    );
+
+    await host.patchConfig({
+      providers: { codex: { paseoTools: { disabledTools: ["get_agent_result"] } } },
+    });
+    const disabled = await invoke(1005, "get_agent_result", { agentId });
+    expect(disabled.success).toBe(false);
+    expect(disabled.contentItems[0]?.text).toContain("disabled by provider policy");
+    await host.patchConfig({ providers: { codex: { paseoTools: { disabledTools: [] } } } });
 
     await host.workspaces.update(workspaceId, (record) => ({
       ...record,

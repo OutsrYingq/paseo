@@ -3147,10 +3147,16 @@ export const ptBR: TranslationResources = {
           update: "Atualizar skill",
           delete: "Excluir skill",
         },
+        workerManaged:
+          "Injete a skill paseo-worker-orchestration no painel Skills do ambiente do Agent Platform. Novas sessões a descobrem ao iniciar. Consulte as skills instaladas no Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instruções",
         toolsTitle: "Ferramentas de agentes",
+        workerCreate: "Criar agente filho no Worker",
+        workerResult: "Ler resultado do agente filho",
+        workerHint:
+          "A desativação é imediata. Inicie uma nova sessão para obter ferramentas que ainda não tinha. O Codex mantém as definições originais ao retomar a sessão.",
       },
       orchestration: {
         title: "Orquestração",

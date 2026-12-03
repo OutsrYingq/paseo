@@ -24,6 +24,13 @@ Skills give your agents reusable instructions for delegation, handoffs, and revi
 
 Use the same settings card to update or uninstall skills. The host also refreshes selected installed Paseo skills on startup.
 
+### Agent Platform Workers
+
+For a Codex or OMP Worker, import `skills/paseo-worker-orchestration` into the Agent Platform
+**Skills** library, include it in a template, then inject that template from the environment’s
+**Skills** panel. New sessions discover the files at startup. Check the environment’s installed
+Skills in Agent Platform. The Paseo settings card manages Skills on standalone hosts.
+
 ## `/paseo`, Paseo Reference
 
 The foundational reference used by the other skills. It teaches agents to check your [agent profiles and their notes](/docs/agent-profiles#guide-delegation-with-notes) before delegating, then apply the selected launch settings. If no profile fits, it directs them to discover available providers and models and tell you about the fallback.
