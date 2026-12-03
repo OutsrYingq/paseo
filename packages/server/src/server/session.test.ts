@@ -2620,6 +2620,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
         });
       },
       live: () => agentManager.getAgent(agentId),
+      pendingDelivery: () => agentMessages.hasPending(agentId),
       beforeResumeSession,
       prompts,
       async close() {
@@ -2689,10 +2690,10 @@ test("Worker OMP refresh reopens the same native file once across connections an
     // Let the queued prompt finish before testing the opposite admission order.
     releaseReceipt.resolve();
     await pending;
-    await second.handleMessage({
-      type: "wait_for_finish_request",
-      agentId,
-      requestId: "settled",
+    await vi.waitFor(() => {
+      expect(a.prompts).toEqual([expect.stringContaining("queue before the swap")]);
+      expect(a.pendingDelivery()).toBe(false);
+      expect(a.live()?.activeTurnId).toBeNull();
     });
     const refreshing = scopedRefresh(first, "first");
     await Promise.race([
