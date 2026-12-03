@@ -5777,10 +5777,7 @@ export class Session {
       const key = `${msg.type}:${agentId}`;
       let refresh = refreshes.get(key);
       if (!refresh) {
-        const started = this.refreshAgentFromPersistence(
-          agentId,
-          msg.type === "refresh_agent_request",
-        );
+        const started = this.refreshAgentFromPersistence(agentId, false);
         refresh = started;
         refreshes.set(key, started);
         void started
