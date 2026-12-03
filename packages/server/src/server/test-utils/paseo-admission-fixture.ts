@@ -18,7 +18,10 @@ const openssl = async (cwd: string, ...args: string[]) => {
   await run("openssl", args, { cwd, timeout: 10_000 });
 };
 
-type Worker = Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders"> & {
+type Worker = Pick<
+  PaseoAdmission,
+  "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents" | "terminalUrl"
+> & {
   password: string;
   released?: boolean;
 };
@@ -129,7 +132,12 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       reply(403, { code: "authorization_revoked" });
       return;
     }
-    if (request.method !== "POST" || request.url !== "/internal/paseo/v1/remote-admit") {
+    if (
+      request.method !== "POST" ||
+      !["/internal/paseo/v1/remote-admit", "/internal/paseo/v1/purged-workers"].includes(
+        request.url ?? "",
+      )
+    ) {
       reply(404, { code: "unknown_worker" });
       return;
     }
@@ -137,6 +145,11 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       const chunks: Buffer[] = [];
       for await (const chunk of request as AsyncIterable<Buffer>) chunks.push(chunk);
       const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (request.url === "/internal/paseo/v1/purged-workers") {
+        const present = new Set([...workers.values()].map((worker) => worker.workerId));
+        reply(200, { workerIds: input.workerIds.filter((id: string) => !present.has(id)) });
+        return;
+      }
       admitCount++;
       if (input.mode !== "online") {
         reply(400, { code: "incompatible_admission_protocol" });
@@ -151,12 +164,14 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         reply(409, { code: "worker_released" });
         return;
       }
-      const { workerId, serverId, target, workerProviders } = worker;
+      const { workerId, serverId, target, workerProviders, customOmpAgents, terminalUrl } = worker;
       reply(200, {
         workerId,
         serverId,
         target,
         workerProviders,
+        customOmpAgents,
+        terminalUrl,
         permissions,
       });
     })().catch(() => {

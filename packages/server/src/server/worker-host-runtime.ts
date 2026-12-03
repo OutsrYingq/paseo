@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
+import { isDeepStrictEqual } from "node:util";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
@@ -42,13 +43,15 @@ export function createWorkerHostRuntime(
     void process.closed.then(() => processes.delete(process));
     return process;
   };
+  let catalog = customOmpAgents ?? [];
+  const customOmp = installedProviders.includes("omp")
+    ? createWorkerCustomOmp(() => catalog, launch)
+    : undefined;
+  let customOmpRegistered = customOmp !== undefined && catalog.length > 0;
   const providerSnapshotManager = new ProviderSnapshotManager({
     logger,
     workerProvidersOnly: true,
-    workerRegistrations:
-      installedProviders.includes("ap-omp") && customOmpAgents?.length
-        ? [createWorkerCustomOmp(customOmpAgents, launch)]
-        : [],
+    workerRegistrations: customOmp && customOmpRegistered ? [customOmp] : [],
     providerOverrides: host.configStore.get().providers,
     extraClients: {
       ...(installedProviders.includes("codex") && {
@@ -113,6 +116,22 @@ export function createWorkerHostRuntime(
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,
+    updateCustomOmpAgents(next: PaseoAdmission["customOmpAgents"]): void {
+      if (!customOmp || !next || isDeepStrictEqual(catalog, next)) return;
+      catalog = next;
+      if (!customOmpRegistered && catalog.length > 0) {
+        agentManager.updateProviderRegistry(
+          providerSnapshotManager.replacePluginProviders([customOmp]),
+        );
+        customOmpRegistered = true;
+      } else if (customOmpRegistered) {
+        void providerSnapshotManager
+          .refreshSettingsSnapshot({ providers: [customOmp.id] })
+          .catch((err) => {
+            logger.warn({ err }, "Could not refresh the Custom OMP catalog");
+          });
+      }
+    },
     async resolveTarget(): Promise<WorkerBridgeTarget> {
       requireAuthority();
       return target;

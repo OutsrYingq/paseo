@@ -172,7 +172,7 @@ test("custom OMP lists without launching and restores the saved revision after a
     throw new Error("fixture stops at launch");
   });
   const registration = createWorkerCustomOmp(
-    [
+    () => [
       { configId: "review", revision: 2, name: "Review", model: "worker/model" },
       { configId: "review", revision: 1, name: "Review", model: "worker/model" },
     ],

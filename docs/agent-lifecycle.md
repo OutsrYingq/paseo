@@ -173,9 +173,11 @@ One provider prompt has one session mode. A batch released by a steer, an interr
 The pending message window is in memory. Standalone clean shutdown flushes it before closing
 agents. In Central mode, Stop releases provably undispatched Worker messages from the Host
 runtime. After the last socket's 90-second reconnect grace, those messages do not keep the Host
-or its native process alive. Central keeps them for its current process lifetime and releases
-them in order on the next authorized send for the same Worker, Workspace, and Agent. The
-Workspace must be active and the binding must still match. Central reserves space when it admits
+or its native process alive. Central retains them across disconnect, Host retirement and Release/Wake
+within the same process. It reclaims the payload and queue budget once CP confirms permanent
+deletion of the Worker, without changing durable send receipts. A new authorized send releases
+remaining entries in order for the same Worker, Workspace, and Agent. The workspace must be active
+and the binding must still match. Central reserves space when it admits
 queued Worker messages and rejects new queue entries at 1,024 messages or 32 MiB of encoded
 queue data. An authorized direct send or a matching held-message retry can release existing entries
 at capacity.

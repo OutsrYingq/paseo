@@ -85,6 +85,27 @@ class WorkerSendQueue {
     this.count--;
     this.bytes -= entry.bytes;
   }
+
+  heldWorkerIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const [key, queue] of this.queues) {
+      for (const entry of queue.values()) {
+        if (entry.state !== "held") continue;
+        ids.add(key.slice(0, key.indexOf("/")));
+        break;
+      }
+    }
+    return ids;
+  }
+
+  purgeHeld(workerIds: ReadonlySet<string>): void {
+    for (const [key, queue] of this.queues) {
+      if (!workerIds.has(key.slice(0, key.indexOf("/")))) continue;
+      for (const entry of queue.values()) {
+        if (entry.state === "held") this.remove(key, entry);
+      }
+    }
+  }
 }
 
 export class LogicalHost {
@@ -217,7 +238,7 @@ export class LogicalHost {
   }
 
   workerSendKey(agentId: string): string {
-    return JSON.stringify([this.identity.scope, this.identity.serverId, agentId]);
+    return `${this.identity.scope}/${JSON.stringify([this.identity.serverId, agentId])}`;
   }
 
   admitSend<T>(agentId: string, admit: () => Promise<T>): Promise<T> {
@@ -322,10 +343,7 @@ export class LogicalHost {
 interface WorkerGeneration {
   host: LogicalHost;
   latestAdmission: number;
-  target: Pick<
-    PaseoAdmission,
-    "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents"
-  >;
+  target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
   closing?: Promise<void>;
 }
 
@@ -339,7 +357,23 @@ export class CentralWorkerHosts {
     private readonly client: PaseoAdmissionClient,
     private readonly home: string,
     private readonly logger: Logger,
-  ) {}
+  ) {
+    this.purgeCheck = setInterval(() => void this.reapPurgedWorkerSends(), 60_000);
+    this.purgeCheck.unref();
+  }
+
+  private readonly purgeCheck: NodeJS.Timeout;
+
+  private async reapPurgedWorkerSends(): Promise<void> {
+    const held = this.workerSends.heldWorkerIds();
+    if (!held.size || this.shutdown.signal.aborted) return;
+    try {
+      const purged = await this.client.purgedWorkers(held, this.shutdown.signal);
+      this.workerSends.purgeHeld(purged);
+    } catch (err) {
+      this.logger.debug({ err }, "Could not confirm permanent deletion of Workers with held sends");
+    }
+  }
 
   async admit(authority: string, password: string, disconnected: AbortSignal) {
     const sequence = ++this.admissionSequence;
@@ -354,9 +388,12 @@ export class CentralWorkerHosts {
         if (sequence < prior.latestAdmission && (prior.closing || !sameTarget)) {
           throw new Error("Stale Worker admission");
         }
+        const latest = sequence >= prior.latestAdmission;
         prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
         if (sameTarget && !prior.closing) {
           prior.host.terminalAvailable ||= admission.terminalUrl !== undefined;
+          if (latest)
+            prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
           return {
             host: prior.host,
             permissions: admission.permissions,
@@ -379,7 +416,6 @@ export class CentralWorkerHosts {
           serverId: admission.serverId,
           target: admission.target,
           workerProviders: admission.workerProviders,
-          customOmpAgents: admission.customOmpAgents,
         },
         host: new LogicalHost(
           { scope, serverId: admission.serverId, hostname: authority },
@@ -427,6 +463,7 @@ export class CentralWorkerHosts {
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    clearInterval(this.purgeCheck);
     await Promise.allSettled(
       [...this.active.values()].map((generation) =>
         this.retire(generation.host.identity.scope, generation),

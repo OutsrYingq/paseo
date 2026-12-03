@@ -12,6 +12,8 @@ import type { WorkerBridgeTarget } from "./logical-host-config.js";
 
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
+const WorkerId = z.string().regex(/^ctr-[a-f0-9]{12}$/);
+const PurgedWorkersResponse = z.object({ workerIds: z.array(WorkerId).max(1024) }).strict();
 const WorkerProvider = z.enum(["ap-omp", "codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
@@ -33,7 +35,7 @@ const CustomOmpDefinitionSchema = z.object({
 export type CustomOmpDefinition = z.infer<typeof CustomOmpDefinitionSchema>;
 
 const Admission = z.object({
-  workerId: z.string().regex(/^ctr-[a-f0-9]{12}$/),
+  workerId: WorkerId,
   serverId: z.string().regex(/^srv_[A-Za-z0-9_-]{12}$/),
   target: z.object({
     url: z
@@ -106,7 +108,40 @@ export class PaseoAdmissionClient {
     if (!host || Buffer.byteLength(host) > 253 || !password || Buffer.byteLength(password) > 1024) {
       throw new AdmissionError("invalid_credentials");
     }
-    return this.post(host, password, parent);
+    const { status, output } = await this.post(
+      "/internal/paseo/v1/remote-admit",
+      { mode: "online", host, password },
+      parent,
+    );
+    if (status !== 200) {
+      const rejection = AdmissionRejection.safeParse(output);
+      throw new AdmissionError(rejection.success ? rejection.data.code : "invalid_response");
+    }
+    const result = Admission.safeParse(output);
+    if (!result.success) throw new AdmissionError("invalid_response");
+    if (
+      result.data.terminalUrl &&
+      result.data.terminalUrl !== `https://${result.data.target.tlsServerName}:4602/v1/terminal`
+    )
+      throw new AdmissionError("invalid_response");
+    return result.data;
+  }
+
+  async purgedWorkers(workerIds: ReadonlySet<string>, signal: AbortSignal): Promise<Set<string>> {
+    const { status, output } = await this.post(
+      "/internal/paseo/v1/purged-workers",
+      { workerIds: [...workerIds] },
+      signal,
+    );
+    const result = PurgedWorkersResponse.safeParse(output);
+    if (
+      status !== 200 ||
+      !result.success ||
+      result.data.workerIds.some((id) => !workerIds.has(id))
+    ) {
+      throw new AdmissionError("invalid_response");
+    }
+    return new Set(result.data.workerIds);
   }
 
   bridgeTarget({ target }: PaseoAdmission): WorkerBridgeTarget {
@@ -119,13 +154,13 @@ export class PaseoAdmissionClient {
   }
 
   private async post(
-    host: string,
-    password: string,
+    path: string,
+    payload: object,
     parent?: AbortSignal,
-  ): Promise<PaseoAdmission> {
+  ): Promise<{ status: number | undefined; output: unknown }> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
-    const body = JSON.stringify({ mode: "online", host, password });
+    const body = JSON.stringify(payload);
     let status: number | undefined;
     let output: unknown;
     try {
@@ -141,7 +176,7 @@ export class PaseoAdmissionClient {
           "ap-paseo-capabilities": "custom-omp/1",
         },
       };
-      const url = new URL("/internal/paseo/v1/remote-admit", this.origin);
+      const url = new URL(path, this.origin);
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         const req = request(url, options, resolve);
         req.once("error", reject);
@@ -163,26 +198,12 @@ export class PaseoAdmissionClient {
         status === undefined || (status === 200 && !(error instanceof SyntaxError));
       throw new AdmissionError(unavailable ? "temporarily_unavailable" : "invalid_response");
     }
-    if (status !== 200) {
-      const rejection = AdmissionRejection.safeParse(output);
-      throw new AdmissionError(rejection.success ? rejection.data.code : "invalid_response");
-    }
-    const result = Admission.safeParse(output);
-    if (!result.success) throw new AdmissionError("invalid_response");
-    if (
-      result.data.terminalUrl &&
-      result.data.terminalUrl !== `https://${result.data.target.tlsServerName}:4602/v1/terminal`
-    )
-      throw new AdmissionError("invalid_response");
-    return result.data;
+    return { status, output };
   }
 }
 
 export function sameWorkerTarget(
-  a: Pick<
-    PaseoAdmission,
-    "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents"
-  >,
+  a: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">,
   b: PaseoAdmission,
 ): boolean {
   return (
@@ -191,9 +212,8 @@ export function sameWorkerTarget(
     a.target.podUid === b.target.podUid &&
     a.target.url === b.target.url &&
     a.target.tlsServerName === b.target.tlsServerName &&
-    JSON.stringify(a.customOmpAgents) === JSON.stringify(b.customOmpAgents) &&
-    a.workerProviders.length === b.workerProviders.length &&
-    a.workerProviders.every((provider, index) => provider === b.workerProviders[index])
+    a.workerProviders.includes("codex") === b.workerProviders.includes("codex") &&
+    a.workerProviders.includes("omp") === b.workerProviders.includes("omp")
   );
 }
 

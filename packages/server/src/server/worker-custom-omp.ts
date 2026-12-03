@@ -49,7 +49,7 @@ function findDefinition(catalog: readonly CustomOmpDefinition[], id: string | un
 }
 
 export function createWorkerCustomOmp(
-  catalog: readonly CustomOmpDefinition[],
+  getCatalog: () => readonly CustomOmpDefinition[],
   launch: (input: WorkerLaunch) => WorkerBridgeProcess,
 ): ProviderRegistration {
   return {
@@ -63,7 +63,7 @@ export function createWorkerCustomOmp(
       }
       function open(input: Extract<ProviderInput, { type: "session.open" }>) {
         const { sessionId, requestId, config, persistence, history } = input;
-        const { configId, revision, model } = selectDefinition(catalog, input);
+        const { configId, revision, model } = selectDefinition(getCatalog(), input);
         if (sessions.has(sessionId)) throw new Error("Custom OMP Agent already has a live writer");
         const process = launch({
           launch: "omp-custom-agent",
@@ -172,7 +172,7 @@ export function createWorkerCustomOmp(
         },
         async send(input) {
           if (input.type === "catalog") {
-            const models = catalog.map((definition) => ({
+            const models = getCatalog().map((definition) => ({
               id: choiceId(definition),
               label: `${definition.name} · v${definition.revision} · ${definition.model}`,
             }));
