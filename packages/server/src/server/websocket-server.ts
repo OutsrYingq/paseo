@@ -1022,6 +1022,9 @@ export class VoiceAssistantWebSocketServer {
     });
     wss.on("connection", (ws, request) => {
       const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
+      if (this.logicalHosts) {
+        ws.on("pong", () => this.applicationSocketLease.acknowledgeProbe(socket));
+      }
       void this.attachAuthenticatedSocket(socket, request, password);
     });
     return wss;
@@ -1040,6 +1043,16 @@ export class VoiceAssistantWebSocketServer {
   private startApplicationSocketLeaseInterval(): void {
     const interval = setInterval(() => {
       for (const ws of this.applicationSocketLease.listExpired()) {
+        // A suspended Desktop renderer can miss application pings while its transport is alive.
+        if (
+          this.workerSocketLeases.has(ws) &&
+          ws instanceof WebSocket &&
+          ws.readyState === WebSocket.OPEN &&
+          this.applicationSocketLease.beginProbe(ws)
+        ) {
+          ws.ping();
+          continue;
+        }
         this.closePhysicalSocket({
           ws,
           logMessage: "Closing physical WebSocket with expired application lease",
