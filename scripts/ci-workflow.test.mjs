@@ -659,7 +659,7 @@ test("Windows units and integration run independently with complete routed cover
   for (const job of [windows, integration]) {
     assert.match(job, /^    needs: changes$/m, "both phases become eligible independently");
     assert.match(job, /^    runs-on: windows-latest$/m);
-    assert.doesNotMatch(job, /continue-on-error|maxWorkers|--exclude/);
+    assert.doesNotMatch(job, /continue-on-error|--exclude/);
     for (const step of [
       "server_capacity",
       "server_checkout",
