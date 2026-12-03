@@ -16,7 +16,8 @@ import pino from "pino";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { parseStoredAgentRecord } from "./agent/agent-storage.js";
 import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
-import { LogicalHost } from "./logical-hosts.js";
+import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
+import { PaseoAdmissionClient } from "./paseo-admission.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import {
   createPersistedProjectRecord,
@@ -40,6 +41,7 @@ test("two SDK facades own combined agent lists and disposal preserves the other 
       provider: "codex",
       cwd: daemon.staticDir,
       title: "Before",
+      labels: { role: "orchestrator" },
     });
     const appUpdates: unknown[] = [];
     const pluginUpdates: unknown[] = [];
@@ -55,8 +57,8 @@ test("two SDK facades own combined agent lists and disposal preserves the other 
     expect(broad.subscriptionId).toEqual(expect.any(String));
     expect(filtered.subscriptionId).toEqual(expect.any(String));
     expect(broad.subscriptionId).not.toBe(filtered.subscriptionId);
-    expect(filtered.entries).toEqual([]);
-    await admin.updateAgent(agent.id, { name: "After" });
+    expect(filtered.entries.map((entry) => entry.agent.id)).toEqual([agent.id]);
+    await admin.updateAgent(agent.id, { name: "After", labels: { role: "worker" } });
     await expect
       .poll(() => appUpdates)
       .toEqual(
@@ -71,15 +73,17 @@ test("two SDK facades own combined agent lists and disposal preserves the other 
     expect(appUpdates).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ kind: "remove" })]),
     );
-    expect(pluginUpdates).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: "remove",
-          subscriptionId: filtered.subscriptionId,
-          agentId: agent.id,
-        }),
-      ]),
-    );
+    await expect
+      .poll(() => pluginUpdates)
+      .toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "remove",
+            subscriptionId: filtered.subscriptionId,
+            agentId: agent.id,
+          }),
+        ]),
+      );
     await plugin.dispose();
     const before = pluginUpdates.length;
     await admin.updateAgent(agent.id, { name: "Still observed" });
@@ -185,7 +189,49 @@ test("a restored public SDK timeline leaves missed history to the consumer", asy
   }
 });
 
-test("CP admission keeps leases, scoped records and subscriptions separate across rotation", async () => {
+test("an unattached Worker generation retires after its last accepted operation settles", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-drain-"));
+  const cp = await createPaseoAdmissionFixture(root);
+  const hosts = new CentralWorkerHosts(
+    await PaseoAdmissionClient.create(cp.config),
+    root,
+    pino({ level: "silent" }),
+  );
+  const work = Promise.withResolvers<void>();
+  try {
+    const worker = {
+      workerId: "ctr-00000000000a",
+      serverId: "srv_00000000000a",
+      password: randomUUID(),
+      workerProviders: ["codex"] as const,
+      target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
+    };
+    cp.workers.set("a.test", worker);
+    const signal = new AbortController().signal;
+    const first = await hosts.admit("a.test", worker.password, signal);
+    first.host.track(work.promise);
+    first.release();
+    const resumed = await hosts.admit("a.test", worker.password, signal);
+    expect(resumed.host).toBe(first.host);
+    resumed.release();
+    expect(first.host.signal.aborted).toBe(false);
+
+    work.resolve();
+    await work.promise;
+    expect(first.host.signal.aborted).toBe(true);
+    const reopened = await hosts.admit("a.test", worker.password, signal);
+    expect(reopened.host).not.toBe(first.host);
+    expect(reopened.host.identity.serverId).toBe(worker.serverId);
+    reopened.release();
+  } finally {
+    work.resolve();
+    await hosts.close();
+    await cp.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CP admission scopes records and subscriptions across reconnect and Pod replacement", async () => {
   const passwordA = randomUUID(); // Eligible for both Authorization and the WS subprotocol.
   const passwordB = `${randomUUID()} password`; // Only the hello credential can carry it.
   const entries = [
@@ -268,7 +314,6 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
         workerId: entry.scope,
         serverId: entry.serverId,
         password: entry.password,
-        lifetimeMs: entry.host === "a.test" ? 8_000 : undefined,
         workerProviders: entry.host === "a.test" ? ["codex"] : ["codex", "omp"],
         target: {
           url: "wss://worker.test:4601/v1/process",
@@ -512,14 +557,16 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     await expect(a.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     await expect(b.getDaemonConfig()).resolves.toMatchObject({ config: patchB });
 
-    // Same Worker, same Pod, new credential. Both old grants must fail without revoking the new one.
+    // A password change applies to fresh admission. Existing same-Pod sessions stay connected.
     const rotatedPassword = randomUUID();
     const previous = cp.workers.get("a.test")!;
     cp.workers.set("a.test", { ...previous, password: rotatedPassword });
     const rotated = makeClient(daemon.port, "a.test", rotatedPassword, "same-client");
     await rotated.connect();
-    await expect.poll(() => a.isConnected, { timeout: 6_000 }).toBe(false);
-    await expect.poll(() => editor.isConnected, { timeout: 6_000 }).toBe(false);
+    const stale = makeClient(daemon.port, "a.test", previous.password, "same-client");
+    await expect(stale.connect()).rejects.toThrow();
+    expect(a.isConnected).toBe(true);
+    expect(editor.isConnected).toBe(true);
     await expect(rotated.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     expect(b.isConnected).toBe(true);
 
@@ -527,31 +574,20 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     cp.workers.set("a.test", {
       ...replacement,
       target: { ...replacement.target, podUid: "replacement" },
-      lifetimeMs: 10_000,
     });
     const replaced = makeClient(daemon.port, "a.test", rotatedPassword, "same-client");
     await replaced.connect();
     await expect.poll(() => rotated.isConnected).toBe(false);
+    await expect.poll(() => a.isConnected).toBe(false);
+    await expect.poll(() => editor.isConnected).toBe(false);
     expect(replaced.getLastServerInfoMessage()?.sourceId).toBe(sourceA);
     await expect(replaced.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
 
     const current = cp.workers.get("a.test")!;
-    cp.workers.set("a.test", { ...current, renewUnavailable: true });
-    await expect
-      .poll(
-        async () => {
-          try {
-            await replaced.getDaemonConfig();
-            return "allowed";
-          } catch (error) {
-            return error instanceof Error ? error.message : "failed";
-          }
-        },
-        { timeout: 8_000 },
-      )
-      .toContain("Worker admission temporarily unavailable");
-    expect(replaced.isConnected).toBe(true);
-    await expect.poll(() => replaced.isConnected, { timeout: 8_000 }).toBe(false);
+    cp.workers.set("a.test", { ...current, released: true });
+    const releasedClient = makeClient(daemon.port, "a.test", rotatedPassword, "released");
+    await expect(releasedClient.connect()).rejects.toThrow();
+    await expect(replaced.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     expect(b.isConnected).toBe(true);
     cp.workers.set("a.test", current);
 
@@ -605,15 +641,12 @@ test("CP admission keeps leases, scoped records and subscriptions separate acros
     expect((await restartedB.fetchWorkspaces()).entries.map(({ id }) => id)).toEqual([workspaceId]);
 
     // An installed-set change alone fences the old Host even when the Pod did not change.
-    cp.workers.set("a.test", { ...current, workerProviders: ["omp", "codex"], lifetimeMs: 12_000 });
+    cp.workers.set("a.test", { ...current, workerProviders: ["omp", "codex"] });
     const mixed = makeClient(daemon.port, "a.test", rotatedPassword, "mixed-provider-client");
     await mixed.connect();
     await expect(providerEnablement(mixed)).resolves.toEqual({ codex: true, omp: true });
     await expect.poll(() => restartedA.isConnected).toBe(false);
 
-    // CP can also report the change on a successful renewal, without a new handshake.
-    cp.workers.set("a.test", current);
-    await expect.poll(() => mixed.isConnected, { timeout: 8_000 }).toBe(false);
     expect(restartedB.isConnected).toBe(true);
   } finally {
     await Promise.allSettled(clients.map((client) => client.close()));

@@ -43,6 +43,7 @@ export interface OmpRuntimeLaunch {
 
 export interface OmpStartSessionInput {
   cwd: string;
+  workerWriterKey?: string;
   signal?: AbortSignal;
   env?: Record<string, string>;
   /** The agent's launch wrap; every OMP process started for the agent runs behind it. */

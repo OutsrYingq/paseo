@@ -47,6 +47,8 @@ import {
 } from "../../agent-sdk-types.js";
 import type { AgentBackgroundWorkInput } from "../../background-work/index.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
+import { workerAdmission, type WorkerAuthority } from "../../../paseo-admission.js";
+import { workerOrchestrationInstructions } from "../../../orchestration-skills/worker-instructions.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import { runProviderTurn } from "../provider-runner.js";
@@ -201,6 +203,7 @@ interface OmpPersistenceMetadata {
   thinkingOptionId?: string;
   modeId?: string;
   systemPrompt?: string;
+  autoCompactionEnabled?: boolean;
   bridgedTools: Map<string, OmpBridgedToolIdentity>;
 }
 
@@ -237,9 +240,11 @@ interface OmpAgentSessionOptions {
   restartRuntime: (
     handle: { sessionFile: string; sessionId: string } | null,
     modeId: string,
+    autoCompactionEnabled?: boolean,
   ) => Promise<OmpReplacementRuntime>;
   config: AgentSessionConfig;
   initialState: OmpSessionState;
+  autoCompactionEnabled?: boolean;
   canStopBackgroundJobs: boolean;
   currentModeId?: string | null;
   logger: Logger;
@@ -450,6 +455,9 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): OmpPersi
       : {}),
     ...(typeof metadata.modeId === "string" ? { modeId: metadata.modeId } : {}),
     ...(typeof metadata.systemPrompt === "string" ? { systemPrompt: metadata.systemPrompt } : {}),
+    ...(typeof metadata.autoCompactionEnabled === "boolean"
+      ? { autoCompactionEnabled: metadata.autoCompactionEnabled }
+      : {}),
   };
 }
 
@@ -488,6 +496,7 @@ function buildResumeStartInput(input: {
 }): OmpStartSessionInput {
   return {
     cwd: input.resumeConfig.cwd,
+    workerWriterKey: input.launchContext?.agentId,
     protocolMode: "rpc-ui",
     env: input.launchContext?.env,
     wrap: input.launchContext?.wrap,
@@ -749,6 +758,7 @@ export class OmpAgentSession implements AgentSession {
   private readonly pendingExtensionUiRequests = new Map<string, AgentPermissionRequest>();
   private readonly questionUi = new OmpQuestionUi();
   private activeTurnId: string | null = null;
+  private workerToolAuthority?: WorkerAuthority;
   private readonly pendingClientMessages: Array<{ clientMessageId: string | null; text: string }> =
     [];
   private activeAssistantMessageId: string | null = null;
@@ -768,6 +778,7 @@ export class OmpAgentSession implements AgentSession {
   private pendingNoTurnCompletionAbort: AbortController | null = null;
   private lastKnownThinkingOptionId: string | null;
   private manualCompactionRunning = false;
+  private autoCompactionEnabled: boolean | undefined;
   private commandCache: AgentSlashCommand[] | null = null;
   private readonly subagentIndex = new OmpSubagentIndex();
   private readonly subagentCardTracker: OmpSubagentCardTracker;
@@ -775,6 +786,7 @@ export class OmpAgentSession implements AgentSession {
   private state: OmpSessionState;
   private currentModeId: string | null;
   private runtimeDead = false;
+  private runtimeExited = false;
   private runtimeStopped = false;
   private runtimeTerminationError: OmpRuntimeTerminationError | null = null;
   private canStopBackgroundJobs: boolean;
@@ -823,6 +835,7 @@ export class OmpAgentSession implements AgentSession {
     this.restartRuntime = options.restartRuntime;
     this.config = options.config;
     this.state = options.initialState;
+    this.autoCompactionEnabled = options.autoCompactionEnabled;
     this.openOptionsPatch = this.fastModeDifference(options.config.providerOptions?.fast_mode);
     // A replacement runtime starts from the Fast this one opened with, not the one it was asked for.
     if (typeof this.openOptionsPatch.fast_mode === "boolean")
@@ -978,6 +991,8 @@ export class OmpAgentSession implements AgentSession {
     const turnId = randomUUID();
     this.live = true;
     this.activeTurnId = turnId;
+    this.workerToolAuthority =
+      this.worker && this.hostTools ? workerAdmission.getStore() : undefined;
     this.turnMeter.begin(Date.now());
     this.activeAssistantMessageId = null;
     this.activeAssistantContent.reset();
@@ -1232,7 +1247,7 @@ export class OmpAgentSession implements AgentSession {
 
       let restarted: OmpReplacementRuntime;
       try {
-        restarted = await this.restartRuntime(handle, modeId);
+        restarted = await this.restartRuntime(handle, modeId, this.autoCompactionEnabled);
         if (this.closed) {
           await closeUninstalledOmpRuntime(restarted.runtimeSession, restarted.hostTools);
           throw new Error("OMP session is closed");
@@ -1251,6 +1266,7 @@ export class OmpAgentSession implements AgentSession {
       this.currentModeId = modeId;
       this.config.modeId = modeId;
       this.runtimeDead = false;
+      this.runtimeExited = false;
       this.runtimeStopped = false;
       this.clearBackgroundWork();
       this.installState(restarted.state);
@@ -1312,6 +1328,9 @@ export class OmpAgentSession implements AgentSession {
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOptionId ? { thinkingOptionId: this.config.thinkingOptionId } : {}),
         ...(this.currentModeId ? { modeId: this.currentModeId } : {}),
+        ...(this.autoCompactionEnabled !== undefined
+          ? { autoCompactionEnabled: this.autoCompactionEnabled }
+          : {}),
       },
     };
   }
@@ -1451,7 +1470,7 @@ export class OmpAgentSession implements AgentSession {
   async canStopRuntime(): Promise<boolean> {
     if (this.hasPendingRuntimeWork()) return false;
     if (this.runtimeTerminationError) throw this.runtimeTerminationError;
-    if (this.runtimeStopped) return true;
+    if (this.runtimeStopped || this.runtimeExited) return true;
     const state = await this.runtimeSession.getState();
     return !this.hasPendingRuntimeWork() && isOmpSessionSettled(state);
   }
@@ -1508,6 +1527,7 @@ export class OmpAgentSession implements AgentSession {
   }): void {
     this.flushActiveAssistantContent(turnId ?? this.currentTurnIdForEvent());
     if (terminalizeWork) this.terminalizeActiveWork();
+    this.workerToolAuthority = undefined;
     this.activeTurnId = null;
     this.activeAssistantMessageId = null;
     this.activeTurnTerminalAssistantMessage = null;
@@ -1529,9 +1549,12 @@ export class OmpAgentSession implements AgentSession {
     return mapOmpRuntimeSlashCommands(commands);
   }
 
-  tryHandleOutOfBand(
-    prompt: AgentPromptInput,
-  ): { run(ctx: { emit: (event: AgentStreamEvent) => void }): Promise<void> } | null {
+  tryHandleOutOfBand(prompt: AgentPromptInput): {
+    run(ctx: {
+      emit: (event: AgentStreamEvent) => void;
+      persist?: () => Promise<void>;
+    }): Promise<void>;
+  } | null {
     if (typeof prompt !== "string") {
       return null;
     }
@@ -1550,8 +1573,8 @@ export class OmpAgentSession implements AgentSession {
     }
     if (commandName === "autocompact") {
       return {
-        run: async ({ emit }) => {
-          await this.executeAutoCompactCommand(parsed.args, emit);
+        run: async ({ emit, persist }) => {
+          await this.executeAutoCompactCommand(parsed.args, emit, persist);
         },
       };
     }
@@ -1769,6 +1792,7 @@ export class OmpAgentSession implements AgentSession {
   private async executeAutoCompactCommand(
     mode: string | undefined,
     emit: (event: AgentStreamEvent) => void,
+    persist: (() => Promise<void>) | undefined,
   ): Promise<void> {
     let enabled = parseAutoCompactMode(mode);
     if (enabled === "unknown") {
@@ -1816,6 +1840,16 @@ export class OmpAgentSession implements AgentSession {
       ...this.state,
       autoCompactionEnabled: enabled,
     };
+    const previous = this.autoCompactionEnabled;
+    if (previous !== enabled) {
+      this.autoCompactionEnabled = enabled;
+      try {
+        await persist?.();
+      } catch (error) {
+        this.autoCompactionEnabled = previous;
+        throw error;
+      }
+    }
     emit({
       type: "timeline",
       provider: this.provider,
@@ -2017,7 +2051,15 @@ export class OmpAgentSession implements AgentSession {
         );
       return true;
     }
-    if (handleOmpHostToolRuntimeEvent(event, this.hostTools, this.runtimeSession, this.logger)) {
+    if (
+      handleOmpHostToolRuntimeEvent(
+        event,
+        this.hostTools,
+        this.runtimeSession,
+        this.logger,
+        this.workerToolAuthority,
+      )
+    ) {
       return true;
     }
     if (event.type === "subagent_lifecycle") {
@@ -2121,7 +2163,7 @@ export class OmpAgentSession implements AgentSession {
       return;
     }
     if (isProcessExitEvent(event)) {
-      this.handleProcessExit(event.error);
+      this.handleProcessExit(event);
       return;
     }
     if (event.type === "command_output") {
@@ -2171,22 +2213,42 @@ export class OmpAgentSession implements AgentSession {
     this.logger.debug({ event }, "Dropped unknown OMP runtime event");
   }
 
-  private handleProcessExit(error: string): void {
+  private handleProcessExit({
+    error,
+    exited,
+    clean,
+    intentional,
+  }: Extract<OmpRuntimeEvent, { type: "process_exit" }>): void {
+    const idle = !this.hasPendingRuntimeWork() && !this.backgroundWorkItems?.length;
+    this.runtimeExited = exited === true;
     this.runtimeDead = true;
     void this.hostTools?.close();
     this.usagePoller.stopTurn();
+    this.cancelNoTurnPromptCompletion();
+    this.clearPendingExtensionUiRequests();
     this.clearBackgroundWork();
     if (!this.activeTurnId) {
       this.flushActiveAssistantContent(undefined);
       this.activeAssistantMessageId = null;
       this.terminalizeActiveWork();
       this.subagentIndex.clear(this.runtimeSession);
-      this.emit({ type: "turn_failed", provider: this.provider, error });
+      if (!intentional && !(clean && idle)) {
+        this.emit({ type: "turn_failed", provider: this.provider, error });
+      }
       return;
     }
     const turnId = this.activeTurnId;
     this.resetActiveTurn({ terminalizeWork: true, turnId });
     this.subagentIndex.clear(this.runtimeSession);
+    if (intentional) {
+      this.emit({
+        type: "turn_canceled",
+        provider: this.provider,
+        turnId,
+        reason: "OMP runtime closed",
+      });
+      return;
+    }
     this.emit({
       type: "turn_failed",
       provider: this.provider,
@@ -2332,7 +2394,7 @@ export class OmpAgentSession implements AgentSession {
     turnId: string | undefined,
   ): void {
     // A manual compact emits its own rows around the request.
-    if (this.manualCompactionRunning) {
+    if (this.manualCompactionRunning && event.reason === "manual") {
       return;
     }
     this.emit({
@@ -2732,23 +2794,20 @@ export class OmpAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launch: Pick<OmpStartSessionInput, "env" | "wrap">,
   ): Promise<OmpHostToolRouter | undefined> {
-    if (this.launchWorker) {
-      if (catalog || Object.keys(config.mcpServers ?? {}).length) {
-        throw new Error("Central MCP servers are unavailable for Worker OMP");
-      }
-      return;
+    const servers = config.mcpServers;
+    if (this.launchWorker && Object.keys(servers ?? {}).length) {
+      throw new Error("Central MCP servers are unavailable for Worker OMP");
     }
-    if (!catalog && !config.mcpServers) {
-      return;
-    }
-    // Paseo starts stdio MCP servers for OMP, so they run behind the agent's wrap as OMP does.
-    const bridge = await OmpMcpBridge.connect({
-      servers: config.mcpServers,
-      cwd: config.cwd,
-      logger: this.logger,
-      env: { ...process.env, ...this.runtimeSettings?.env, ...launch.env },
-      wrap: launch.wrap,
-    });
+    if (!catalog?.tools.size && !servers) return;
+    const bridge = this.launchWorker
+      ? undefined
+      : await OmpMcpBridge.connect({
+          servers,
+          cwd: config.cwd,
+          logger: this.logger,
+          env: { ...process.env, ...this.runtimeSettings?.env, ...launch.env },
+          wrap: launch.wrap,
+        });
     const router = new OmpHostToolRouter({ runtimeSession, catalog, bridge, logger: this.logger });
     try {
       await router.register();
@@ -2778,6 +2837,7 @@ export class OmpAgentClient implements AgentClient {
     const launchMode = this.resolveLaunchMode(config.modeId, config.providerOptions);
     const startInput: OmpStartSessionInput = {
       cwd: config.cwd,
+      workerWriterKey: launchContext?.agentId,
       protocolMode: "rpc-ui",
       model: config.model,
       thinkingOptionId: normalizeOmpThinkingOption(config.thinkingOptionId) ?? undefined,
@@ -2789,6 +2849,7 @@ export class OmpAgentClient implements AgentClient {
         config.systemPrompt,
         config.daemonAppendSystemPrompt,
         ...(config.pluginAppendSystemPrompt ?? []),
+        this.launchWorker ? workerOrchestrationInstructions(launchContext?.paseoTools) : undefined,
       ),
       env: launchContext?.env,
       wrap: launchContext?.wrap,
@@ -2844,12 +2905,13 @@ export class OmpAgentClient implements AgentClient {
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
     const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const historyOnly = options?.purpose === "history";
     const requestedThinking = options?.workerOverrides?.thinkingOptionId;
     if (requestedThinking && !isOmpThinkingLevel(requestedThinking)) {
       throw new Error(`Unsupported Worker OMP thinking level '${requestedThinking}'`);
     }
 
-    if (options?.purpose === "history" && !this.launchWorker) {
+    if (historyOnly && !this.launchWorker) {
       return new OmpHistorySession(
         handle,
         resumeConfig,
@@ -2870,6 +2932,13 @@ export class OmpAgentClient implements AgentClient {
       launchMode,
     });
     startInput.modelRoles = launchMode.modelRoles;
+    const paseoTools = historyOnly ? undefined : launchContext?.paseoTools;
+    if (this.launchWorker) {
+      startInput.systemPrompt = composeSystemPromptParts(
+        startInput.systemPrompt,
+        workerOrchestrationInstructions(paseoTools),
+      );
+    }
     const runtimeSession = await this.resolveRuntime(
       resumeConfig.config.providerOptions,
     ).startSession(startInput);
@@ -2877,29 +2946,26 @@ export class OmpAgentClient implements AgentClient {
     try {
       hostTools = await this.configureNativePaseoTools(
         runtimeSession,
-        launchContext?.paseoTools,
+        paseoTools,
         resumeConfig.config,
         startInput,
       );
-      let resumedState = await this.applyResumeModel(runtimeSession, resumeConfig.model);
-      if (options?.workerOverrides?.model && modelToId(resumedState.model) !== resumeConfig.model) {
-        throw new Error(`Unavailable Worker OMP model '${resumeConfig.model}'`);
-      }
-      if (
-        isOmpThinkingLevel(requestedThinking) &&
-        resumedState.thinkingLevel !== requestedThinking
-      ) {
-        await runtimeSession.setThinkingLevel(requestedThinking);
-        resumedState = await runtimeSession.getState();
-        if (resumedState.thinkingLevel !== requestedThinking) {
-          throw new Error(`Worker OMP did not apply thinking level '${requestedThinking}'`);
-        }
-      }
+      const resumedState = await this.applyResumeOverrides(
+        runtimeSession,
+        resumeConfig.model,
+        options?.workerOverrides?.model,
+        requestedThinking,
+      );
       const config = {
         ...resumeConfig.config,
         model: modelToId(resumedState.model) ?? resumeConfig.config.model,
       };
       const initialState = await this.restoreFastMode(runtimeSession, config, resumedState);
+      const autoCompactionEnabled = persistenceMetadata.autoCompactionEnabled;
+      if (autoCompactionEnabled !== undefined) {
+        await runtimeSession.setAutoCompaction(autoCompactionEnabled);
+        initialState.autoCompactionEnabled = autoCompactionEnabled;
+      }
       return new OmpAgentSession({
         runtimeSession,
         worker: this.launchWorker !== undefined,
@@ -2907,6 +2973,7 @@ export class OmpAgentClient implements AgentClient {
         restartRuntime: this.buildRestartRuntime(startInput, config, launchContext),
         config,
         initialState,
+        autoCompactionEnabled,
         canStopBackgroundJobs: await supportsOmpBackgroundJobKill(runtimeSession, this.logger),
         currentModeId: launchMode.modeId,
         logger: this.logger,
@@ -2921,6 +2988,25 @@ export class OmpAgentClient implements AgentClient {
       await runtimeSession.close().catch(() => undefined);
       throw error;
     }
+  }
+
+  private async applyResumeOverrides(
+    runtime: OmpRuntimeSession,
+    model: string | undefined,
+    explicitModel: string | undefined,
+    thinking: string | undefined,
+  ): Promise<OmpSessionState> {
+    const state = await this.applyResumeModel(runtime, model);
+    if (explicitModel && modelToId(state.model) !== model) {
+      throw new Error(`Unavailable Worker OMP model '${model}'`);
+    }
+    if (!isOmpThinkingLevel(thinking) || state.thinkingLevel === thinking) return state;
+    await runtime.setThinkingLevel(thinking);
+    const updated = await runtime.getState();
+    if (updated.thinkingLevel !== thinking) {
+      throw new Error(`Worker OMP did not apply thinking level '${thinking}'`);
+    }
+    return updated;
   }
 
   // OMP resumes a session on the model it recorded, or on its default when that model
@@ -2957,7 +3043,7 @@ export class OmpAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launchContext?: AgentLaunchContext,
   ): OmpAgentSessionOptions["restartRuntime"] {
-    return async (handle, modeId) => {
+    return async (handle, modeId, autoCompactionEnabled) => {
       const launchMode = this.resolveLaunchMode(modeId, config.providerOptions);
       const next = await this.resolveRuntime(config.providerOptions).startSession({
         ...startInput,
@@ -2985,6 +3071,10 @@ export class OmpAgentClient implements AgentClient {
           startInput,
         );
         const restoredState = await this.restoreFastMode(next, config, state);
+        if (autoCompactionEnabled !== undefined) {
+          await next.setAutoCompaction(autoCompactionEnabled);
+          restoredState.autoCompactionEnabled = autoCompactionEnabled;
+        }
         return { runtimeSession: next, hostTools, canStopBackgroundJobs, state: restoredState };
       } catch (error) {
         await closeUninstalledOmpRuntime(next, hostTools);
@@ -3074,6 +3164,10 @@ export class OmpAgentClient implements AgentClient {
       resumeSession: this.resumeSession.bind(this),
       config: importConfig,
     });
+  }
+
+  async listCommands(): Promise<AgentSlashCommand[]> {
+    return mapOmpRuntimeSlashCommands([]);
   }
 
   async isAvailable(): Promise<boolean> {

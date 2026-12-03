@@ -1,3 +1,4 @@
+import { setMaxListeners } from "node:events";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
@@ -10,11 +11,10 @@ import { DirectorySyncService } from "./directory-sync/index.js";
 import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import {
-  LiveWorkerLease,
   sameWorkerTarget,
   workerAdmission,
   type PaseoAdmissionClient,
-  type PaseoLease,
+  type PaseoAdmission,
 } from "./paseo-admission.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
@@ -37,6 +37,7 @@ export class LogicalHost {
   private readonly retiring = new AbortController();
   readonly signal = this.retiring.signal;
   private readonly operations = new Set<Promise<unknown>>();
+  private sessionCount = 0;
 
   constructor(
     readonly identity: LogicalHostConfig,
@@ -44,8 +45,9 @@ export class LogicalHost {
     private readonly logger: Logger,
     private readonly worker?: {
       target: WorkerBridgeTarget;
-      providers: PaseoLease["workerProviders"];
+      providers: PaseoAdmission["workerProviders"];
     },
+    private readonly onIdle?: () => void,
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -86,6 +88,7 @@ export class LogicalHost {
       logger,
     );
     if (worker) {
+      setMaxListeners(0, this.signal);
       this.workerRuntime = createWorkerHostRuntime(
         this,
         worker.target,
@@ -110,9 +113,24 @@ export class LogicalHost {
     this.retiring.abort();
   }
 
+  abandonNativeProcesses(): void {
+    workerAdmission.exit(() => this.workerRuntime?.abandonNativeProcesses());
+  }
+
+  retainSession(): () => void {
+    this.sessionCount++;
+    return () => {
+      this.sessionCount--;
+      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+    };
+  }
+
   track<T>(operation: Promise<T>): Promise<T> {
     this.operations.add(operation);
-    const release = () => this.operations.delete(operation);
+    const release = () => {
+      this.operations.delete(operation);
+      if (!this.sessionCount && !this.operations.size) this.onIdle?.();
+    };
     void operation.then(release, release);
     return operation;
   }
@@ -193,15 +211,15 @@ export class LogicalHost {
 
 interface WorkerGeneration {
   host: LogicalHost;
-  admittedExpiry: number;
-  target: Pick<PaseoLease, "workerId" | "serverId" | "target" | "workerProviders">;
-  leases: Set<LiveWorkerLease>;
+  latestAdmission: number;
+  target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
   closing?: Promise<void>;
 }
 
 export class CentralWorkerHosts {
   private readonly active = new Map<string, WorkerGeneration>();
   private readonly shutdown = new AbortController();
+  private admissionSequence = 0;
 
   constructor(
     private readonly client: PaseoAdmissionClient,
@@ -210,56 +228,58 @@ export class CentralWorkerHosts {
   ) {}
 
   async admit(authority: string, password: string, disconnected: AbortSignal) {
+    const sequence = ++this.admissionSequence;
     const signal = AbortSignal.any([this.shutdown.signal, disconnected]);
     const admission = await this.client.admit(authority, password, signal);
     const scope = admission.workerId;
     for (;;) {
       signal.throwIfAborted();
-      if (admission.expiresAt <= Date.now()) throw new Error("Worker admission expired");
       const prior = this.active.get(scope);
-      if (prior?.closing) {
-        await prior.closing;
-        continue;
-      }
-      if (prior && sameWorkerTarget(prior.target, admission)) {
-        prior.admittedExpiry = Math.max(prior.admittedExpiry, admission.expiresAt);
-        return this.attachLease(prior, admission);
-      }
       if (prior) {
-        if (admission.expiresAt <= prior.admittedExpiry) throw new Error("Stale Worker admission");
-        this.retire(scope, prior);
+        const sameTarget = sameWorkerTarget(prior.target, admission);
+        if (sequence < prior.latestAdmission && (prior.closing || !sameTarget)) {
+          throw new Error("Stale Worker admission");
+        }
+        prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
+        if (sameTarget && !prior.closing) {
+          return {
+            host: prior.host,
+            permissions: admission.permissions,
+            release: prior.host.retainSession(),
+          };
+        }
+        const closing = this.retire(scope, prior);
+        if (prior.target.target.podUid !== admission.target.podUid) {
+          prior.host.abandonNativeProcesses();
+        }
+        await closing;
+        if (sequence < prior.latestAdmission) throw new Error("Stale Worker admission");
         continue;
       }
       // Keep the scope tied to the AP Worker ID, never to its Pod or the supplied authority.
       const generation: WorkerGeneration = {
-        admittedExpiry: admission.expiresAt,
+        latestAdmission: sequence,
         target: {
           workerId: scope,
           serverId: admission.serverId,
           target: admission.target,
           workerProviders: admission.workerProviders,
         },
-        leases: new Set(),
         host: new LogicalHost(
           { scope, serverId: admission.serverId, hostname: authority },
           this.home,
           this.logger,
           { target: this.client.bridgeTarget(admission), providers: admission.workerProviders },
+          () => this.retire(scope, generation),
         ),
       };
       this.active.set(scope, generation);
-      return this.attachLease(generation, admission);
+      return {
+        host: generation.host,
+        permissions: admission.permissions,
+        release: generation.host.retainSession(),
+      };
     }
-  }
-
-  private attachLease(generation: WorkerGeneration, admission: PaseoLease) {
-    const { host, leases } = generation;
-    const lease = new LiveWorkerLease(this.client, admission, host, () => {
-      leases.delete(lease);
-      if (!leases.size) this.retire(host.identity.scope, generation);
-    });
-    leases.add(lease);
-    return { host, lease, permissions: admission.permissions };
   }
 
   getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
@@ -268,8 +288,8 @@ export class CentralWorkerHosts {
     );
   }
 
-  private retire(scope: string, generation: WorkerGeneration): void {
-    if (generation.closing) return;
+  private retire(scope: string, generation: WorkerGeneration): Promise<void> {
+    if (generation.closing) return generation.closing;
     generation.closing = workerAdmission.exit(async () => {
       // Publish the fence before aborting sockets or asking the old runtime to close.
       await Promise.resolve();
@@ -277,16 +297,18 @@ export class CentralWorkerHosts {
       if (this.active.get(scope) === generation) this.active.delete(scope);
     });
     generation.host.stopAccepting();
-    for (const lease of generation.leases) lease.end();
     void generation.closing.catch(() => {
       this.logger.error({ scope }, "Could not retire Worker Host runtime");
     });
+    return generation.closing;
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
-    const generations = [...this.active.values()];
-    for (const generation of generations) this.retire(generation.host.identity.scope, generation);
-    await Promise.allSettled(generations.map(({ closing }) => closing));
+    await Promise.allSettled(
+      [...this.active.values()].map((generation) =>
+        this.retire(generation.host.identity.scope, generation),
+      ),
+    );
   }
 }

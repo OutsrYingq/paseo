@@ -185,6 +185,9 @@ export class AgentManagerShuttingDownError extends Error {
 /** A Worker refresh refused before touching the native session. */
 export class WorkerRefreshRejectedError extends Error {}
 
+/** A persisted Worker session is stopped and will load configuration when reopened. */
+export class WorkerRefreshNextStartError extends Error {}
+
 type RunCancellationCause = "reload" | "replace" | "rewind" | "stop";
 
 export class AgentRunCancellationError extends Error {
@@ -1568,6 +1571,7 @@ export class AgentManager {
     if (client.listCommands) {
       return await client.listCommands(normalizedConfig);
     }
+    if (this.resolveWorkerWorkspaceCwd) return [];
 
     const session = await client.createSession(normalizedConfig);
     try {
@@ -2374,8 +2378,7 @@ export class AgentManager {
         }
         const existing = this.agents.get(agentId);
         if (!existing && !requestedSession) {
-          const resumed = await this.refreshStoppedWorkerOmp(agentId, hasPendingDelivery);
-          if (resumed) return resumed;
+          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery);
         }
         const handle = existing && getWorkerResumeHandle(existing.provider, existing.persistence);
         if (
@@ -2425,35 +2428,28 @@ export class AgentManager {
     );
   }
 
-  private async refreshStoppedWorkerOmp(
+  private async checkStoppedWorkerRefresh(
     agentId: string,
     hasPendingDelivery: () => boolean,
-  ): Promise<ManagedAgent | undefined> {
+  ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
-    const saved = record?.persistence;
+    const saved = record && getWorkerResumeHandle(record.provider, record.persistence);
     if (
-      record?.provider !== "omp" ||
+      !record ||
       record.archivedAt ||
       record.internal ||
       !record.workspaceId ||
       (record.lastStatus !== "idle" && record.lastStatus !== "closed") ||
-      saved?.provider !== "omp" ||
-      !saved.sessionId ||
-      typeof saved.nativeHandle !== "string" ||
-      !saved.nativeHandle
+      !saved
     ) {
-      return undefined;
+      return;
     }
     if (hasPendingDelivery())
       throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
-    const snapshot = await this.resumeAgentFromPersistenceInternal(
-      { ...saved, provider: "omp" },
-      buildConfigOverrides(record),
-      agentId,
-      { ...extractTimestamps(record), attention: extractAttention(record) },
+    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved);
+    throw new WorkerRefreshNextStartError(
+      `Agent is stopped and will load configuration on next start: ${agentId}`,
     );
-    await this.hydrateTimelineFromProvider(agentId, { broadcast: true });
-    return snapshot;
   }
 
   private async requireRegisteredWorkerAgent(
@@ -3874,7 +3870,19 @@ export class AgentManager {
     const operation = this.runForegroundMutation(agentId, async () => {
       try {
         lease?.assertAllowed();
-        await handler.run({ emit: dispatch });
+        await handler.run({
+          emit: dispatch,
+          persist: async () => {
+            const previousPersistence = agent.persistence;
+            this.refreshSessionPersistence(agent);
+            try {
+              await this.persistSnapshot(agent);
+            } catch (error) {
+              agent.persistence = previousPersistence;
+              throw error;
+            }
+          },
+        });
       } catch (error) {
         const text = error instanceof Error ? error.message : "Out-of-band command failed";
         dispatch({
@@ -7430,12 +7438,13 @@ export class AgentManager {
       state === "archive" ? client?.archiveNativeSession : client?.unarchiveNativeSession;
     if (!sync) return;
     const apply = async () => {
-      let handle = persistence;
       if (this.resolveWorkerWorkspaceCwd) {
         const cwd = await this.resolveWorkerWorkspaceCwd(record.workspaceId);
-        handle = { ...persistence, metadata: { ...persistence.metadata, cwd } };
+        const handle = { ...persistence, metadata: { ...persistence.metadata, cwd } };
+        await sync.call(client, handle, record.id);
+      } else {
+        await sync.call(client, persistence);
       }
-      await sync.call(client, handle);
     };
     if (state === "restore") {
       await apply();

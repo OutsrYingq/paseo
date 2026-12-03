@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { DaemonClient, type WebSocketLike } from "@getpaseo/client/internal/daemon-client";
 import { expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
-import type { PaseoLease } from "./paseo-admission.js";
+import type { PaseoAdmission } from "./paseo-admission.js";
 import {
   createPaseoAdmissionFixture,
   type PaseoAdmissionFixture,
@@ -34,7 +34,7 @@ async function startWorker(
   dir: string,
   volume: string,
   cp: PaseoAdmissionFixture,
-): Promise<PaseoLease["target"]> {
+): Promise<PaseoAdmission["target"]> {
   await cp.workerCertificate(dir, uid);
   await writeFile(join(dir, "pod-uid"), uid);
   await docker(
@@ -164,7 +164,7 @@ test.runIf(candidateImage)(
         workerProviders: ["codex"],
         target: targetB,
       });
-      const a = connect(daemon.port, "a", passwords.A_PASSWORD);
+      let a = connect(daemon.port, "a", passwords.A_PASSWORD);
       const b = connect(daemon.port, "b", passwords.B_PASSWORD);
       clients.push(a, b);
       await Promise.all([a.connect(), b.connect()]);
@@ -220,6 +220,20 @@ test.runIf(candidateImage)(
         ).toMatchObject({ deliveryStatus: "queued" });
       }
       expect(await nativeLog(volumeA, "requests")).toBe("a1 hold\n");
+      await a.close();
+      await writeFile(join(volumeA, "release"), "");
+      await vi.waitFor(
+        async () => {
+          expect(await nativeLog(volumeA, "image-turns")).toBe(
+            "first-image-message 3\nsecond-image-message 3\n",
+          );
+        },
+        { timeout: 5_000 },
+      );
+      const reconnectedA = connect(daemon.port, "a", passwords.A_PASSWORD);
+      clients.push(reconnectedA);
+      await reconnectedA.connect();
+      a = reconnectedA;
       expect(
         await b.sendAgentMessage(inFlightB.id, "must-not-replay", { activeTurnBehavior: "queue" }),
       ).toMatchObject({ deliveryStatus: "queued" });
@@ -267,7 +281,6 @@ test.runIf(candidateImage)(
         { timeout: 5_000 },
       );
 
-      await writeFile(join(volumeA, "release"), "");
       expect(await a.waitForFinish(agentA.id, 5000)).toMatchObject({ status: "idle" });
       expect(JSON.stringify(await a.fetchAgentTimeline(agentA.id))).toContain("a1: hold");
       expect(await nativeLog(volumeA, "image-turns")).toBe(

@@ -152,7 +152,7 @@ import {
 } from "./websocket/physical-socket.js";
 
 import type { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
-import { AdmissionError, workerAdmission, type LiveWorkerLease } from "./paseo-admission.js";
+import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
@@ -179,7 +179,7 @@ interface PendingConnection {
   identity: WebSocketConnectionIdentity;
   admission: SessionAdmission | null;
   logicalHost?: LogicalHost;
-  workerLease?: LiveWorkerLease;
+  releaseWorkerHost?: () => void;
   central?: { password: string | null; disconnected: AbortController };
   authenticating: boolean;
 }
@@ -496,6 +496,8 @@ interface SessionConnectionBase {
   permissionCeiling?: readonly DaemonPermission[];
   session: Session;
   logicalHost?: LogicalHost;
+  workerAuthority?: WorkerAuthority;
+  releaseWorkerHost?: () => void;
   principalId: string;
   sessionKey: string;
   clientId: string;
@@ -611,7 +613,6 @@ export class VoiceAssistantWebSocketServer {
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
   private readonly sessions: Map<WebSocketLike, SessionConnection> = new Map();
-  private readonly workerSocketLeases = new WeakMap<WebSocketLike, LiveWorkerLease>();
   private readonly socketLocalEndpoints = new WeakMap<object, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
   private readonly externalSessionsByKey: Map<string, ReconnectableSessionConnection> = new Map();
@@ -897,9 +898,9 @@ export class VoiceAssistantWebSocketServer {
         for (const connection of this.externalSessionsByKey.values()) {
           if (connection.logicalHost !== host) continue;
           for (const ws of connection.sockets) {
-            ws.close(1012, "Worker admission expired or revoked");
+            ws.close(1012, "Worker generation was retired");
           }
-          host.track(this.cleanupConnection(connection, "Worker admission expired or revoked"));
+          host.track(this.cleanupConnection(connection, "Worker generation was retired"));
         }
       },
       { once: true },
@@ -1045,7 +1046,7 @@ export class VoiceAssistantWebSocketServer {
       for (const ws of this.applicationSocketLease.listExpired()) {
         // A suspended Desktop renderer can miss application pings while its transport is alive.
         if (
-          this.workerSocketLeases.has(ws) &&
+          this.sessions.get(ws)?.logicalHost &&
           ws instanceof WebSocket &&
           ws.readyState === WebSocket.OPEN &&
           this.applicationSocketLease.beginProbe(ws)
@@ -1920,6 +1921,7 @@ export class VoiceAssistantWebSocketServer {
       clearTimeout(pending.helloTimeout);
       pending.helloTimeout = null;
     }
+    pending.releaseWorkerHost?.();
     pending.central?.disconnected.abort();
     this.pendingConnections.delete(ws);
     return pending;
@@ -1956,7 +1958,15 @@ export class VoiceAssistantWebSocketServer {
     const clientId = message.clientId.trim();
     const pluginId = this.pluginSocketIds.get(ws);
     if (!this.validateHelloClientId(ws, pending, clientId, pluginId)) return;
+    if (this.pendingConnections.get(ws) !== pending) return;
+    if (pending.logicalHost?.signal.aborted) {
+      this.clearPendingConnection(ws);
+      ws.close(1012, "Worker generation was retired");
+      return;
+    }
 
+    const releaseWorkerHost = pending.releaseWorkerHost;
+    pending.releaseWorkerHost = undefined;
     this.clearPendingConnection(ws);
     let admitted = pending.admission;
     if (!admitted) throw new Error("Admitted hello has no session admission");
@@ -1973,36 +1983,60 @@ export class VoiceAssistantWebSocketServer {
       pending.identity.appVersion = message.appVersion;
     }
     const sessionKey = sessionConnectionKey(admitted, clientId, pending.logicalHost);
-    if (pending.workerLease) {
-      const lease = pending.workerLease;
-      this.workerSocketLeases.set(ws, lease);
-      const release = lease.retain();
-      const revoke = () => ws.close(1012, "Worker admission expired or revoked");
-      lease.signal.addEventListener("abort", revoke, { once: true });
-      ws.once("close", () => {
-        lease.signal.removeEventListener("abort", revoke);
-        release();
-      });
-    }
     const existing = pluginId ? undefined : this.externalSessionsByKey.get(sessionKey);
     if (existing) {
+      releaseWorkerHost?.();
       this.resumeSession({ ws, message, pending, existing });
       return;
     }
 
+    this.finishNewHello({
+      ws,
+      message,
+      pending,
+      admitted,
+      clientId,
+      pluginId,
+      sessionKey,
+      releaseWorkerHost,
+    });
+  }
+
+  private finishNewHello(params: {
+    ws: WebSocketLike;
+    message: WSHelloMessage;
+    pending: PendingConnection;
+    admitted: SessionAdmission;
+    clientId: string;
+    pluginId: string | undefined;
+    sessionKey: string;
+    releaseWorkerHost: (() => void) | undefined;
+  }): void {
+    const { ws, message, pending, admitted, clientId, pluginId, sessionKey, releaseWorkerHost } =
+      params;
     const connectionLogger = pending.connectionLogger.child({ clientId });
     this.incrementRuntimeCounter("helloNew");
-    const connection = this.createSessionConnection({
-      ws,
-      clientId,
-      appVersion: message.appVersion ?? null,
-      clientCapabilities: message.capabilities ?? null,
-      connectionLogger,
-      lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
-      admission: admitted,
-      logicalHost: pending.logicalHost,
-    });
+    let connection: SessionConnection;
+    try {
+      connection = this.createSessionConnection({
+        ws,
+        clientId,
+        appVersion: message.appVersion ?? null,
+        clientCapabilities: message.capabilities ?? null,
+        connectionLogger,
+        lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
+        admission: admitted,
+        logicalHost: pending.logicalHost,
+      });
+    } catch (error) {
+      releaseWorkerHost?.();
+      throw error;
+    }
     connection.permissionCeiling = message.sessionPermissions;
+    if (pending.logicalHost) {
+      connection.workerAuthority = new WorkerAuthority(pending.logicalHost, admitted.permissions);
+      connection.releaseWorkerHost = releaseWorkerHost;
+    }
     connection.session.setRouted(message.routed === true);
     this.assignHostSource(connection, message, admitted.principalId, pluginId);
     this.sessions.set(ws, connection);
@@ -2123,6 +2157,8 @@ export class VoiceAssistantWebSocketServer {
         return "Worker is released. Wake it in AgentPlatform and reconnect.";
       case "target_changed":
         return "Worker connection changed. Reconnect to the replacement.";
+      case "incompatible_admission_protocol":
+        return "Worker admission protocol is incompatible. Update Central and AgentPlatform.";
       default:
         return "Worker is unavailable. Try again shortly.";
     }
@@ -2147,16 +2183,22 @@ export class VoiceAssistantWebSocketServer {
       return false;
     }
     central.password = null;
-    const { host, lease, permissions } = await hosts.admit(
+    const { host, permissions, release } = await hosts.admit(
       pending.identity.host,
       password,
       central.disconnected.signal,
     );
-    if (this.pendingConnections.get(ws) !== pending) return false;
-    lease.assertAllowed();
+    if (this.pendingConnections.get(ws) !== pending || host.signal.aborted) {
+      release();
+      if (this.pendingConnections.get(ws) === pending) {
+        this.clearPendingConnection(ws);
+        ws.close(1012, "Worker generation was retired");
+      }
+      return false;
+    }
+    pending.releaseWorkerHost = release;
     this.wireWorkerHost(host);
     pending.logicalHost = host;
-    pending.workerLease = lease;
     pending.admission = { principalId: "owner", permissions };
     return true;
   }
@@ -2300,6 +2342,7 @@ export class VoiceAssistantWebSocketServer {
           agentProfiles: true,
           binaryChunkingV1: true,
           ownedSubscriptions: true,
+          browserHosting: false,
           explicitEventSubscriptions: true,
           stableProjectIdentity: true,
           workspaceSortTimes: true,
@@ -2332,6 +2375,7 @@ export class VoiceAssistantWebSocketServer {
         usageSources: true,
         providerInstallation: true,
         ownedSubscriptions: true,
+        browserHosting: this.browserToolsBroker !== null,
         providerOptionControls: true,
         entityMetadata: true,
         diffSubscription: true,
@@ -2785,7 +2829,12 @@ export class VoiceAssistantWebSocketServer {
       { clientId: connection.clientId, totalSessions: this.sessions.size },
       logMessage,
     );
-    await connection.session.cleanup();
+    try {
+      await connection.session.cleanup();
+    } finally {
+      connection.releaseWorkerHost?.();
+      connection.releaseWorkerHost = undefined;
+    }
   }
 
   private handleInvalidInboundMessage(args: {
@@ -2996,7 +3045,7 @@ export class VoiceAssistantWebSocketServer {
       (this.connectionLifecycle === "starting" && !this.pluginSocketIds.has(ws))
     )
       return false;
-    return this.workerSocketLeases.get(ws)?.isValid() ?? true;
+    return !this.sessions.get(ws)?.logicalHost?.signal.aborted;
   }
 
   private handleRawMessage(
@@ -3146,13 +3195,12 @@ export class VoiceAssistantWebSocketServer {
       );
     }
     const startMs = performance.now();
-    const lease = this.workerSocketLeases.get(ws);
-    if (lease && activeConnection.logicalHost) {
-      await activeConnection.logicalHost.track(
-        lease.track(
-          workerAdmission.run(lease, () =>
-            activeConnection.session.handleMessage(message.message, ws),
-          ),
+    const authority = activeConnection.workerAuthority;
+    if (authority) {
+      authority.assertAllowed();
+      await authority.track(
+        workerAdmission.run(authority, () =>
+          activeConnection.session.handleMessage(message.message, ws),
         ),
       );
     } else {

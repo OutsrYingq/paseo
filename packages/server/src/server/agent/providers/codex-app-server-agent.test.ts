@@ -104,6 +104,12 @@ import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { buildProviderRegistry } from "../provider-registry.js";
 import { isolatePaseoHome } from "../../../test-utils/isolated-paseo-home.js";
+import { LogicalHost } from "../../logical-hosts.js";
+import { workerAdmission, WorkerAuthority } from "../../paseo-admission.js";
+import { attachAgentStoragePersistence } from "../../persistence-hooks.js";
+import { requireWorkerWorkspacePath } from "../../workspace-automation-gate.js";
+import { startAgentRun } from "../agent-prompt.js";
+import { createWorkerPaseoToolCatalog } from "../tools/worker-paseo-tools.js";
 
 isolatePaseoHome();
 
@@ -211,6 +217,148 @@ function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStr
     spawn: () => spawn(),
   };
 }
+
+test("dispatches a same-workspace child and reads its result through Worker Codex tool calls", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "paseo-native-worker-tools-"));
+  const logger = createTestLogger();
+  const host = new LogicalHost(
+    { scope: "ctr-000000000001", serverId: "srv_000000000001", hostname: "worker.test" },
+    home,
+    logger,
+  );
+  const workspaceId = "wks_0000000000000001";
+  const cwd = "/workspace/project";
+  const timestamp = new Date().toISOString();
+  const parentApp = createFakeCodexAppServer();
+  const childApp = createFakeCodexAppServer({
+    "thread/start": () => ({ thread: { id: "child-thread" } }),
+  });
+  const launches = [parentApp.child, childApp.child];
+  const provider = new CodexAppServerAgentClient(logger, undefined, {
+    workerBridge: {
+      startupKey: home,
+      launch: () => {
+        const child = launches.shift();
+        if (!child) throw new Error("Unexpected Worker process launch");
+        return child;
+      },
+    },
+  });
+  const agentManager = new AgentManager({
+    clients: { codex: provider },
+    registry: host.agents,
+    resolveWorkerWorkspaceCwd: async (id) =>
+      requireWorkerWorkspacePath(id ? await host.workspaces.get(id) : null),
+    logger,
+  });
+  agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
+    createWorkerPaseoToolCatalog({ agentManager, host, callerAgentId, paseoToolPolicy, logger }),
+  );
+  const detach = attachAgentStoragePersistence(logger, agentManager, host.agents);
+  const authority = new WorkerAuthority(host, ["workspace.write", "workspace.read"]);
+  const invoke = async (id: number, tool: string, args: Record<string, unknown>) => {
+    parentApp.child.stdout.write(
+      `${JSON.stringify({
+        id,
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "parent-turn",
+          callId: String(id),
+          tool,
+          arguments: args,
+        },
+      })}\n`,
+    );
+    return vi.waitFor(() => {
+      const response = parentApp.requests().find((message) => message.id === id && !message.method);
+      if (!response) throw new Error("Worker tool has not replied");
+      return response.result as { success: boolean; contentItems: Array<{ text: string }> };
+    });
+  };
+  try {
+    await host.workspaces.upsert({
+      workspaceId,
+      cwd,
+      projectId: "project",
+      kind: "directory",
+      displayName: "project",
+      title: null,
+      branch: null,
+      worktreeRoot: null,
+      baseBranch: null,
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      archivedAt: null,
+      autoArchivedChangeRequestUrl: null,
+      pinnedAt: null,
+      metadata: {},
+      background: false,
+    });
+    const parent = await workerAdmission.run(authority, () =>
+      agentManager.createAgent(createConfig({ cwd, modeId: undefined }), undefined, {
+        workspaceId,
+      }),
+    );
+    const dispatch = await workerAdmission.run(authority, () =>
+      startAgentRun(agentManager, parent.id, "delegate", logger),
+    );
+    await parentApp.waitForTurnStart();
+    parentApp.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
+    if (dispatch.disposition !== "turn_started") throw new Error("Parent prompt did not start");
+    await dispatch.started;
+
+    // Native callbacks arrive outside the originating request's ALS context.
+    const creation = invoke(1001, "create_agent", {
+      title: "child",
+      initialPrompt: "Calculate 6×7.",
+    });
+    const childTurn = await childApp.waitForTurnStart();
+    expect(JSON.stringify(childTurn.input)).toContain("Calculate 6×7.");
+    expect(childTurn.approvalPolicy).toBeUndefined();
+    expect(childTurn.sandboxPolicy).toBeUndefined();
+    childApp.startsTurn({ threadId: "child-thread", turnId: "child-turn" });
+    childApp.says({ threadId: "child-thread", text: "6×7 = 42" });
+    childApp.completeTurn({ threadId: "child-thread" });
+
+    const created = await creation;
+    expect(created.success).toBe(true);
+    const { agentId } = JSON.parse(created.contentItems[0]!.text);
+    expect(agentManager.getAgent(agentId)).toMatchObject({
+      workspaceId,
+      cwd,
+      currentModeId: "auto",
+    });
+    await vi.waitFor(async () =>
+      expect(await agentManager.getLastAssistantMessage(agentId)).toBe("6×7 = 42"),
+    );
+    const result = await invoke(1002, "get_agent_result", { agentId });
+    expect(result.success).toBe(true);
+    expect(JSON.parse(result.contentItems[0]!.text)).toMatchObject({ agentId, result: "6×7 = 42" });
+
+    await host.workspaces.update(workspaceId, (record) => ({
+      ...record,
+      untrustedSource: {
+        kind: "change_request",
+        forge: "github",
+        number: 7,
+        headRepository: "fork/repo",
+      },
+    }));
+    const blocked = await invoke(1003, "get_agent_result", { agentId });
+    expect(blocked.success).toBe(false);
+    expect(blocked.contentItems[0]?.text).toContain("Scripts are blocked");
+  } finally {
+    host.stopAccepting();
+    await Promise.all(agentManager.listAgents().map((agent) => agentManager.closeAgent(agent.id)));
+    await agentManager.flushForShutdown();
+    detach();
+    await host.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 async function startPublicSteeringSession(
   appServer: FakeCodexAppServer,
@@ -3990,18 +4138,26 @@ describe("Codex app-server provider", () => {
     expect(JSON.stringify(turnStart?.params)).toContain("from the provider home");
   });
 
-  test("inserts custom prompt arguments literally", async () => {
-    await expect(
-      expandCustomPrompt("Implement this exact request: $ARGUMENTS", "Preserve $1 unchanged"),
-    ).resolves.toBe("Implement this exact request: Preserve $1 unchanged");
-    await expect(
-      expandCustomPrompt("Treat this as literal replacement text: $VALUE.", 'VALUE="$&"'),
-    ).resolves.toBe("Treat this as literal replacement text: $&.");
-    await expect(expandCustomPrompt("$1 then $2", '"$2" two')).resolves.toBe("$2 then two");
-    await expect(expandCustomPrompt("$A and $B", 'A="$B" B=b')).resolves.toBe("$B and b");
-    await expect(
-      expandCustomPrompt("$ARGUMENTS", "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed"),
-    ).resolves.toBe("keep __CODEX_DOLLAR_PLACEHOLDER__ as typed");
+  test.each([
+    [
+      "Implement this exact request: $ARGUMENTS",
+      "Preserve $1 unchanged",
+      "Implement this exact request: Preserve $1 unchanged",
+    ],
+    [
+      "Treat this as literal replacement text: $VALUE.",
+      'VALUE="$&"',
+      "Treat this as literal replacement text: $&.",
+    ],
+    ["$1 then $2", '"$2" two', "$2 then two"],
+    ["$A and $B", 'A="$B" B=b', "$B and b"],
+    [
+      "$ARGUMENTS",
+      "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed",
+      "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed",
+    ],
+  ])("inserts custom prompt arguments literally (%s)", async (template, args, expected) => {
+    await expect(expandCustomPrompt(template, args)).resolves.toBe(expected);
   });
 
   test("expands custom prompt placeholders and escapes", async () => {

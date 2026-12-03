@@ -68,9 +68,15 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
   const [pendingCreateInput, setPendingCreateInput] = useState<PendingTerminalCreateInput | null>(
     null,
   );
+  const terminalUnavailable =
+    isConnected &&
+    client !== null &&
+    client.getLastServerInfoMessage()?.features?.workspaceTerminals !== true;
   const canCreateNow = useMemo(
-    () => canCreateWorkspaceTerminal({ isRouteFocused, client, isConnected, workspaceDirectory }),
-    [isRouteFocused, client, isConnected, workspaceDirectory],
+    () =>
+      !terminalUnavailable &&
+      canCreateWorkspaceTerminal({ isRouteFocused, client, isConnected, workspaceDirectory }),
+    [terminalUnavailable, isRouteFocused, client, isConnected, workspaceDirectory],
   );
   const queryKey = useMemo(
     () =>
@@ -197,6 +203,12 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       return;
     }
 
+    if (terminalUnavailable) {
+      setPendingCreateInput(null);
+      onTerminalCreateFailed(t("workspace.terminal.workspaceTerminalsUnavailable"));
+      return;
+    }
+
     if (canCreateNow && !createMutation.isPending) {
       const pendingInput = pendingCreateInput;
       setPendingCreateInput(null);
@@ -213,13 +225,21 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     createMutation,
     hasHydratedWorkspaces,
     isMissingWorkspaceDirectory,
+    onTerminalCreateFailed,
     onWorkspacePathUnavailable,
     pendingCreateInput,
+    t,
+    terminalUnavailable,
   ]);
 
   const createTerminal = useCallback(
     (createInput: PendingTerminalCreateInput) => {
       if (createMutation.isPending || pendingCreateInput) {
+        return;
+      }
+
+      if (terminalUnavailable) {
+        onTerminalCreateFailed(t("workspace.terminal.workspaceTerminalsUnavailable"));
         return;
       }
 
@@ -241,9 +261,12 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       createMutation,
       hasHydratedWorkspaces,
       isMissingWorkspaceDirectory,
+      onTerminalCreateFailed,
       onTerminalCreateQueued,
       onWorkspacePathUnavailable,
       pendingCreateInput,
+      t,
+      terminalUnavailable,
     ],
   );
 

@@ -52,6 +52,7 @@ export interface JsonlRpcExit {
   code: number | null;
   signal: NativeExitSignal;
   error: Error;
+  intentional?: boolean;
 }
 
 export type JsonlRpcProcessOptions = {
@@ -143,7 +144,12 @@ export class JsonlRpcProcess {
         new Error(
           `${this.diagnosticName} process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderrBuffer}`.trim(),
         );
-      this.reportEnd({ code, signal, error });
+      this.reportEnd({
+        code,
+        signal,
+        error,
+        intentional: "worker" in options && options.worker.intentionallyTerminated,
+      });
     });
   }
 

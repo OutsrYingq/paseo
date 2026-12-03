@@ -56,17 +56,17 @@ function responseCreated(id: string): Record<string, unknown> {
   };
 }
 
-function responseCompleted(id: string): Record<string, unknown> {
+function responseCompleted(id: string, inputTokens = 0): Record<string, unknown> {
   return {
     type: "response.completed",
     response: {
       id,
       usage: {
-        input_tokens: 0,
+        input_tokens: inputTokens,
         input_tokens_details: null,
         output_tokens: 0,
         output_tokens_details: null,
-        total_tokens: 0,
+        total_tokens: inputTokens,
       },
     },
   };
@@ -130,11 +130,11 @@ function requestUserInputSse(callId: string): string {
   ]);
 }
 
-function assistantMessageSse(text: string): string {
+function assistantMessageSse(text: string, inputTokens = 0): string {
   return sse([
     responseCreated("resp-2"),
     assistantMessageEvent("msg-1", text),
-    responseCompleted("resp-2"),
+    responseCompleted("resp-2", inputTokens),
   ]);
 }
 
@@ -307,6 +307,68 @@ describe("Codex app-server provider (local e2e)", () => {
         await server.close();
         rmSync(cwd, { recursive: true, force: true });
         rmSync(codexHome, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  test.runIf(isCodexInstalled())(
+    "automatically compacts a native Codex thread at the configured threshold",
+    async () => {
+      const artifactDir = path.resolve(".artifacts");
+      mkdirSync(artifactDir, { recursive: true });
+      const root = mkdtempSync(path.join(artifactDir, "codex-auto-compact-"));
+      const server = await startMockResponsesServer([
+        assistantMessageSse("first reply", 3_000),
+        assistantMessageSse("compacted history"),
+        assistantMessageSse("second reply"),
+      ]);
+      try {
+        writeMockCodexConfig(root, server.url);
+        const client = new CodexAppServerAgentClient(createTestLogger());
+        const session = await client.createSession(
+          {
+            provider: "codex",
+            cwd: root,
+            modeId: "auto",
+            model: "mock-model",
+            providerOptions: { model_auto_compact_token_limit: 100 },
+          },
+          { env: { CODEX_HOME: root } },
+        );
+        try {
+          const statuses: string[] = [];
+          session.subscribe((event) => {
+            if (event.type === "timeline" && event.item.type === "compaction") {
+              statuses.push(event.item.status);
+            }
+          });
+          for (const prompt of ["first turn", "second turn"]) {
+            const terminal = waitForEvent({
+              session,
+              timeoutMs: 20_000,
+              label: "turn completion",
+              predicate: (
+                event,
+              ): event is Extract<
+                AgentStreamEvent,
+                { type: "turn_completed" | "turn_failed" | "turn_canceled" }
+              > =>
+                event.type === "turn_completed" ||
+                event.type === "turn_failed" ||
+                event.type === "turn_canceled",
+            });
+            await session.startTurn(prompt);
+            expect(await terminal).toMatchObject({ type: "turn_completed" });
+          }
+          expect(statuses).toEqual(["loading", "completed"]);
+          expect(server.requestBodies.at(-1)).toContain("compacted history");
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await server.close();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     60_000,

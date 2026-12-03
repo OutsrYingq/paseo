@@ -9,7 +9,7 @@ import type { UploadedImage } from "@getpaseo/protocol/agent-types";
 import type { AgentPromptInput, AgentPromptContentBlock } from "../agent-sdk-types.js";
 import { envelopeMessage, prepareAgentMessage, type AgentPromptSource } from "./envelope.js";
 import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
-import { workerAdmission, type LiveWorkerLease } from "../../paseo-admission.js";
+import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
 
 /** A message's quiet window closes this long after the latest arrival. */
 const QUIET_MS = 2000;
@@ -39,8 +39,7 @@ interface Receipt {
   dispatched: Promise<PromptDispatchDisposition>;
 }
 interface Admitted extends Message {
-  workerLease?: LiveWorkerLease;
-  detachLease?: () => void;
+  workerAuthority?: WorkerAuthority;
   /** claimed: a dispatch has it. It leaves the queue when the provider admits the prompt. */
   state: "queued" | "claimed" | "withdrawn" | "rejected";
   /** A steer or interrupt that was not released yet. After a Stop it waits like any other message. */
@@ -223,7 +222,7 @@ function modeGroups(messages: Admitted[], separateImagePrompts = false): Admitte
       continue;
     }
     if (
-      (group.length > 0 && group[0]?.workerLease !== message.workerLease) ||
+      (group.length > 0 && group[0]?.workerAuthority !== message.workerAuthority) ||
       (mode && message.sessionMode && mode !== message.sessionMode)
     ) {
       groups.push(group);
@@ -241,12 +240,12 @@ function modeGroups(messages: Admitted[], separateImagePrompts = false): Admitte
 function takeDirectRiders(
   groups: Admitted[][],
   direct: DirectPrompt,
-  lease: LiveWorkerLease | undefined,
+  authority: WorkerAuthority | undefined,
 ): Admitted[] {
   const last = groups.at(-1)!;
   const mode = last.find((message) => message.sessionMode)?.sessionMode;
   if (
-    last[0]?.workerLease !== lease ||
+    last[0]?.workerAuthority !== authority ||
     hasInlineImages(direct.prompt) ||
     isIsolated(last[0]!, true) ||
     (direct.sessionMode && mode && direct.sessionMode !== mode)
@@ -296,7 +295,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       recipientId,
       idleOnly,
       admit() {
-        if (messages[0]?.workerLease?.allowsWork === false) return false;
+        if (messages[0]?.workerAuthority?.allowsWork === false) return false;
         if (messages.some(isWithdrawn) || stopped()) return false;
         for (const message of messages) message.state = "claimed";
         return true;
@@ -324,7 +323,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   /** The message reached its end: delivered, failed, or withdrawn. */
   function settle(message: Admitted, state: "claimed" | "rejected" | "withdrawn"): void {
     message.state = state;
-    message.detachLease?.();
     const inbox = inboxes.get(message.recipientId);
     const index = inbox?.messages.indexOf(message) ?? -1;
     if (!inbox || index < 0) return;
@@ -382,10 +380,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     request: DispatchRequest,
     messages: Admitted[],
   ): Promise<BatchDispatchResult> {
-    const lease = messages[0]?.workerLease;
-    lease?.assertAllowed();
+    const authority = messages[0]?.workerAuthority;
+    authority?.assertAllowed();
     for (const message of messages) message.beforeDispatch?.();
-    if (lease) return lease.track(workerAdmission.run(lease, () => dependencies.dispatch(request)));
+    if (authority) return workerAdmission.run(authority, () => dependencies.dispatch(request));
 
     try {
       return await dependencies.dispatch(request);
@@ -478,12 +476,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             if (!request.admit()) throw new Error("Queued agent message was withdrawn");
             message.beforeDispatch?.();
           });
-        const lease = message.workerLease;
-        if (lease && !lease.allowsWork) {
-          fail(message, new Error("Worker admission unavailable"));
-          continue;
-        }
-        const accepted = await (lease ? lease.track(workerAdmission.run(lease, offer)) : offer());
+        const authority = message.workerAuthority;
+        authority?.assertAllowed();
+        const accepted = await (authority ? workerAdmission.run(authority, offer) : offer());
         if (accepted) claim(message, "out_of_band", request);
         else message.outOfBandDeclined = true;
       } catch (error) {
@@ -700,8 +695,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     enqueue(message) {
       if (closed) throw new Error("Agent message delivery is closed");
-      const lease = workerAdmission.getStore();
-      lease?.assertAllowed();
+      const authority = workerAdmission.getStore();
+      authority?.assertAllowed();
       let resolve!: Admitted["resolve"];
       let reject!: Admitted["reject"];
       const dispatched = new Promise<PromptDispatchDisposition>((accepted, failed) => {
@@ -723,7 +718,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         dispatched,
       };
       const entry: Admitted = {
-        workerLease: lease,
+        workerAuthority: authority,
         ...message,
         receipt,
         resolve,
@@ -733,14 +728,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         held: false,
         outOfBandDeclined: false,
       };
-      if (lease) {
-        const withdraw = () => {
-          settle(entry, "withdrawn");
-          entry.reject(new Error("Worker admission expired or revoked"));
-        };
-        lease.signal.addEventListener("abort", withdraw, { once: true });
-        entry.detachLease = () => lease.signal.removeEventListener("abort", withdraw);
-      }
+      authority?.track(dispatched);
       admit(entry);
       return receipt;
     },
@@ -749,7 +737,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       send: (joined: JoinedPrompt) => Promise<Result>,
     ): Promise<Result> {
       const { recipientId } = direct;
-      const lease = workerAdmission.getStore();
+      const authority = workerAdmission.getStore();
       const inbox = closed || isCommand(direct.prompt) ? undefined : inboxes.get(recipientId);
       // Its place in line is decided now: later arrivals are never part of this send.
       const ahead = inbox ? [...inbox.messages] : [];
@@ -759,28 +747,26 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           const queued = ahead.filter(isQueued);
           const directHasImages = hasInlineImages(direct.prompt);
           const split = Boolean(
-            dependencies.separateImagePrompts &&
             queued.length &&
-            (directHasImages ||
-              queued.some(
-                (message) => hasInlineImages(message.prompt) || message.workerLease !== lease,
-              )),
+            ((dependencies.separateImagePrompts &&
+              (directHasImages || queued.some((message) => hasInlineImages(message.prompt)))) ||
+              queued.some((message) => message.workerAuthority !== authority)),
           );
           let riders = queued;
           try {
-            lease?.assertAllowed();
+            authority?.assertAllowed();
             if (split && inbox && stopped) {
               inbox.splitDirectInFlight = true;
               const groups = modeGroups(queued, true);
-              riders = takeDirectRiders(groups, direct, lease);
+              riders = takeDirectRiders(groups, direct, authority);
               await deliverEarlierGroups(direct, groups, stopped);
               riders = riders.filter(isQueued);
             }
             for (const message of riders) message.state = "claimed";
             for (const message of riders) message.beforeDispatch?.();
             const joined = join(riders, direct);
-            if (split || lease) {
-              joined.admit = () => lease?.allowsWork !== false && (!split || !stopped?.());
+            if (split || authority) {
+              joined.admit = () => authority?.allowsWork !== false && (!split || !stopped?.());
             }
             const result = await send(joined);
             resolve(result);

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 import { z } from "zod";
@@ -5,6 +6,7 @@ import { workerAdmission } from "../../../paseo-admission.js";
 import type { WorkerBridgeProcess, WorkerLaunch } from "../../../worker-bridge-process.js";
 
 import { createProviderEnv, type ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import { ProviderStreamLimitError } from "../jsonl-frame-decoder.js";
 import {
   JSONL_RPC_NO_TIMEOUT,
   JsonlRpcProcess,
@@ -129,9 +131,12 @@ export class OmpCliRuntime implements OmpRuntime {
     if (mode !== undefined && mode !== "full" && mode !== "write" && mode !== "ask") {
       throw new Error(`Unsupported Worker OMP mode '${mode}'`);
     }
+    const writerKey = input.workerWriterKey ?? (input.noSession ? randomUUID() : undefined);
+    if (!writerKey) throw new Error("Worker OMP requires a stable agent ID for a native session");
     const worker = launchWorker({
       cwd: input.cwd,
       launch: "omp-rpc-ui",
+      writerKey,
       omp: {
         mode,
         model: input.model || undefined,
@@ -202,12 +207,18 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   ) {
     process.onMessage((message) => {
       const event = parseOmpRuntimeEvent(message);
-      if (event) {
+      if (event && event.type !== "process_exit") {
         this.emit(event);
       }
     });
-    process.onExit(({ error }) => {
-      this.emit({ type: "process_exit", error: error.message });
+    process.onExit(({ code, signal, error, intentional }) => {
+      this.emit({
+        type: "process_exit",
+        error: error.message,
+        exited: code !== null || signal !== null,
+        clean: code === 0 && signal === null && !(error instanceof ProviderStreamLimitError),
+        intentional: intentional && !(error instanceof ProviderStreamLimitError),
+      });
     });
   }
 

@@ -6,11 +6,12 @@ import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-confi
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
+import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
 import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
-import { workerAdmission, type PaseoLease } from "./paseo-admission.js";
+import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
@@ -20,16 +21,16 @@ export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 export function createWorkerHostRuntime(
   host: LogicalHost,
   target: WorkerBridgeTarget,
-  installedProviders: PaseoLease["workerProviders"],
+  installedProviders: PaseoAdmission["workerProviders"],
   logger: Logger,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
   const requireAuthority = () => {
     host.signal.throwIfAborted();
-    const lease = workerAdmission.getStore();
-    if (lease?.host !== host) throw new Error("Worker operation requires a current admission");
-    lease.assertAllowed();
-    return lease;
+    const authority = workerAdmission.getStore();
+    if (authority?.host !== host) throw new Error("Worker operation requires a current admission");
+    authority.assertAllowed();
+    return authority;
   };
   const launch = (input: WorkerLaunch) => {
     const process = new WorkerBridgeProcess(target, input, requireAuthority());
@@ -60,9 +61,11 @@ export function createWorkerHostRuntime(
         workspaceId ? await host.workspaces.get(workspaceId) : null,
         purpose,
       ),
-    paseoToolsEnabled: false,
     logger,
   });
+  agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
+    createWorkerPaseoToolCatalog({ agentManager, host, callerAgentId, paseoToolPolicy, logger }),
+  );
   const detachStorage = attachAgentStoragePersistence(logger, agentManager, host.agents);
   const detachProviderConfig = attachMutableProviderConfigOwner({
     store: host.configStore,
@@ -98,11 +101,14 @@ export function createWorkerHostRuntime(
       requireAuthority();
       return target;
     },
+    abandonNativeProcesses(): void {
+      for (const process of processes) process.abandon();
+    },
     async close(): Promise<void> {
       agentManager.prepareForShutdown();
       detachProviderConfig();
       const results = await Promise.allSettled([
-        agentMessages.close(new Error("Worker admission expired or revoked")),
+        agentMessages.close(new Error("Worker Host generation retired")),
         providerSnapshotManager.shutdown(),
         ...[...processes].map((process) => process.terminate()),
       ]);
