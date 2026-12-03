@@ -314,7 +314,8 @@ jobs:
 
       - name: Run server unit tests
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
-        run: npm run test:unit --workspace=@getpaseo/server
+        # Keep CPU available for Git and ConPTY subprocesses spawned by these tests.
+        run: npm run test:unit --workspace=@getpaseo/server -- --maxWorkers=2
         env: *server_test_env
 
       - *server_plugin_tests
