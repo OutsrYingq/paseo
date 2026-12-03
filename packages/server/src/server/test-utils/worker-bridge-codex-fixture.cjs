@@ -65,6 +65,7 @@ const handlers = {
   "collaborationMode/list": () => ({ data: [] }),
   "skills/list": () => ({ data: [] }),
   "thread/loaded/list": () => ({ data: [] }),
+  "thread/backgroundTerminals/list": () => ({ data: [], nextCursor: null }),
   "thread/start": () => {
     const thread = { id: randomUUID(), turns: [] };
     saveThread(thread);
@@ -103,6 +104,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   try {
     send({ id, result: handlers[method](params) });
   } catch (error) {
-    send({ id, error: { code: -32000, message: String(error) } });
+    send({ id, error: { code: -32000, message: `${method}: ${String(error)}` } });
   }
 });
