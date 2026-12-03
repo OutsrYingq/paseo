@@ -4451,6 +4451,9 @@ export class AgentManager {
 
     const result = agent.session.steerActiveTurn
       ? await this.runSteerAdmission(agent, expectedTurnId, async () => {
+          if (workerAdmission.getStore() && promptStart?.admit?.() === false) {
+            throw new Error("Queued agent message was withdrawn");
+          }
           const admission = await agent.session.steerActiveTurn!(prompt, {
             ...toProviderSteerOptions(options),
             expectedTurnId,

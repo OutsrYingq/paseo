@@ -170,11 +170,20 @@ A command the provider accepts out of band is the one exception to admission ord
 
 One provider prompt has one session mode. A batch released by a steer, an interrupt, or a person's prompt uses the latest explicit choice in it, the person's own first. Queued messages with conflicting choices keep separate ordered dispatches.
 
-The pending message window is in memory. Clean shutdown flushes it, held messages included, before
-closing agents; an abrupt crash can lose queued prompts. A durable send receipt remains pending until actual dispatch
-acknowledgment, so a lost window never becomes a completed receipt. Completion waits cover queued
-admission within their original timeout and cancellation scope, and return at permission
-checkpoints and when a Stop holds the queue.
+The pending message window is in memory. Standalone clean shutdown flushes it before closing
+agents. In Central mode, Stop releases provably undispatched Worker messages from the Host
+runtime. After the last socket's 90-second reconnect grace, those messages do not keep the Host
+or its native process alive. Central keeps them for its current process lifetime and releases
+them in order on the next authorized send for the same Worker, Workspace, and Agent. The
+Workspace must be active and the binding must still match. Central reserves space when it admits
+queued Worker messages and rejects new queue entries at 1,024 messages or 32 MiB of encoded
+queue data. An authorized direct send or a matching held-message retry can release existing entries
+at capacity.
+
+A durable send receipt remains pending until dispatch acknowledgment. If the outcome is ambiguous,
+or Central has restarted and lost the held payload, the same ID returns an unknown outcome.
+Completion waits cover queued admission within their original timeout and cancellation scope,
+and return at permission checkpoints and when a Stop holds the queue.
 
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses

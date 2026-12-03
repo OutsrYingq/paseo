@@ -43,6 +43,7 @@ export function createManagedAgentMessageDelivery(
         activeTurnBehavior: batch.activeTurnBehavior,
         idleOnly: batch.idleOnly,
         admit: batch.admit,
+        validate: batch.validate,
         sessionMode: batch.sessionMode,
         clearPendingPermissions: batch.clearPendingPermissions,
         unarchive: batch.unarchive,

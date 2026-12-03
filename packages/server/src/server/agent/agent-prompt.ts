@@ -281,6 +281,8 @@ export async function unarchiveAgentState(
 export interface SendPromptToAgentParams {
   idleOnly?: boolean;
   admit?: StartAgentRunOptions["admit"];
+  /** Revalidate a Worker binding before loading or changing the recipient. */
+  validate?: () => void;
   /** Awaited after the agent is loaded and its mode is set, before the prompt is handed to a run. */
   beforeDispatch?: () => Promise<void>;
   onDispatch?: StartAgentRunOptions["onDispatch"];
@@ -422,7 +424,7 @@ export async function sendPromptToAgent(
     ({ admit, ...joined }) =>
       sendPreparedPromptToAgent({
         ...send,
-        admit: admit ? () => admit() && (send.admit?.() ?? true) : send.admit,
+        admit: admit ? () => (send.admit?.() ?? true) && admit() : send.admit,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
         sessionMode: joined.sessionMode,
@@ -441,6 +443,7 @@ export async function sendPreparedPromptToAgent(
   const unarchive = params.unarchive ?? true;
 
   const record = await params.agentStorage.get(params.agentId);
+  params.validate?.();
   let archivedAtToRestore: string | null = null;
   if (record?.archivedAt) {
     if (!unarchive) {
@@ -474,7 +477,8 @@ export async function sendPreparedPromptToAgent(
   }
 
   await params.beforeDispatch?.();
-  if (!params.idleOnly && params.admit?.() === false) {
+  // Worker validation is separate from claiming at the native command, steer, or start boundary.
+  if (!params.validate && !params.idleOnly && params.admit?.() === false) {
     throw new Error("Queued agent message was withdrawn");
   }
   return await startAgentRun(params.agentManager, params.agentId, params.prompt, params.logger, {

@@ -267,6 +267,11 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return this.cache.get(id) ?? null;
   }
 
+  /** Read the current in-process record after the caller has loaded the registry. */
+  getCached(id: string): TRecord | null {
+    return this.cache.get(id) ?? null;
+  }
+
   async upsert(record: TRecord): Promise<void> {
     const parsed = this.schema.parse(record);
     await this.mutateCache((records) => {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
@@ -24,6 +25,66 @@ import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js"
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
+type QueuedPrompt = Pick<
+  Parameters<AgentMessageDelivery["enqueue"]>[0],
+  "recipientId" | "prompt" | "uploadedImages" | "sessionMode"
+> & { messageId: string };
+
+export interface WorkerSendBinding {
+  workspaceId: string;
+  cwd: string;
+  workspaceCreatedAt: string;
+  agentCreatedAt: string;
+}
+
+export interface WorkerQueuedSend {
+  binding: WorkerSendBinding;
+  prompt: QueuedPrompt;
+  fingerprint?: string;
+  bytes: number;
+  state: "live" | "held" | "attempted";
+}
+
+// Reserve capacity before acknowledging a queue entry, since any live entry may be held by Stop.
+// This store contains data only and outlives individual Host generations.
+class WorkerSendQueue {
+  private readonly queues = new Map<string, Map<string, WorkerQueuedSend>>();
+  private count = 0;
+  private bytes = 0;
+
+  get(key: string): ReadonlyMap<string, WorkerQueuedSend> | undefined {
+    return this.queues.get(key);
+  }
+
+  reserve(
+    key: string,
+    binding: WorkerSendBinding,
+    prompt: QueuedPrompt,
+    fingerprint?: string,
+  ): WorkerQueuedSend {
+    const bytes = Buffer.byteLength(JSON.stringify({ key, binding, prompt, fingerprint }));
+    if (this.count >= 1024 || this.bytes + bytes > 32 * 1024 * 1024) {
+      throw new Error("Central Worker message queue is full");
+    }
+    let queue = this.queues.get(key);
+    if (!queue) this.queues.set(key, (queue = new Map()));
+    const entry: WorkerQueuedSend = { binding, prompt, fingerprint, bytes, state: "live" };
+    queue.set(prompt.messageId, entry);
+    this.count++;
+    this.bytes += bytes;
+    return entry;
+  }
+
+  remove(key: string, entry: WorkerQueuedSend): void {
+    const queue = this.queues.get(key);
+    if (queue?.get(entry.prompt.messageId) !== entry) return;
+    queue.delete(entry.prompt.messageId);
+    if (!queue.size) this.queues.delete(key);
+    this.count--;
+    this.bytes -= entry.bytes;
+  }
+}
+
 export class LogicalHost {
   readonly home: string;
   readonly configStore: DaemonConfigStore;
@@ -37,6 +98,7 @@ export class LogicalHost {
   private readonly retiring = new AbortController();
   readonly signal = this.retiring.signal;
   private readonly operations = new Set<Promise<unknown>>();
+  private readonly sendAdmissions = new Map<string, Promise<unknown>>();
   private sessionCount = 0;
 
   constructor(
@@ -48,6 +110,7 @@ export class LogicalHost {
       providers: PaseoAdmission["workerProviders"];
     },
     private readonly onIdle?: () => void,
+    readonly workerSends = new WorkerSendQueue(),
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
@@ -135,6 +198,21 @@ export class LogicalHost {
     return operation;
   }
 
+  workerSendKey(agentId: string): string {
+    return JSON.stringify([this.identity.scope, this.identity.serverId, agentId]);
+  }
+
+  admitSend<T>(agentId: string, admit: () => Promise<T>): Promise<T> {
+    const previous = this.sendAdmissions.get(agentId);
+    const operation = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(admit);
+    this.sendAdmissions.set(agentId, operation);
+    const release = () => {
+      if (this.sendAdmissions.get(agentId) === operation) this.sendAdmissions.delete(agentId);
+    };
+    void operation.then(release, release);
+    return this.track(operation);
+  }
+
   getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
     const runtime = this.workerRuntime;
     if (!runtime) return [];
@@ -218,6 +296,7 @@ interface WorkerGeneration {
 
 export class CentralWorkerHosts {
   private readonly active = new Map<string, WorkerGeneration>();
+  private readonly workerSends = new WorkerSendQueue();
   private readonly shutdown = new AbortController();
   private admissionSequence = 0;
 
@@ -271,6 +350,7 @@ export class CentralWorkerHosts {
           this.logger,
           { target: this.client.bridgeTarget(admission), providers: admission.workerProviders },
           () => this.retire(scope, generation),
+          this.workerSends,
         ),
       };
       this.active.set(scope, generation);

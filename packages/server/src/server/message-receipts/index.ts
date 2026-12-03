@@ -20,6 +20,8 @@ interface SendMessageInput {
   send: (beforeDispatch: () => Promise<void>) => Promise<void>;
 }
 
+export const fingerprintMessageRequest = digest;
+
 /** Owns message delivery receipts; creation is owned by CreationService. */
 export class MessageReceipts {
   private readonly pending = new Map<string, Promise<void>>();
@@ -41,16 +43,44 @@ export class MessageReceipts {
     return result;
   }
 
+  /** Queue admission and dispatch are separate lifetimes on a Central Worker. */
+  async beginQueued(
+    agentId: string,
+    messageId: string,
+    fingerprint: string,
+    reserve: () => void | Promise<void>,
+  ): Promise<boolean> {
+    const file = this.sendFile(agentId, messageId);
+    if (await this.completed(file, fingerprint)) return false;
+    await reserve();
+    await writeJsonFileAtomic(file, { fingerprint, agentId, state: "pending" });
+    return true;
+  }
+
+  completeQueued(agentId: string, messageId: string, fingerprint: string): Promise<void> {
+    return writeJsonFileAtomic(this.sendFile(agentId, messageId), {
+      fingerprint,
+      agentId,
+      state: "completed",
+    });
+  }
+
+  private sendFile(agentId: string, messageId: string): string {
+    return path.join(this.directory, `${digest(["send", agentId, messageId])}.json`);
+  }
+
+  private async completed(file: string, fingerprint: string): Promise<boolean> {
+    const existing = await readReceipt(file);
+    if (!existing) return false;
+    if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+    if (existing.state === "completed") return true;
+    throw new Error("agent_request_outcome_unknown");
+  }
+
   private async sendOnce(key: string, input: SendMessageInput): Promise<void> {
     const file = path.join(this.directory, `${key}.json`);
     const fingerprint = digest(input.request);
-    const existing = await readReceipt(file);
-    if (existing) {
-      if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
-      if (existing.state === "completed") return;
-      // A provider may have accepted the message before its receipt was committed.
-      throw new Error("agent_request_outcome_unknown");
-    }
+    if (await this.completed(file, fingerprint)) return;
     const receipt = { fingerprint, agentId: input.agentId };
     let pending: Promise<void> | null = null;
     await input.send(() => {

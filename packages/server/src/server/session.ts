@@ -109,6 +109,7 @@ import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
 import type { LogicalHost } from "./logical-hosts.js";
+import { sendWorkerMessage } from "./worker-message-send.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import {
@@ -877,7 +878,7 @@ function resolveAgentSubscriptionSnapshotIds(
 
 // Connections on one daemon share refreshes; independent managers own independent agents.
 const pendingAgentRefreshes = new WeakMap<AgentManager, Map<string, Promise<ManagedAgent>>>();
-// Direct sends and held queue receipts aren't reported by delivery.hasPending().
+// Worker sends can be preparing or committing receipts outside delivery.hasPending().
 const pendingWorkerSends = new WeakMap<AgentManager, Map<string, number>>();
 
 export class Session {
@@ -10007,6 +10008,43 @@ export class Session {
         },
         "agent.session.send_agent_message",
       );
+      const host = this.logicalHost;
+      const worker = host?.getWorkerRuntime();
+      if (host && worker) {
+        const admission = host.admitSend(agentId, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg,
+            prompt: { prompt, uploadedImages },
+            agentManager: this.agentManager,
+            agentMessages: worker.agentMessages,
+            messageReceipts: worker.messageReceipts,
+            prepare: () => this.prepareAgentMessage(agentId, msg.text),
+            track: (sent) => this.trackWorkerSend(agentId, sent),
+            logger: this.sessionLogger,
+          }),
+        );
+        this.trackWorkerSend(agentId, admission);
+        const receipt = await admission;
+        this.emit({
+          type: "send_agent_message_response",
+          payload: {
+            requestId: msg.requestId,
+            agentId,
+            accepted: true,
+            ...(receipt
+              ? {
+                  deliveryStatus: receipt.status,
+                  activeTurnBehavior: receipt.activeTurnBehavior,
+                  guidance: receipt.guidance,
+                }
+              : {}),
+            error: null,
+          },
+        });
+        return;
+      }
       let queued!: () => void;
       const admitted = new Promise<void>((acceptAdmission) => {
         queued = acceptAdmission;
@@ -10064,7 +10102,7 @@ export class Session {
             this.agentManager,
             agentId,
             result.started,
-            this.workerHost ? this.logicalHost?.signal : this.delivery.requestSignal,
+            this.delivery.requestSignal,
           );
         }
       };
@@ -10084,10 +10122,6 @@ export class Session {
             send,
           })
         : send(async () => {});
-      if (this.workerHost) {
-        this.trackWorkerSend(agentId, sent);
-        this.logicalHost?.track(sent);
-      }
       void sent.catch((error) => {
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");

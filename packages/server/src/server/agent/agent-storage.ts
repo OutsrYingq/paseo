@@ -275,6 +275,11 @@ export class AgentStorage {
     return this.cache.get(agentId) ?? null;
   }
 
+  /** Read the current in-process record after the caller has loaded the registry. */
+  getCached(agentId: string): StoredAgentRecord | null {
+    return this.cache.get(agentId) ?? null;
+  }
+
   async listByProviderSession(
     provider: string,
     providerHandleId: string,
