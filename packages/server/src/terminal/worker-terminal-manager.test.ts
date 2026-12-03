@@ -771,8 +771,9 @@ it("injects parent-minted terminal activity env through the worker", async () =>
       workspaceId: "ws-test",
       cwd,
       ...nodeTerminalCommand(`
-        require("node:fs").writeFileSync(
-          ${JSON.stringify(envPath)},
+        const fs = require("node:fs");
+        fs.writeFileSync(
+          ${JSON.stringify(`${envPath}.tmp`)},
           JSON.stringify({
             terminalId: process.env.PASEO_TERMINAL_ID,
             token: process.env.PASEO_ACTIVITY_TOKEN,
@@ -781,6 +782,7 @@ it("injects parent-minted terminal activity env through the worker", async () =>
             path: process.env.PATH ?? process.env.Path,
           }),
         );
+        fs.renameSync(${JSON.stringify(`${envPath}.tmp`)}, ${JSON.stringify(envPath)});
         setInterval(() => {}, 1000);
       `),
     }),
@@ -819,10 +821,12 @@ it("adopts a detached worker's terminals with their activity tokens and keeps th
     workspaceId: "ws-adopt",
     cwd,
     ...nodeTerminalCommand(`
-      require("node:fs").writeFileSync(
-        ${JSON.stringify(envPath)},
+      const fs = require("node:fs");
+      fs.writeFileSync(
+        ${JSON.stringify(`${envPath}.tmp`)},
         JSON.stringify({ token: process.env.PASEO_ACTIVITY_TOKEN }),
       );
+      fs.renameSync(${JSON.stringify(`${envPath}.tmp`)}, ${JSON.stringify(envPath)});
       process.stdin.on("data", (chunk) => {
         process.stdout.write("adopted-output:" + chunk.toString());
       });
