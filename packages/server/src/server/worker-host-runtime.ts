@@ -7,6 +7,7 @@ import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
 import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
+import { WorkerBrowserGrants } from "./browser-tools/worker-grants.js";
 import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
@@ -25,6 +26,7 @@ export function createWorkerHostRuntime(
   logger: Logger,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
+  const browserGrants = new WorkerBrowserGrants(host);
   const requireAuthority = () => {
     host.signal.throwIfAborted();
     const authority = workerAdmission.getStore();
@@ -64,7 +66,14 @@ export function createWorkerHostRuntime(
     logger,
   });
   agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
-    createWorkerPaseoToolCatalog({ agentManager, host, callerAgentId, paseoToolPolicy, logger }),
+    createWorkerPaseoToolCatalog({
+      agentManager,
+      host,
+      browserGrants,
+      callerAgentId,
+      paseoToolPolicy,
+      logger,
+    }),
   );
   const detachStorage = attachAgentStoragePersistence(logger, agentManager, host.agents);
   const detachProviderConfig = attachMutableProviderConfigOwner({
@@ -93,6 +102,7 @@ export function createWorkerHostRuntime(
   );
   return {
     agentManager,
+    browserGrants,
     agentMessages,
     creationService,
     messageReceipts: new MessageReceipts(receipts),

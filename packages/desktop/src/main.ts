@@ -111,6 +111,12 @@ import {
 } from "./daemon/quit-lifecycle.js";
 import { runDesktopStartup } from "./desktop-startup.js";
 import { registerBrowserAutomationIpc } from "./features/browser-automation/ipc.js";
+import {
+  canAttachWorkerFixture,
+  canRegisterWorkerFixture,
+  guardWorkerFixtureNavigation,
+  isWorkerFixtureSession,
+} from "./features/browser-automation/worker-fixture.js";
 import { BrowserKeyboard } from "./features/browser-keyboard/index.js";
 import { installAppUpdateOnQuit, startAppUpdatePacing } from "./features/auto-updater.js";
 import {
@@ -254,6 +260,7 @@ function installBrowserWindowOpenHandler(input: {
   const { contents, sourceContents, mainWindow } = input;
 
   contents.setWindowOpenHandler(({ url, disposition, frameName, features, postBody }) => {
+    if (isWorkerFixtureSession(contents.session)) return { action: "deny" };
     const decision = decideBrowserWindowOpenRequest({
       url,
       disposition,
@@ -401,7 +408,9 @@ ipcMain.handle("paseo:browser:register-attached", (event, rawInput: unknown) => 
     ...input,
     sender: event.sender,
     profileSession: getPaseoBrowserProfileSession(session),
-    isAllowedSession: (candidate) => browserProxy.manager.isProxiedSession(candidate),
+    isAllowedSession: (candidate) =>
+      browserProxy.manager.isProxiedSession(candidate) ||
+      canRegisterWorkerFixture(event.sender, input.browserId, input.workspaceId, candidate),
     findWebContents: (webContentsId) => webContents.fromId(webContentsId) ?? null,
   });
   if (!registered) {
@@ -772,7 +781,8 @@ async function createWindow(
         partition: params.partition,
         isAllowedHostPartition: (partition) =>
           browserProxy.manager.isAllowedHostPartition(partition),
-      })
+      }) &&
+      !canAttachWorkerFixture(mainWindow.webContents, params.partition, params.src)
     ) {
       event.preventDefault();
       return;
@@ -808,6 +818,7 @@ async function createWindow(
       showBrowserWebviewContextMenu(mainWindow, contents, params);
     });
     registerBrowserWebviewNavigationGuards(contents);
+    guardWorkerFixtureNavigation(contents);
   });
 
   showWindowWhenReady(mainWindow, {

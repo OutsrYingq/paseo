@@ -179,6 +179,33 @@ export class BrowserToolsBroker {
     });
   }
 
+  public executeForClient(
+    clientId: string,
+    input: { command: BrowserAutomationCommand; workspaceId: string },
+  ): Promise<BrowserToolsResponsePayload> {
+    const requestId = this.createRequestId();
+    let host: RegisteredBrowserHost | undefined;
+    for (const candidate of this.clients.values()) {
+      if (candidate.client.id === clientId) {
+        host = candidate;
+        break;
+      }
+    }
+    if (!host) return Promise.resolve(this.noBrowserHostFailure(requestId));
+    const unsupported = this.unsupportedCommandFailure({
+      host,
+      commandName: input.command.command,
+      requestId,
+    });
+    if (unsupported) return Promise.resolve(unsupported);
+    return this.sendRequest({
+      host,
+      request: { type: "browser.automation.execute.request", requestId, ...input },
+      timeoutMs: this.defaultTimeoutMs,
+      rememberAffinity: false,
+    });
+  }
+
   public receiveResponse(
     response: BrowserAutomationExecuteResponse,
     clientIds?: readonly string[],

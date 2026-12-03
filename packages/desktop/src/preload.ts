@@ -161,8 +161,12 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
       ipcRenderer.invoke("paseo:browser-proxy:release-host", serverId),
     deliverProxyTicket: (input: { requestId: string; ticket?: string; error?: string }) =>
       ipcRenderer.invoke("paseo:browser-proxy:deliver-ticket", input),
-    executeAutomationCommand: (request: Record<string, unknown>) =>
-      ipcRenderer.invoke("paseo:browser:execute-automation-command", request),
+    approveWorkerFixture: (input: unknown) =>
+      ipcRenderer.invoke("paseo:browser:approve-worker-fixture", input),
+    revokeWorkerFixture: (token: string) =>
+      ipcRenderer.invoke("paseo:browser:revoke-worker-fixture", token),
+    executeAutomationCommand: (request: Record<string, unknown>, fixtureToken?: string) =>
+      ipcRenderer.invoke("paseo:browser:execute-automation-command", request, fixtureToken),
     acknowledgeFocusGuard: (input: { token: string; composing: boolean }) =>
       ipcRenderer.send("paseo:browser:focus-guard-ready", input),
     captureElement: (

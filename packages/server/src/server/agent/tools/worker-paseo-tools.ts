@@ -1,3 +1,7 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { WORKER_BROWSER_COMMANDS } from "@getpaseo/protocol/browser-automation/rpc-schemas";
+import { registerBrowserTools } from "../../browser-tools/tools.js";
+import type { WorkerBrowserGrants } from "../../browser-tools/worker-grants.js";
 import { getParentAgentIdFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import type { Logger } from "pino";
@@ -16,11 +20,17 @@ const createInput = z.strictObject({
 });
 const resultInput = z.strictObject({ agentId: z.string().min(1).max(128) });
 const createName = "create_agent";
+const browserToolNames = new Set(WORKER_BROWSER_COMMANDS.map((command) => `browser_${command}`));
+const browserExecution = new AsyncLocalStorage<{
+  authority: NonNullable<PaseoToolExecutionContext["workerAuthority"]>;
+  verifyCaller: () => void;
+}>();
 const resultName = "get_agent_result";
 
 export function createWorkerPaseoToolCatalog(options: {
   agentManager: AgentManager;
   host: LogicalHost;
+  browserGrants?: WorkerBrowserGrants;
   callerAgentId?: string;
   paseoToolPolicy?: ProviderPaseoToolsPolicy;
   logger: Logger;
@@ -205,6 +215,67 @@ export function createWorkerPaseoToolCatalog(options: {
       },
     });
   }
+  const browserGrants = options.browserGrants;
+  if (browserGrants && paseoToolPolicy?.workerBrowser === true)
+    registerBrowserTools({
+      callerAgentId,
+      resolveCallerAgent: () =>
+        callerAgentId ? (agentManager.getAgent(callerAgentId) ?? null) : null,
+      broker: {
+        listBrowserHosts: () => [],
+        execute: (input) => {
+          const execution = browserExecution.getStore();
+          if (!execution) throw new Error("Worker browser turn authority required");
+          return browserGrants.execute(execution.authority, input, execution.verifyCaller);
+        },
+      },
+      registerTool(name, config, handler) {
+        if (!browserToolNames.has(name) || !isPaseoToolEnabled(paseoToolPolicy, name)) return;
+        const schema =
+          config.inputSchema instanceof z.ZodType
+            ? config.inputSchema
+            : z.strictObject(config.inputSchema ?? {});
+        tools.set(name, {
+          ...config,
+          name,
+          description:
+            name === "browser_list_tabs"
+              ? "List the local Desktop fixture tab explicitly granted to this Worker workspace."
+              : (config.description ?? name),
+          async handler(input, context) {
+            const { workerAuthority: authority, signal } = context;
+            const caller = callerAgentId ? agentManager.getAgent(callerAgentId) : null;
+            if (!authority || !caller?.workspaceId || caller.internal) {
+              throw new Error(
+                "Worker browser requires a foreground agent in a registered workspace",
+              );
+            }
+            const { id, workspaceId, cwd, provider } = caller;
+            const verifyCaller = () => {
+              signal?.throwIfAborted();
+              const current = agentManager.getAgent(id);
+              if (
+                !current ||
+                current.lifecycle === "closed" ||
+                current.workspaceId !== workspaceId ||
+                current.cwd !== cwd ||
+                current.provider !== provider
+              ) {
+                throw new Error("The Worker agent left its browser workspace");
+              }
+              const policy = resolvePaseoToolPolicy(provider, host.configStore.get().providers);
+              if (policy?.workerBrowser !== true || !isPaseoToolEnabled(policy, name)) {
+                throw new Error("Enable Worker browser tools for this provider in Host settings");
+              }
+            };
+            verifyCaller();
+            return browserExecution.run({ authority, verifyCaller }, () =>
+              handler(schema.parse(input), context),
+            );
+          },
+        });
+      },
+    });
   return {
     tools,
     getTool: (name) => tools.get(name),

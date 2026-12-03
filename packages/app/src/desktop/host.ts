@@ -210,8 +210,16 @@ export interface DesktopBrowserBridge {
     ticket?: string;
     error?: string;
   }) => Promise<void>;
+  approveWorkerFixture?: (input: {
+    browserId: string;
+    workspaceId: string;
+    url: string;
+    connectionLabel: string;
+  }) => Promise<{ token: string; partition: string } | null>;
+  revokeWorkerFixture?: (token: string) => Promise<void>;
   executeAutomationCommand?: (
     request: BrowserAutomationExecuteRequest,
+    fixtureToken?: string,
   ) => Promise<BrowserAutomationExecuteResponse["payload"]>;
   acknowledgeFocusGuard?: (input: { token: string; composing: boolean }) => void;
   /** Capture a PNG screenshot of the guest viewport cropped to `rect`. */

@@ -538,6 +538,8 @@ const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>
 };
 
 const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  "browser.host.register.request": true,
+  "browser.automation.execute.response": true,
   "agent.create.request": true,
   "creation.subscribe.request": true,
   "project.add.request": true,
@@ -2934,6 +2936,42 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "browser.host.register.request" }>,
     respond = true,
   ): Promise<void> {
+    if (this.workerHost) {
+      const authority = workerAdmission.getStore();
+      const grants = this.logicalHost?.getWorkerRuntime()?.browserGrants;
+      if (
+        !grants ||
+        !authority ||
+        !request.workerGrant ||
+        !this.delivery.isModern(this.delivery.currentSource)
+      ) {
+        throw new Error("Worker browser hosting requires an explicit Desktop workspace grant");
+      }
+      let unregister: (() => void) | undefined;
+      const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
+      try {
+        unregister = await grants.register(
+          authority,
+          request.workerGrant,
+          {
+            id: owner.id,
+            hostKind: "Desktop",
+            supportedCommands: request.supportedCommands,
+            sendBrowserAutomationRequest: (message) => owner.emitAndWait(message),
+          },
+          owner.signal,
+        );
+        this.emit({
+          type: "browser.host.register.response",
+          payload: { requestId: request.requestId, subscriptionId: owner.id },
+        });
+      } catch (error) {
+        await owner.release();
+        throw error;
+      }
+      return;
+    }
+    if (request.workerGrant) throw new Error("Worker browser grant requires a Worker Host");
     if (!this.browserToolsBroker) throw new Error("Browser hosting is unavailable");
     let unregister: (() => void) | undefined;
     const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
@@ -3030,11 +3068,14 @@ export class Session {
     if (msg.type === "provider.installation.update.subscribe.request")
       return this.subscribeProviderUpdates(msg);
     if (msg.type === "browser.automation.execute.response") {
-      if (source)
-        this.browserToolsBroker?.receiveResponse(
-          msg,
-          this.delivery.subscriptionIds(source, "browser-host"),
-        );
+      if (source) {
+        const ids = this.delivery.subscriptionIds(source, "browser-host");
+        if (this.workerHost) {
+          this.logicalHost?.getWorkerRuntime()?.browserGrants.receiveResponse(msg, ids);
+        } else {
+          this.browserToolsBroker?.receiveResponse(msg, ids);
+        }
+      }
       return Promise.resolve();
     }
     if (msg.type === "subscription.release.request") {

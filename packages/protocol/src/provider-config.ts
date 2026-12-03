@@ -31,6 +31,7 @@ export const ProviderRuntimeSettingsSchema = z.object({
 export const ProviderPaseoToolsPolicySchema = z.object({
   enabled: z.boolean().optional(),
   disabledTools: z.array(z.string()).optional(),
+  workerBrowser: z.boolean().optional(),
 });
 
 const ProviderProfileThinkingOptionSchema = z.object({
