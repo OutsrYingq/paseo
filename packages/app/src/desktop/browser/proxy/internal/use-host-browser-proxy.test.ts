@@ -1,5 +1,49 @@
-import { describe, expect, it } from "vitest";
-import { resolveBrowserProxyPaneState } from "./use-host-browser-proxy";
+/** @vitest-environment jsdom */
+import { renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { resolveBrowserProxyPaneState, useHostBrowserProxy } from "./use-host-browser-proxy";
+
+const runtime = vi.hoisted(() => ({
+  connectionStatus: "online",
+  serverInfo: null as { features?: { networkTunnel: boolean } } | null,
+}));
+
+vi.mock("@/runtime/host-runtime", () => {
+  const connection = { type: "directTcp", id: "worker", endpoint: "worker.test:6767" };
+  const hosts = [{ serverId: "worker", connections: [connection] }];
+  return {
+    useHosts: () => hosts,
+    useHostRuntimeSnapshot: () => ({
+      activeConnection: connection,
+      activeConnectionId: connection.id,
+      connectionStatus: runtime.connectionStatus,
+      client: { getLastServerInfoMessage: () => runtime.serverInfo },
+    }),
+  };
+});
+
+it("mounts the local profile only after the Worker confirms it has no tunnel", () => {
+  const { result, rerender } = renderHook(() => useHostBrowserProxy({ serverId: "worker" }));
+
+  expect(result.current).toMatchObject({ kind: "connecting", effectiveRoutingMode: "host" });
+
+  runtime.serverInfo = {};
+  rerender();
+  expect(result.current).toMatchObject({ kind: "daemon_update_required" });
+
+  runtime.serverInfo = { features: { networkTunnel: false } };
+  rerender();
+  expect(result.current).toMatchObject({
+    kind: "ready",
+    partition: "persist:paseo-browser",
+    isRemoteHost: true,
+    effectiveRoutingMode: "local",
+  });
+
+  runtime.connectionStatus = "offline";
+  rerender();
+  expect(result.current).toMatchObject({ kind: "host_offline", effectiveRoutingMode: "host" });
+});
 
 const noop = () => {};
 

@@ -1642,6 +1642,7 @@ export class AgentManager {
     if (client.listControls) {
       return await client.listControls(normalizedConfig);
     }
+    if (this.resolveWorkerWorkspaceCwd) return { controls: [], options };
 
     const session = await client.createSession(normalizedConfig);
     try {

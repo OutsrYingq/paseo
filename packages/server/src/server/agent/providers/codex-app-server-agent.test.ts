@@ -218,6 +218,73 @@ function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStr
   };
 }
 
+test.each(["fast", "standard", "failed"] as const)(
+  "reads Worker Codex draft controls for %s and reaps the probe",
+  async (scenario) => {
+    const cwd = "/workspace/project";
+    const appServer = createFakeCodexAppServer({
+      "model/list": () => ({
+        data: [
+          { id: "standard", isDefault: true },
+          {
+            id: "fast",
+            serviceTiers: [{ id: "priority", name: "Fast", description: "Fast processing" }],
+          },
+        ],
+      }),
+      "collaborationMode/list": () => {
+        if (scenario === "failed") throw new Error("Worker collaboration modes unavailable");
+        return { data: [{ name: "Plan" }] };
+      },
+    });
+    const onExit = vi.fn();
+    appServer.child.once("exit", onExit);
+    const launch = vi.fn(() => appServer.child);
+    const logger = createTestLogger();
+    const provider = new CodexAppServerAgentClient(logger, undefined, {
+      workerBridge: { startupKey: `worker-draft-${scenario}`, launch },
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      resolveWorkerWorkspaceCwd: async () => cwd,
+      logger,
+    });
+
+    const result = manager.listDraftControls(
+      createConfig({
+        cwd,
+        model: scenario === "failed" ? "fast" : scenario,
+        providerOptions: { service_tier: "fast" },
+      }),
+    );
+    if (scenario === "failed") {
+      await expect(result).rejects.toThrow("Worker collaboration modes unavailable");
+    } else {
+      const draft = await result;
+      expect(draft.options).toEqual({
+        service_tier: scenario === "fast" ? "priority" : "default",
+      });
+      expect(draft.controls).toContainEqual(expect.objectContaining({ key: "plan_mode" }));
+      const speed = draft.controls.find((control) => control.key === "service_tier");
+      if (scenario === "fast") {
+        expect(speed).toMatchObject({
+          choices: expect.arrayContaining([{ value: "priority", label: "Fast" }]),
+        });
+      } else {
+        expect(speed).toBeUndefined();
+      }
+    }
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cwd, launch: "codex-app-server" }),
+    );
+    expect(appServer.requests().map(({ method }) => method)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^thread\//)]),
+    );
+    expect(onExit).toHaveBeenCalledOnce();
+    expect(manager.listAgents()).toEqual([]);
+  },
+);
+
 test("dispatches a same-workspace child and reads its result through Worker Codex tool calls", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "paseo-native-worker-tools-"));
   const logger = createTestLogger();

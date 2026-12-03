@@ -2335,6 +2335,7 @@ export class VoiceAssistantWebSocketServer {
                 agentTimelinePromptIndex: true,
                 agentConfigApply: true,
                 providerOptionControls: true,
+                networkTunnel: false,
                 providersSnapshot: true,
                 entityMetadata: true,
               }
