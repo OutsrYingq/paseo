@@ -2068,6 +2068,7 @@ export class AgentManager {
             attention: extractAttention(record),
             // Shown until the reopened session reports its own.
             sessionMetrics: record.sessionMetrics,
+            lastUsage: record.lastUsage,
           }
         : {}),
       workspaceId,
@@ -3118,7 +3119,7 @@ export class AgentManager {
         persistence: record.persistence ?? null,
         historyPrimed: true,
         lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
-        lastUsage: undefined,
+        lastUsage: record.lastUsage,
         sessionMetrics: record.sessionMetrics,
         lastError: record.lastError ?? undefined,
         attention,
