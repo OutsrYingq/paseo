@@ -47,6 +47,7 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
+import { WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
@@ -2573,7 +2574,23 @@ test("Worker OMP refresh reopens the same native file once across connections an
       if (scope === "a" && observeSendAdmission) sendWaiting.resolve();
       await waitForClose(id);
     };
-    const agentMessages = createManagedAgentMessageDelivery(agentManager, agentStorage, logger);
+    const agentMessages = createManagedAgentMessageDelivery(
+      agentManager,
+      agentStorage,
+      logger,
+      true,
+    );
+    const runtime = logicalHost.getWorkerRuntime();
+    if (!runtime) throw new Error("Missing test Worker runtime");
+    runtime.agentMessages = agentMessages;
+    const receipts = runtime.messageReceipts;
+    const beginQueued = receipts.beginQueued.bind(receipts);
+    vi.spyOn(receipts, "beginQueued").mockImplementation(async (...args) => {
+      receiptStarted.resolve();
+      await releaseReceipt.promise;
+      return beginQueued(...args);
+    });
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
     return {
       connect: (messages: unknown[]) =>
         createSessionForTest({
@@ -2582,18 +2599,26 @@ test("Worker OMP refresh reopens the same native file once across connections an
           agentStorage,
           agentMessages,
           messages,
-          messageReceipts: {
-            async send({ send }) {
-              receiptStarted.resolve();
-              await releaseReceipt.promise;
-              await send(async () => {});
-            },
-          },
         }),
-      create: () =>
-        agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
+      send: (session: Session, request: SessionInboundMessage) =>
+        workerAdmission.run(authority, () => session.handleMessage(request)),
+      async create() {
+        const timestamp = new Date().toISOString();
+        await logicalHost.workspaces.upsert(
+          createPersistedWorkspaceRecord({
+            workspaceId,
+            projectId: `prj_${scope}`,
+            cwd,
+            kind: "directory",
+            displayName: scope,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          }),
+        );
+        return agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
           workspaceId,
-        }),
+        });
+      },
       live: () => agentManager.getAgent(agentId),
       beforeResumeSession,
       prompts,
@@ -2637,7 +2662,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
       }),
     });
     expect(a.live()?.session).toBe(original.session);
-    const pending = second.handleMessage({
+    const pending = a.send(second, {
       type: "send_agent_message_request",
       agentId,
       requestId: "pending",
@@ -2645,7 +2670,12 @@ test("Worker OMP refresh reopens the same native file once across connections an
       text: "queue before the swap",
       activeTurnBehavior: "queue",
     });
-    await receiptStarted.promise;
+    await Promise.race([
+      receiptStarted.promise,
+      pending.then(() => {
+        throw new Error(`Send returned before queue admission: ${JSON.stringify(messages)}`);
+      }),
+    ]);
     await refresh(first, "pending-refresh");
     expect(messages).toContainEqual({
       type: "rpc_error",
@@ -2673,7 +2703,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
     ]);
     const joining = scopedRefresh(second, "second");
     observeSendAdmission = true;
-    const sending = second.handleMessage({
+    const sending = a.send(second, {
       type: "send_agent_message_request",
       agentId,
       requestId: "send",
