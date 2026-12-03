@@ -215,6 +215,13 @@ test("Worker history survives archive and failed restore, then reopens the same 
       workspaceId: "workspace-a",
     });
     await agentManager.closeAgent(id);
+    await expect(agentManager.refreshWorkerAgentSession(id, () => false)).rejects.toThrow(
+      "will load configuration on next start",
+    );
+    expect(agentManager.getAgent(id)).toBeNull();
+    expect((await agentStorage.get(id))?.persistence?.sessionId).toBe(
+      created.persistence?.sessionId,
+    );
     const archiving = agentManager.archiveSnapshot(id, archivedAt);
     const protectedRefresh = agentManager.refreshWorkerAgentSession(id, () => false);
     await expect(protectedRefresh).rejects.toThrow("not an eligible persisted");

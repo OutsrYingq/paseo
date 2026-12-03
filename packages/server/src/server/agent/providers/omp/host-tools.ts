@@ -5,6 +5,7 @@ import {
   serializePaseoToolInputParameters,
 } from "../../tools/paseo-tool-serialization.js";
 import type { PaseoToolCatalog, PaseoToolResult } from "../../tools/types.js";
+import type { WorkerAuthority } from "../../../paseo-admission.js";
 import type { OmpRuntimeSession } from "./runtime.js";
 import type { OmpMcpBridge } from "./mcp-bridge.js";
 import {
@@ -50,6 +51,7 @@ export function handleOmpHostToolRuntimeEvent(
   router: OmpHostToolRouter | undefined,
   runtimeSession: OmpRuntimeSession,
   logger: Logger,
+  workerAuthority?: WorkerAuthority,
 ): boolean {
   if (!isRecord(event) || typeof event.type !== "string" || !isOmpHostToolEventType(event.type)) {
     return false;
@@ -61,7 +63,7 @@ export function handleOmpHostToolRuntimeEvent(
       sendMissingCatalogResult(runtimeSession, call.data);
       return true;
     }
-    router.handleCall(call.data);
+    router.handleCall(call.data, workerAuthority);
     return true;
   }
 
@@ -123,13 +125,13 @@ export class OmpHostToolRouter {
     ]);
   }
 
-  handleCall(request: OmpRpcHostToolCallRequest): void {
+  handleCall(request: OmpRpcHostToolCallRequest, workerAuthority?: WorkerAuthority): void {
     const entry: PendingOmpHostToolCall = {
       controller: new AbortController(),
       canceled: false,
     };
     this.pendingCalls.set(request.id, entry);
-    void this.executeCall(request, entry).catch((error: unknown) => {
+    void this.executeCall(request, entry, workerAuthority).catch((error: unknown) => {
       this.logger.warn({ err: error, toolName: request.toolName }, "OMP host tool call failed");
     });
   }
@@ -165,12 +167,14 @@ export class OmpHostToolRouter {
   private async executeCall(
     request: OmpRpcHostToolCallRequest,
     entry: PendingOmpHostToolCall,
+    workerAuthority?: WorkerAuthority,
   ): Promise<void> {
     try {
       const result = this.bridge?.tool(request.toolName)
         ? await this.bridge.execute(request.toolName, request.arguments, entry.controller.signal)
         : ((await this.catalog?.executeTool(request.toolName, request.arguments, {
             signal: entry.controller.signal,
+            workerAuthority,
             sendUpdate: (update) => {
               if (entry.canceled || entry.controller.signal.aborted) {
                 return;

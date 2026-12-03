@@ -1,20 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { setMaxListeners } from "node:events";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { request, type RequestOptions } from "node:https";
 import { join } from "node:path";
 import { createSecureContext, type ConnectionOptions, type SecureContext } from "node:tls";
-import { DaemonPermissionSchema } from "@getpaseo/protocol/messages";
+import { DaemonPermissionSchema, type DaemonPermission } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import { parsePaseoAdmissionOrigin, type PaseoAdmissionConfig } from "./config-environment.js";
+import type { LogicalHost } from "./logical-hosts.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 
-const MAX_LEASE_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 8192;
-const RETRY_MS = 2_000;
-const Grant = z.string().min(1).max(4096);
 const WorkerProvider = z.enum(["codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
@@ -24,7 +21,7 @@ const WorkerProviders = z
   .transform((providers) => providers.sort())
   .readonly();
 
-const Lease = z.object({
+const Admission = z.object({
   workerId: z.string().regex(/^ctr-[a-f0-9]{12}$/),
   serverId: z.string().regex(/^srv_[A-Za-z0-9_-]{12}$/),
   target: z.object({
@@ -37,15 +34,14 @@ const Lease = z.object({
   }),
   workerProviders: WorkerProviders,
   permissions: z.array(DaemonPermissionSchema),
-  grant: Grant,
-  expiresAt: z.int(),
 });
 
-export type PaseoLease = z.infer<typeof Lease>;
+export type PaseoAdmission = z.infer<typeof Admission>;
 
 const AdmissionRejection = z.object({
   code: z.enum([
     "invalid_request",
+    "incompatible_admission_protocol",
     "invalid_credentials",
     "authorization_revoked",
     "unknown_worker",
@@ -63,10 +59,6 @@ export class AdmissionError extends Error {
         ? "Worker admission temporarily unavailable"
         : "Worker admission rejected",
     );
-  }
-
-  get transient(): boolean {
-    return this.code === "temporarily_unavailable";
   }
 }
 
@@ -93,18 +85,14 @@ export class PaseoAdmissionClient {
     }
   }
 
-  admit(host: string, password: string, signal?: AbortSignal): Promise<PaseoLease> {
+  async admit(host: string, password: string, parent?: AbortSignal): Promise<PaseoAdmission> {
     if (!host || Buffer.byteLength(host) > 253 || !password || Buffer.byteLength(password) > 1024) {
       throw new AdmissionError("invalid_credentials");
     }
-    return this.post("remote-admit", { host, password }, signal);
+    return this.post(host, password, parent);
   }
 
-  renew(grant: string, signal: AbortSignal): Promise<PaseoLease> {
-    return this.post("remote-renew", { grant }, signal);
-  }
-
-  bridgeTarget({ target }: PaseoLease): WorkerBridgeTarget {
+  bridgeTarget({ target }: PaseoAdmission): WorkerBridgeTarget {
     return {
       ...target,
       workerCaFile: join(this.bridgeDirectory, "worker-ca.pem"),
@@ -114,13 +102,13 @@ export class PaseoAdmissionClient {
   }
 
   private async post(
-    action: "remote-admit" | "remote-renew",
-    input: { host: string; password: string } | { grant: string },
+    host: string,
+    password: string,
     parent?: AbortSignal,
-  ): Promise<PaseoLease> {
+  ): Promise<PaseoAdmission> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
-    const body = JSON.stringify(input);
+    const body = JSON.stringify({ mode: "online", host, password });
     let status: number | undefined;
     let output: unknown;
     try {
@@ -132,7 +120,7 @@ export class PaseoAdmissionClient {
         signal,
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
       };
-      const url = new URL(`/internal/paseo/v1/${action}`, this.origin);
+      const url = new URL("/internal/paseo/v1/remote-admit", this.origin);
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         const req = request(url, options, resolve);
         req.once("error", reject);
@@ -149,7 +137,7 @@ export class PaseoAdmissionClient {
       output = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
     } catch (error) {
       if (error instanceof AdmissionError) throw error;
-      // Once CP sent a rejection, a truncated or malformed body cannot extend a lease.
+      // Once CP sent a rejection, a malformed body remains a rejection.
       const unavailable =
         status === undefined || (status === 200 && !(error instanceof SyntaxError));
       throw new AdmissionError(unavailable ? "temporarily_unavailable" : "invalid_response");
@@ -158,23 +146,15 @@ export class PaseoAdmissionClient {
       const rejection = AdmissionRejection.safeParse(output);
       throw new AdmissionError(rejection.success ? rejection.data.code : "invalid_response");
     }
-    const result = Lease.safeParse(output);
+    const result = Admission.safeParse(output);
     if (!result.success) throw new AdmissionError("invalid_response");
-    const lease = result.data;
-    const now = Date.now();
-    if (lease.expiresAt <= now || lease.expiresAt > now + MAX_LEASE_MS + REQUEST_TIMEOUT_MS) {
-      throw new AdmissionError("invalid_response");
-    }
-    // CP and Central may run on different machines. Skew must not lengthen a local lease.
-    lease.expiresAt = Math.min(lease.expiresAt, now + MAX_LEASE_MS);
-    lease.permissions = [...new Set(lease.permissions)].sort();
-    return lease;
+    return result.data;
   }
 }
 
 export function sameWorkerTarget(
-  a: Pick<PaseoLease, "workerId" | "serverId" | "target" | "workerProviders">,
-  b: PaseoLease,
+  a: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">,
+  b: PaseoAdmission,
 ): boolean {
   return (
     a.workerId === b.workerId &&
@@ -187,113 +167,37 @@ export function sameWorkerTarget(
   );
 }
 
-export const workerAdmission = new AsyncLocalStorage<LiveWorkerLease>();
+export const workerAdmission = new AsyncLocalStorage<WorkerAuthority>();
 
-/** Each successful handshake keeps its own grant, even if the target did not change. */
-export class LiveWorkerLease {
-  private readonly revoked = new AbortController();
-  private timer?: NodeJS.Timeout;
-  private uncertain = false;
-  private references = 0;
-
+/** An admitted operation can run until its Worker generation is retired. */
+export class WorkerAuthority {
   constructor(
-    private readonly client: PaseoAdmissionClient,
-    private lease: PaseoLease,
-    readonly host: object,
-    private readonly onEnd: () => void,
-  ) {
-    setMaxListeners(0, this.signal);
-    this.arm(Math.floor((lease.expiresAt - Date.now()) / 2));
-  }
+    readonly host: LogicalHost,
+    private readonly permissions: readonly DaemonPermission[],
+  ) {}
 
   get signal(): AbortSignal {
-    return this.revoked.signal;
+    return this.host.signal;
   }
 
   get allowsWork(): boolean {
-    return !this.signal.aborted && !this.uncertain && Date.now() < this.lease.expiresAt;
-  }
-
-  retain(): () => void {
-    this.references++;
-    return () => {
-      this.references--;
-    };
-  }
-
-  async track<T>(operation: Promise<T>, cancel?: () => void): Promise<T> {
-    const release = this.retain();
-    if (cancel) {
-      if (this.signal.aborted) cancel();
-      else this.signal.addEventListener("abort", cancel, { once: true });
-    }
-    try {
-      return await operation;
-    } finally {
-      if (cancel) this.signal.removeEventListener("abort", cancel);
-      release();
-    }
-  }
-
-  isValid(): boolean {
-    if (!this.signal.aborted && Date.now() >= this.lease.expiresAt) this.end();
     return !this.signal.aborted;
   }
 
+  hasPermission(permission: DaemonPermission): boolean {
+    return this.allowsWork && this.permissions.includes(permission);
+  }
+
+  track<T>(operation: Promise<T>, cancel?: () => void): Promise<T> {
+    if (!cancel) return this.host.track(operation);
+    if (this.signal.aborted) cancel();
+    else this.signal.addEventListener("abort", cancel, { once: true });
+    const detach = () => this.signal.removeEventListener("abort", cancel);
+    void operation.then(detach, detach);
+    return this.host.track(operation);
+  }
+
   assertAllowed(): void {
-    if (!this.isValid()) throw new Error("Worker admission expired or revoked");
-    if (this.uncertain) throw new Error("Worker admission temporarily unavailable");
-  }
-
-  end(): void {
-    if (this.signal.aborted) return;
-    clearTimeout(this.timer);
-    this.lease.grant = "";
-    this.revoked.abort();
-    this.onEnd();
-  }
-
-  private arm(delay: number): void {
-    this.timer = setTimeout(() => void this.renew(), Math.max(0, delay));
-    this.timer.unref();
-  }
-
-  private async renew(): Promise<void> {
-    const remaining = this.lease.expiresAt - Date.now();
-    if (remaining <= 0 || this.references === 0) {
-      this.end();
-      return;
-    }
-    // A stalled CP request must not postpone revocation past the old deadline.
-    this.timer = setTimeout(() => this.end(), remaining);
-    this.timer.unref();
-    try {
-      const renewed = await this.client.renew(this.lease.grant, this.signal);
-      if (this.signal.aborted) return;
-      if (
-        Date.now() >= this.lease.expiresAt ||
-        !sameWorkerTarget(this.lease, renewed) ||
-        this.lease.permissions.length !== renewed.permissions.length ||
-        this.lease.permissions.some(
-          (permission, index) => permission !== renewed.permissions[index],
-        )
-      ) {
-        this.end();
-        return;
-      }
-      clearTimeout(this.timer);
-      this.lease = renewed;
-      this.uncertain = false;
-      this.arm(Math.floor((renewed.expiresAt - Date.now()) / 2));
-    } catch (error) {
-      if (this.signal.aborted) return;
-      if (error instanceof AdmissionError && error.transient) {
-        this.uncertain = true;
-        clearTimeout(this.timer);
-        this.arm(Math.min(RETRY_MS, this.lease.expiresAt - Date.now()));
-      } else {
-        this.end();
-      }
-    }
+    if (!this.allowsWork) throw new Error("Worker generation was retired");
   }
 }

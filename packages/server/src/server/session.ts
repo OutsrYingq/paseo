@@ -134,6 +134,7 @@ import {
   AgentManager,
   AgentRunCancellationError,
   WorkerRefreshRejectedError,
+  WorkerRefreshNextStartError,
 } from "./agent/agent-manager.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
@@ -5801,6 +5802,20 @@ export class Session {
         });
       }
     } catch (error) {
+      if (error instanceof WorkerRefreshNextStartError) {
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              code: "agent_refresh_next_start",
+              error: error.message,
+            },
+          });
+        }
+        return;
+      }
       const message = getErrorMessage(error);
       this.sessionLogger.error({ err: error, agentId }, `Failed to refresh agent ${agentId}`);
       if (requestId) {
@@ -6167,7 +6182,6 @@ export class Session {
       }
 
       if (!agent && draftConfig) {
-        if (this.workerHost) throw new Error("Worker Hosts only list commands for existing agents");
         const sessionConfig: AgentSessionConfig = {
           provider: draftConfig.provider,
           cwd: expandTilde(draftConfig.cwd),
@@ -10030,7 +10044,7 @@ export class Session {
             this.agentManager,
             agentId,
             result.started,
-            this.delivery.requestSignal,
+            this.workerHost ? this.logicalHost?.signal : this.delivery.requestSignal,
           );
         }
       };

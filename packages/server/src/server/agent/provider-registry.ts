@@ -667,10 +667,18 @@ function wrapClientProvider(
         }
       : undefined,
     archiveNativeSession: archiveNativeSession
-      ? async (handle) => await archiveNativeSession({ ...handle, provider: inner.provider })
+      ? async (handle, agentId) => {
+          const native = { ...handle, provider: inner.provider };
+          if (agentId === undefined) await archiveNativeSession(native);
+          else await archiveNativeSession(native, agentId);
+        }
       : undefined,
     unarchiveNativeSession: unarchiveNativeSession
-      ? async (handle) => await unarchiveNativeSession({ ...handle, provider: inner.provider })
+      ? async (handle, agentId) => {
+          const native = { ...handle, provider: inner.provider };
+          if (agentId === undefined) await unarchiveNativeSession(native);
+          else await unarchiveNativeSession(native, agentId);
+        }
       : undefined,
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     installation: inner.installation,

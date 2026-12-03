@@ -705,13 +705,24 @@ function createDefaultDeps(
       if (!browserHostRegistration) {
         return unmountServerData;
       }
-      const unmountBrowserAutomation = mountBrowserAutomationDaemonClientHandler(
-        client,
-        browserHostRegistration,
-        { serverId: host.serverId },
-      );
+      let unmountBrowserAutomation: (() => void) | undefined;
+      const unsubscribeBrowserStatus = client.subscribeConnectionStatus((state) => {
+        if (state.status !== "connected") return;
+        // An omitted flag keeps compatibility with older full daemons.
+        if (client.getLastServerInfoMessage()?.features?.browserHosting === false) {
+          unmountBrowserAutomation?.();
+          unmountBrowserAutomation = undefined;
+          return;
+        }
+        unmountBrowserAutomation ??= mountBrowserAutomationDaemonClientHandler(
+          client,
+          browserHostRegistration,
+          { serverId: host.serverId },
+        );
+      });
       return () => {
-        unmountBrowserAutomation();
+        unsubscribeBrowserStatus();
+        unmountBrowserAutomation?.();
         unmountServerData();
       };
     },

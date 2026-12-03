@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { workerAdmission, type LiveWorkerLease } from "../../../paseo-admission.js";
+import { workerAdmission, type WorkerAuthority } from "../../../paseo-admission.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import type { OmpRuntimeLaunch } from "./runtime.js";
 
@@ -345,11 +345,11 @@ describe("OMP CLI runtime", () => {
     expect(eventTypes).toEqual(["notice"]);
   });
 
-  test("reads state for a native model change after the opening Worker lease is revoked", async () => {
+  test("reads state for a native model change under the current Worker authority", async () => {
     const child = createOmpChild();
-    const openingLease = { allowsWork: false } as LiveWorkerLease;
-    const currentLease = { allowsWork: true } as LiveWorkerLease;
-    const leasesSeen: Array<LiveWorkerLease | undefined> = [];
+    const openingLease = { allowsWork: false } as WorkerAuthority;
+    const currentLease = { allowsWork: true } as WorkerAuthority;
+    const leasesSeen: Array<WorkerAuthority | undefined> = [];
     onOmpCommand(child, (command) => {
       const lease = workerAdmission.getStore();
       leasesSeen.push(lease);

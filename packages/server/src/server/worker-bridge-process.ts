@@ -3,24 +3,17 @@ import { Agent } from "node:https";
 import { Readable, Writable } from "node:stream";
 import { WebSocket, type RawData } from "ws";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
-import { workerAdmission, type LiveWorkerLease } from "./paseo-admission.js";
+import { workerAdmission, type WorkerAuthority } from "./paseo-admission.js";
 import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
 
-const SUBPROTOCOL = "ap-worker-bridge.v1";
+const SUBPROTOCOL = "ap-worker-bridge.v2";
 const WINDOW = 32 * 1024;
 const CONTROL_LIMIT = 256;
 const OPEN_TIMEOUT_MS = 10_000;
 const TERMINATE_TIMEOUT_MS = 8_000;
 const STDIN_QUEUE_LIMIT = 128 * 1024 * 1024 + WINDOW;
-const START_ERRORS = new Set([
-  "invalid_start",
-  "target_mismatch",
-  "invalid_workspace",
-  "invalid_launch",
-  "spawn_failed",
-]);
 
-export type WorkerLaunch = { cwd: string } & (
+export type WorkerLaunch = { cwd: string; writerKey: string } & (
   | { launch: "codex-app-server"; codex?: { goals: boolean } }
   | {
       launch: "omp-rpc-ui";
@@ -45,7 +38,10 @@ interface PendingWrite {
   complete(error?: Error): void;
 }
 
-function encodeStart(target: WorkerBridgeTarget, launch: WorkerLaunch): string {
+function encodeStart(
+  target: WorkerBridgeTarget,
+  { writerKey: _, ...launch }: WorkerLaunch,
+): string {
   const start = JSON.stringify({ type: "START", podUid: target.podUid, ...launch });
   if (Buffer.byteLength(start) > WINDOW) {
     throw new Error("Worker bridge launch exceeds the 32 KiB START limit");
@@ -68,18 +64,20 @@ export class WorkerBridgeProcess extends EventEmitter<{
     },
     final: (complete) => {
       if (!this.terminating && this.state === "streaming") this.sendControl("STDIN_EOF");
-      else if (!this.terminating && this.state === "starting") this.eofRequested = true;
+      else if (!this.terminating && this.state !== "terminal") this.eofRequested = true;
       complete();
     },
   });
   private socket?: WebSocket;
-  private state: "starting" | "streaming" | "terminal" = "starting";
+  private state: "preparing" | "starting" | "streaming" | "terminal" = "preparing";
   private startSent = false;
+  private pendingStart?: string;
   private terminationFailure?: Error;
   private stdoutEnded = false;
   private stderrEnded = false;
   private eofRequested = false;
   private terminating = false;
+  private terminatedByRequest = false;
   private resolveClosed!: () => void;
   readonly closed = new Promise<void>((resolve) => {
     this.resolveClosed = resolve;
@@ -89,12 +87,12 @@ export class WorkerBridgeProcess extends EventEmitter<{
   private readonly opening: NodeJS.Timeout;
   private termination?: NodeJS.Timeout;
   private readonly launchKind: WorkerLaunch["launch"];
-  private detachOpeningLease?: () => void;
+  private detachOpeningAuthority?: () => void;
 
-  constructor(target: WorkerBridgeTarget, launch: WorkerLaunch, authority?: LiveWorkerLease) {
+  constructor(target: WorkerBridgeTarget, launch: WorkerLaunch, authority?: WorkerAuthority) {
     super();
     this.launchKind = launch.launch;
-    const start = encodeStart(target, launch);
+    this.pendingStart = encodeStart(target, launch);
     this.stdin.on("error", () => {
       this.fail(new Error("Worker bridge native input failed; process outcome may be unknown"));
     });
@@ -112,9 +110,13 @@ export class WorkerBridgeProcess extends EventEmitter<{
     if (authority) {
       const cancel = () => void this.terminate().catch(() => undefined);
       authority.signal.addEventListener("abort", cancel, { once: true });
-      this.detachOpeningLease = () => authority.signal.removeEventListener("abort", cancel);
+      this.detachOpeningAuthority = () => authority.signal.removeEventListener("abort", cancel);
     }
-    void this.dial(target, start, authority);
+    void this.dial(target, launch.launch, launch.writerKey, authority);
+  }
+
+  get intentionallyTerminated(): boolean {
+    return this.terminatedByRequest;
   }
 
   // The native producer supplies whole JSON lines; credit slices the writes, not the JSON.
@@ -145,6 +147,10 @@ export class WorkerBridgeProcess extends EventEmitter<{
     if (this.terminationFailure) throw this.terminationFailure;
   }
 
+  abandon(): void {
+    this.fail(new Error("Worker Pod was replaced before FINISHED; process outcome may be unknown"));
+  }
+
   private sendTerminate(): void {
     this.termination = setTimeout(
       () =>
@@ -160,8 +166,9 @@ export class WorkerBridgeProcess extends EventEmitter<{
 
   private async dial(
     target: WorkerBridgeTarget,
-    start: string,
-    authority?: LiveWorkerLease,
+    launch: WorkerLaunch["launch"],
+    writerKey: string,
+    authority?: WorkerAuthority,
   ): Promise<void> {
     try {
       const tls = await loadWorkerBridgeTlsOptions(target);
@@ -173,9 +180,9 @@ export class WorkerBridgeProcess extends EventEmitter<{
         maxPayload: WINDOW + 1,
       });
       this.socket = socket;
-      socket.on("open", () => {
+      socket.once("open", () => {
         if (socket.protocol !== SUBPROTOCOL) {
-          this.fail(new Error("Worker bridge did not negotiate v1"));
+          this.fail(new Error("Worker bridge did not negotiate v2"));
           return;
         }
         try {
@@ -184,10 +191,16 @@ export class WorkerBridgeProcess extends EventEmitter<{
           this.fail(new Error("Worker launch no longer authorized"));
           return;
         }
-        this.startSent = true;
-        this.send(start);
+        this.send(
+          JSON.stringify({
+            type: "PREPARE_START",
+            podUid: target.podUid,
+            launch,
+            writerKey,
+          }),
+        );
       });
-      socket.on("message", (data, binary) => this.receive(data, binary));
+      socket.on("message", (data, binary) => this.receive(data, binary, authority));
       socket.on("close", () =>
         this.fail(
           new Error("Worker bridge disconnected before FINISHED; process outcome may be unknown"),
@@ -207,7 +220,7 @@ export class WorkerBridgeProcess extends EventEmitter<{
     }
   }
 
-  private receive(raw: RawData, binary: boolean): void {
+  private receive(raw: RawData, binary: boolean, authority: WorkerAuthority | undefined): void {
     if (this.state === "terminal") return;
     // ws uses nodebuffer by default and reassembles all WebSocket fragments first.
     const data = raw as Buffer;
@@ -220,7 +233,7 @@ export class WorkerBridgeProcess extends EventEmitter<{
       return this.invalid();
     }
     if (!control || typeof control !== "object" || Array.isArray(control)) return this.invalid();
-    if (this.state === "starting") return this.receiveStart(control);
+    if (this.state !== "streaming") return this.receiveStart(control, authority);
     this.receiveStreamingControl(control);
   }
 
@@ -237,21 +250,44 @@ export class WorkerBridgeProcess extends EventEmitter<{
     stream.push(data.subarray(1));
   }
 
-  private receiveStart(control: Record<string, unknown>): void {
+  private receiveStart(
+    control: Record<string, unknown>,
+    authority: WorkerAuthority | undefined,
+  ): void {
     if (
       control.type === "START_FAILED" &&
       typeof control.error === "string" &&
-      START_ERRORS.has(control.error)
+      (control.error === "invalid_start" ||
+        control.error === "target_mismatch" ||
+        control.error === "invalid_launch" ||
+        (this.state === "preparing"
+          ? control.error === "writer_busy"
+          : control.error === "invalid_workspace" || control.error === "spawn_failed"))
     ) {
       const guidance =
         control.error === "invalid_launch" && this.launchKind === "omp-rpc-ui"
           ? ". Check the Worker OMP startup parameters and projected background-work extension"
           : "";
-      return this.fail(new Error(`Worker bridge START failed: ${control.error}${guidance}`));
+      const error = new Error(`Worker bridge START failed: ${control.error}${guidance}`);
+      return this.finish(undefined, error, true);
+    }
+    if (this.state === "preparing") {
+      if (control.type !== "START_PREPARED") return this.invalid();
+      try {
+        authority?.assertAllowed();
+      } catch {
+        return this.fail(new Error("Worker launch no longer authorized"));
+      }
+      this.state = "starting";
+      this.startSent = true;
+      const start = this.pendingStart!;
+      this.pendingStart = undefined;
+      this.send(start);
+      return;
     }
     if (control.type !== "STARTED" || control.bytes !== WINDOW) return this.invalid();
-    this.detachOpeningLease?.();
-    this.detachOpeningLease = undefined;
+    this.detachOpeningAuthority?.();
+    this.detachOpeningAuthority = undefined;
     clearTimeout(this.opening);
     this.state = "streaming";
     if (this.terminating) return this.sendTerminate();
@@ -305,6 +341,7 @@ export class WorkerBridgeProcess extends EventEmitter<{
       control.exitCode >= 0 &&
       control.signal === undefined
     ) {
+      this.terminatedByRequest = control.reason === "terminated";
       this.finish([control.exitCode, null]);
     } else if (
       typeof control.signal === "number" &&
@@ -312,6 +349,7 @@ export class WorkerBridgeProcess extends EventEmitter<{
       control.signal > 0 &&
       control.exitCode === undefined
     ) {
+      this.terminatedByRequest = control.reason === "terminated";
       this.finish([null, control.signal]);
     } else this.invalid();
   }
@@ -344,18 +382,19 @@ export class WorkerBridgeProcess extends EventEmitter<{
   }
 
   private invalid(): void {
-    this.fail(new Error("Invalid Worker bridge v1 message or stream order"));
+    this.fail(new Error("Invalid Worker bridge v2 message or stream order"));
   }
 
   private fail(error: Error): void {
     if (this.state !== "terminal") this.finish(undefined, error);
   }
 
-  private finish(exit?: ProcessExit, error?: Error): void {
+  private finish(exit?: ProcessExit, error?: Error, startRejected = false): void {
     this.state = "terminal";
-    this.detachOpeningLease?.();
-    this.detachOpeningLease = undefined;
-    if (this.startSent && !exit) this.terminationFailure = error;
+    this.pendingStart = undefined;
+    this.detachOpeningAuthority?.();
+    this.detachOpeningAuthority = undefined;
+    if (this.startSent && !exit && !startRejected) this.terminationFailure = error;
     clearTimeout(this.opening);
     clearTimeout(this.termination);
     if (!this.stdoutEnded) this.stdout.push(null);

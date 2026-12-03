@@ -60,6 +60,13 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-prompt.js";
+import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
+import { workerOrchestrationInstructions } from "../../orchestration-skills/worker-instructions.js";
+import {
+  addModelVisibleStructuredContent,
+  serializePaseoToolInputParameters,
+} from "../tools/paseo-tool-serialization.js";
+import type { PaseoToolCatalog } from "../tools/types.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
 import { validateWorkerCodexImage, validateWorkerCodexImageCount } from "./codex/inline-images.js";
@@ -235,6 +242,26 @@ const CODEX_AUTO_REVIEW_MIN_VERSION: readonly [number, number, number] = [0, 115
 // Codex removed `thread/rollback` in 0.156.0, so rewinding a legacy thread there
 // has to fork before the target turn instead.
 const CODEX_THREAD_ROLLBACK_REMOVED_VERSION: readonly [number, number, number] = [0, 156, 0];
+
+function codexBuiltinCommands(goalsEnabled: boolean): AgentSlashCommand[] {
+  const commands: AgentSlashCommand[] = [
+    {
+      name: "compact",
+      description: "Summarize conversation to prevent hitting the context limit",
+      argumentHint: "",
+      kind: "command",
+    },
+  ];
+  if (goalsEnabled) {
+    commands.push({
+      name: "goal",
+      description: "Set, pause, resume, or clear the agent's goal",
+      argumentHint: "[<objective>|pause|resume|clear]",
+      kind: "command",
+    });
+  }
+  return commands;
+}
 
 function parseCodexVersion(versionOutput: string): [number, number, number] | null {
   const match = versionOutput.match(/(\d+)\.(\d+)\.(\d+)/);
@@ -3844,6 +3871,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   // in this app-server, so no other app-server can resume it and it is not reported.
   private savedThreadId: string | null = null;
   private currentTurnId: string | null = null;
+  private workerToolTurn?: {
+    authority: WorkerAuthority;
+    controller: AbortController;
+    childModeId: string | null;
+  };
   private pendingForegroundTurnIdentification: {
     foregroundTurnId: string;
     promise: Promise<string | null>;
@@ -3983,6 +4015,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     private readonly agentId?: string,
     private readonly initialResumePurpose: "interactive" | "history" = "interactive",
     private readonly workerOverrides?: AgentResumeSessionOptions["workerOverrides"],
+    private readonly workerTools?: PaseoToolCatalog,
   ) {
     this.logger = logger.child({
       module: "agent",
@@ -3998,7 +4031,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       validateProviderOptions("codex", CodexProviderOptionsSchema, config.providerOptions) ?? {};
     this.config = config;
     this.instructionSnapshot = new CodexInstructionSnapshot(
-      composeAgentSystemPrompt(config),
+      this.paseoInstructions(),
       resumeHandle?.metadata?.paseoInstructionReceipt,
     );
     this.harnessEnvironment = deps.environment ?? buildCodexAppServerEnv();
@@ -4157,12 +4190,21 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
+  private paseoInstructions(): string | undefined {
+    const toolsEnabled =
+      !this.resumeHandle || this.resumeHandle.metadata?.workerNativeTools === true;
+    return composeSystemPromptParts(
+      composeAgentSystemPrompt(this.config),
+      toolsEnabled ? workerOrchestrationInstructions(this.workerTools) : undefined,
+    );
+  }
+
   /**
    * Codex uses a thread's developerInstructions in place of the developer_instructions in its
    * config, so Paseo's instructions carry the configured ones ahead of them.
    */
   private threadDeveloperInstructions(): string | undefined {
-    const paseoInstructions = composeAgentSystemPrompt(this.config);
+    const paseoInstructions = this.paseoInstructions();
     if (!paseoInstructions) return undefined;
     return composeSystemPromptParts(this.configuredDeveloperInstructions, paseoInstructions);
   }
@@ -4211,6 +4253,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
+    this.clearWorkerToolTurn();
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
   }
@@ -4481,6 +4524,12 @@ export class CodexAppServerAgentSession implements AgentSession {
   private registerRequestHandlers(): void {
     if (!this.client) return;
 
+    if (this.workerTools) {
+      this.client.setRequestHandler("item/tool/call", (params) =>
+        this.handleWorkerToolCall(params),
+      );
+    }
+
     this.client.setRequestHandler("item/commandExecution/requestApproval", (params) =>
       this.handleCommandApprovalRequest(params),
     );
@@ -4497,6 +4546,53 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.client.setRequestHandler("tool/requestUserInput", (params) =>
       this.handleToolApprovalRequest(params),
     );
+  }
+
+  private clearWorkerToolTurn(): void {
+    this.workerToolTurn?.controller.abort();
+    this.workerToolTurn = undefined;
+  }
+
+  private async handleWorkerToolCall(params: unknown) {
+    // Notifications are serialized separately from server requests.
+    await this.pendingNotifications;
+    const call = toObjectRecord(params);
+    const turn = this.workerToolTurn;
+    const failure = (text: string) => ({
+      success: false,
+      contentItems: [{ type: "inputText", text }],
+    });
+    if (
+      !turn ||
+      this.closed ||
+      !this.currentTurnId ||
+      !call ||
+      call.threadId !== this.currentThreadId ||
+      call.turnId !== this.currentTurnId ||
+      call.namespace != null ||
+      typeof call.tool !== "string" ||
+      !this.workerTools
+    ) {
+      return failure("No authorized Worker turn for this tool call");
+    }
+    try {
+      const result = addModelVisibleStructuredContent(
+        await this.workerTools.executeTool(call.tool, call.arguments, {
+          workerAuthority: turn.authority,
+          workerChildModeId: turn.childModeId,
+          signal: turn.controller.signal,
+        }),
+      );
+      turn.controller.signal.throwIfAborted();
+      return {
+        success: !result.isError,
+        contentItems: result.content.flatMap((item) =>
+          typeof item.text === "string" ? [{ type: "inputText", text: item.text }] : [],
+        ),
+      };
+    } catch (error) {
+      return failure(error instanceof Error ? error.message : "Worker tool failed");
+    }
   }
 
   private async readArchivedHistory(): Promise<CodexThreadHistory> {
@@ -4988,6 +5084,14 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
+      const authority = this.workerTools?.tools.size ? workerAdmission.getStore() : undefined;
+      if (authority) {
+        this.workerToolTurn = {
+          authority,
+          controller: new AbortController(),
+          childModeId: this.hasWorkflowModeOverride ? this.currentMode : null,
+        };
+      }
       this.activeClientMessageId = options?.clientMessageId ?? null;
       this.currentTurnId = null;
       this.pendingForegroundTurnIdentification?.resolve(null);
@@ -5022,6 +5126,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
       this.activeForegroundTurnId = null;
+      this.clearWorkerToolTurn();
       this.activeClientMessageId = null;
       throw error;
     } finally {
@@ -5580,6 +5685,10 @@ export class CodexAppServerAgentSession implements AgentSession {
         systemPrompt: this.config.systemPrompt,
         mcpServers: this.config.mcpServers,
         asyncQuestions: this.asyncQuestions.serialize(),
+        ...(this.resumeHandle?.metadata?.workerNativeTools === true ||
+        (!this.resumeHandle && this.workerTools?.tools.size)
+          ? { workerNativeTools: true }
+          : {}),
         ...(this.instructionSnapshot.describe(threadId)
           ? { paseoInstructionReceipt: this.instructionSnapshot.describe(threadId) }
           : {}),
@@ -5694,6 +5803,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.activeForegroundTurnId = null;
       this.activeClientMessageId = null;
       this.currentTurnId = null;
+      this.clearWorkerToolTurn();
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
     }
@@ -5875,6 +5985,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.subscribers.clear();
     this.startupEvents = null;
     this.activeForegroundTurnId = null;
+    this.clearWorkerToolTurn();
     this.activeClientMessageId = null;
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
@@ -5926,25 +6037,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.cachedSkills === null && this.codexHome !== null
         ? await listCodexSkills(this.config.cwd, this.codexHome, this.deps.workspaceGitService)
         : [];
-    const builtin: AgentSlashCommand[] = [
-      {
-        name: "compact",
-        description: "Summarize conversation to prevent hitting the context limit",
-        argumentHint: "",
-        kind: "command",
-      },
-    ];
-    if (this.goalsEnabled) {
-      builtin.push({
-        name: "goal",
-        description: "Set, pause, resume, or clear the agent's goal",
-        argumentHint: "[<objective>|pause|resume|clear]",
-        kind: "command",
-      });
-    }
-    return [...builtin, ...appServerSkills, ...fallbackSkills, ...prompts].sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
+    return [
+      ...codexBuiltinCommands(this.goalsEnabled),
+      ...appServerSkills,
+      ...fallbackSkills,
+      ...prompts,
+    ].sort((a, b) => a.name.localeCompare(b.name));
   }
 
   tryHandleOutOfBand(
@@ -6183,6 +6281,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
     if (this.hasWorkflowModeOverride) {
       params.approvalsReviewer = preset.approvalsReviewer;
+    }
+    if (this.workerTools?.tools.size) {
+      params.dynamicTools = [...this.workerTools.tools.values()].map((tool) => ({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        inputSchema: serializePaseoToolInputParameters(tool),
+      }));
     }
     return { params, approvalPolicy, sandbox };
   }
@@ -7110,6 +7216,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
+    this.clearWorkerToolTurn();
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
     this.pendingSubAgentNotificationsByThreadId.clear();
@@ -8237,9 +8344,16 @@ const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, s
   return tag.replace(/^rust-v/, "");
 };
 
+const WORKER_CODEX_CAPABILITIES: AgentCapabilityFlags = {
+  ...CODEX_APP_SERVER_CAPABILITIES,
+  supportsNativePaseoTools: true,
+};
+
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
-  readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
+  get capabilities(): AgentCapabilityFlags {
+    return this.deps.workerBridge ? WORKER_CODEX_CAPABILITIES : CODEX_APP_SERVER_CAPABILITIES;
+  }
   readonly installation: AgentClientInstallation = {
     installUrl: CODEX_INSTALL_URL,
     updateUrl: CODEX_INSTALL_URL,
@@ -8404,13 +8518,18 @@ export class CodexAppServerAgentClient implements AgentClient {
     agentId?: string;
     wrap?: AgentLaunchContext["wrap"];
     workerCwd?: string;
+    workerCatalogProbe?: true;
   }): Promise<() => NativeRpcProcess> {
     const bridge = this.deps.workerBridge;
     if (bridge) {
+      const writerKey = options.agentId ?? (options.workerCatalogProbe ? randomUUID() : undefined);
+      if (!writerKey)
+        throw new Error("Worker Codex requires a stable agent ID for a native session");
       return () =>
         bridge.launch({
           cwd: options.workerCwd ?? "/workspace",
           launch: "codex-app-server",
+          writerKey,
           ...(options.goalsEnabled ? { codex: { goals: true } } : {}),
         });
     }
@@ -8448,10 +8567,15 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   private async startAppServer(
-    options: { signal?: AbortSignal; workerCwd?: string } = {},
+    options: { signal?: AbortSignal; workerCwd?: string; agentId?: string } = {},
   ): Promise<CodexAppServerClient> {
     const environment = this.deps.workerBridge ? {} : buildCodexAppServerEnv(this.runtimeSettings);
-    const spawn = await this.prepareAppServerSpawn({ environment, workerCwd: options.workerCwd });
+    const spawn = await this.prepareAppServerSpawn({
+      environment,
+      workerCwd: options.workerCwd,
+      agentId: options.agentId,
+      workerCatalogProbe: options.agentId ? undefined : true,
+    });
     const { client } = await codexAppServerStartup.start({
       stateDirKey: this.deps.workerBridge?.startupKey ?? codexStartupStateDirKey(environment),
       spawn,
@@ -8499,6 +8623,8 @@ export class CodexAppServerAgentClient implements AgentClient {
       autoReviewEnabled,
       launchContext?.agentId,
       "interactive",
+      undefined,
+      this.deps.workerBridge ? launchContext?.paseoTools : undefined,
     );
     await session.connect();
     return session;
@@ -8544,6 +8670,9 @@ export class CodexAppServerAgentClient implements AgentClient {
       launchContext?.agentId,
       options?.purpose ?? "interactive",
       options?.workerOverrides,
+      this.deps.workerBridge && options?.purpose !== "history"
+        ? launchContext?.paseoTools
+        : undefined,
     );
     await session.connect();
     return session;
@@ -8708,22 +8837,27 @@ export class CodexAppServerAgentClient implements AgentClient {
     }
   }
 
-  async archiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
-    await this.updateNativeThreadArchiveState(handle, "archive");
+  async archiveNativeSession(handle: AgentPersistenceHandle, agentId?: string): Promise<void> {
+    await this.updateNativeThreadArchiveState(handle, "archive", agentId);
   }
 
-  async unarchiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
-    await this.updateNativeThreadArchiveState(handle, "restore");
+  async unarchiveNativeSession(handle: AgentPersistenceHandle, agentId?: string): Promise<void> {
+    await this.updateNativeThreadArchiveState(handle, "restore", agentId);
   }
 
   private async updateNativeThreadArchiveState(
     handle: AgentPersistenceHandle,
     state: "archive" | "restore",
+    agentId?: string,
   ): Promise<void> {
     const threadId = handle.nativeHandle ?? handle.sessionId;
     if (!threadId) return;
+    if (this.deps.workerBridge && !agentId) {
+      throw new Error("Worker Codex requires a stable agent ID to change native archive state");
+    }
 
     const client = await this.startAppServer({
+      agentId,
       workerCwd: typeof handle.metadata?.cwd === "string" ? handle.metadata.cwd : undefined,
     });
 
@@ -8745,6 +8879,13 @@ export class CodexAppServerAgentClient implements AgentClient {
     } finally {
       await client.dispose();
     }
+  }
+
+  async listCommands(): Promise<AgentSlashCommand[]> {
+    const goalsEnabled = this.deps.workerBridge
+      ? await this.resolveGoalsEnabled()
+      : ((await this.goalsEnabledPromise) ?? false);
+    return codexBuiltinCommands(goalsEnabled);
   }
 
   async isAvailable(): Promise<boolean> {

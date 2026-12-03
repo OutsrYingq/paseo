@@ -168,9 +168,11 @@ When testing ACP providers (e.g., Gemini with `extends: "acp"`), the daemon will
 
 Use the [Central deployment settings](architecture.md#central-logical-hosts).
 For local tests, `test-utils/paseo-admission-fixture.ts` issues disposable
-mTLS credentials and serves the AP remote-admit and remote-renew endpoints over
-loopback. Give it the original Worker authorities and the current certified
-targets; do not provision a static Central host list.
+mTLS credentials and serves the AP online `remote-admit` endpoint over loopback.
+Give it the original Worker authorities and their current certified targets.
+Each new connection is admitted independently. Existing connections have no
+renewal. To check reconnect, interrupt the Desktop socket during an accepted
+turn and reconnect to the same Worker without resending the prompt.
 
 The Worker certificate needs a matching DNS or IP SAN, `serverAuth`, and
 `spiffe://agent-platform/worker-bridge/worker/<podUid>` as its only URI SAN.

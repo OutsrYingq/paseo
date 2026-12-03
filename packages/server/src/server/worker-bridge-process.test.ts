@@ -17,7 +17,7 @@ vi.mock("ws", () => {
   return {
     WebSocket: vi.fn(function () {
       return Object.assign(new EventEmitter(), {
-        protocol: "ap-worker-bridge.v1",
+        protocol: "ap-worker-bridge.v2",
         send: vi.fn(),
         terminate: vi.fn(),
       });
@@ -54,6 +54,7 @@ test.each(["codex", "omp"] as const)(
       const worker = new WorkerBridgeProcess(target, {
         cwd: "/workspace",
         launch: "codex-app-server",
+        writerKey: "agent-one",
       });
       const client = constructors[provider](worker);
       const exit = vi.fn();
@@ -67,6 +68,7 @@ test.each(["codex", "omp"] as const)(
         const sendControl = (message: object) =>
           socket.emit("message", Buffer.from(JSON.stringify(message)), false);
         socket.emit("open");
+        sendControl({ type: "START_PREPARED" });
         sendControl({ type: "STARTED", bytes: 32768 });
         const pending = client.request();
         void pending.catch(() => undefined);
@@ -108,6 +110,7 @@ test.each(["timeout", "terminate"] as const)(
     const worker = new WorkerBridgeProcess(target, {
       cwd: "/workspace",
       launch: "codex-app-server",
+      writerKey: "agent-one",
     });
     const errors: Error[] = [];
     worker.on("error", (error) => errors.push(error));
@@ -127,3 +130,38 @@ test.each(["timeout", "terminate"] as const)(
     }
   },
 );
+
+test("does not send START when the Worker still owns the same writer key", async () => {
+  vi.mocked(WebSocket).mockClear();
+  const worker = new WorkerBridgeProcess(target, {
+    cwd: "/workspace",
+    launch: "omp-rpc-ui",
+    writerKey: "agent-one",
+    omp: { mode: "ask" },
+  });
+  const onError = vi.fn();
+  worker.on("error", onError);
+  try {
+    const socket = await vi.waitFor(() => {
+      const result = vi.mocked(WebSocket).mock.results[0];
+      expect(result?.type).toBe("return");
+      return result!.value;
+    });
+    socket.emit("open");
+    socket.emit("message", Buffer.from('{"type":"START_FAILED","error":"writer_busy"}'), false);
+    await worker.closed;
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/writer_busy/) }),
+    );
+    expect(vi.mocked(socket.send).mock.calls.map(([data]) => JSON.parse(String(data)))).toEqual([
+      {
+        type: "PREPARE_START",
+        podUid: target.podUid,
+        launch: "omp-rpc-ui",
+        writerKey: "agent-one",
+      },
+    ]);
+  } finally {
+    await worker.terminate();
+  }
+});

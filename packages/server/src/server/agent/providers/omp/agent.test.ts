@@ -283,6 +283,43 @@ describe("OMP agent client and session", () => {
     ]);
   });
 
+  test("restores the explicit auto-compaction setting on the same native session", async () => {
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const session = await client.createSession({ provider: "omp", cwd: process.cwd() });
+    const ctx = {
+      emit: vi.fn(),
+      persist: vi.fn(async () => {}),
+    };
+    const disable = session.tryHandleOutOfBand?.("/autocompact off");
+    if (!disable) throw new Error("OMP did not accept /autocompact off");
+    await disable.run(ctx);
+    await disable.run(ctx);
+    expect(ctx.persist).toHaveBeenCalledTimes(1);
+    expect(runtime.latestSession().state.autoCompactionEnabled).toBe(false);
+
+    const handle = session.describePersistence();
+    if (!handle) throw new Error("Missing native OMP session handle");
+    await session.close();
+    const resumed = await client.resumeSession(handle);
+    try {
+      expect(resumed.describePersistence()).toMatchObject({
+        sessionId: handle.sessionId,
+        nativeHandle: handle.nativeHandle,
+        metadata: { autoCompactionEnabled: false },
+      });
+      expect(runtime.latestSession().state.autoCompactionEnabled).toBe(false);
+
+      const toggle = resumed.tryHandleOutOfBand?.("/autocompact");
+      if (!toggle) throw new Error("OMP did not accept /autocompact");
+      await toggle.run(ctx);
+      expect(runtime.latestSession().state.autoCompactionEnabled).toBe(true);
+      expect(resumed.describePersistence()?.metadata?.autoCompactionEnabled).toBe(true);
+    } finally {
+      await resumed.close();
+    }
+  });
+
   test("owns launch configuration and registers native host tools", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());
@@ -1515,16 +1552,17 @@ describe("OMP agent client and session", () => {
   test.each(["result after ack", "result before ack"] as const)(
     "fails a prompt OMP rejects before its agent runs (%s)",
     async (order) => {
-      const omp = new OmpHarness();
+      const scheduler = new ManualNoTurnScheduler();
+      const omp = new OmpHarness({ noTurnScheduler: scheduler });
       await omp.start();
 
-      await expect(
-        omp.runPromptRejectedBeforeAgentRuns(
-          "Reply with ok.",
-          "No API key found for anthropic.",
-          order,
-        ),
-      ).rejects.toThrow("No API key found for anthropic.");
+      const prompt = await omp.startPromptRejectedBeforeAgentRuns(
+        "Reply with ok.",
+        "No API key found for anthropic.",
+        order,
+      );
+      scheduler.settle();
+      await expect(prompt.completion).rejects.toThrow("No API key found for anthropic.");
       expect(omp.turnFailures()).toEqual(["No API key found for anthropic."]);
       expect(omp.completedTurnCount()).toBe(0);
     },
@@ -1817,6 +1855,40 @@ describe("OMP agent client and session", () => {
       { message: "remember the conversation", imageCount: 0 },
     ]);
   });
+
+  test("a clean idle exit preserves the conversation and allows a mode switch", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const previousId = omp.runtime().state.sessionId;
+
+    omp.emit({ type: "process_exit", error: "exit code 0", exited: true, clean: true });
+
+    expect(omp.turnFailures()).toEqual([]);
+    await omp.setMode("ask");
+    await omp.startTurn("remember the conversation");
+    expect(omp.runtimeLaunches()).toHaveLength(2);
+    expect(omp.runtimeLaunches()[1]?.session).toBe("/tmp/omp-session");
+    expect(omp.runtime().state.sessionId).toBe(previousId);
+    expect(omp.runtime().prompts).toEqual([
+      { message: "remember the conversation", imageCount: 0 },
+    ]);
+  });
+
+  test.each([false, true])(
+    "settles a Worker SIGKILL during a turn (intentional=%s)",
+    async (intentional) => {
+      const omp = new OmpHarness();
+      await omp.start();
+      await omp.requireStartTurn("sleep 30");
+      omp.runtime().beginTurn();
+      const error = "OMP RPC process exited with code null and signal 9";
+
+      omp.emit({ type: "process_exit", error, exited: true, intentional });
+
+      expect(omp.turnFailures()).toEqual(intentional ? [] : [error]);
+      expect(omp.canceledTurnCount()).toBe(intentional ? 1 : 0);
+    },
+  );
 
   test("reports a mid-turn process exit and resumes on the following prompt", async () => {
     const omp = new OmpHarness();
