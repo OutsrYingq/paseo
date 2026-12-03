@@ -185,6 +185,35 @@ export class AgentManagerShuttingDownError extends Error {
 /** A Worker refresh refused before touching the native session. */
 export class WorkerRefreshRejectedError extends Error {}
 
+export class WorkerRefreshScopeChangedError extends WorkerRefreshRejectedError {}
+
+export interface WorkerRefreshScope {
+  provider: "codex" | "omp";
+  workspaceId: string;
+  cwd: string;
+}
+
+function assertWorkerRefreshScope(
+  agentId: string,
+  actual: {
+    provider: string;
+    workspaceId?: string | null;
+    cwd: string;
+    labels: Readonly<Record<string, string>>;
+  },
+  expected: WorkerRefreshScope | undefined,
+): void {
+  if (
+    expected &&
+    (actual.provider !== expected.provider ||
+      actual.workspaceId !== expected.workspaceId ||
+      actual.cwd !== expected.cwd ||
+      Object.hasOwn(actual.labels, PARENT_AGENT_ID_LABEL))
+  ) {
+    throw new WorkerRefreshScopeChangedError(`Worker refresh target changed: ${agentId}`);
+  }
+}
+
 /** A persisted Worker session is stopped and will load configuration when reopened. */
 export class WorkerRefreshNextStartError extends Error {}
 
@@ -2360,6 +2389,7 @@ export class AgentManager {
     agentId: string,
     hasPendingDelivery: () => boolean,
     restoreArchived = false,
+    expected?: WorkerRefreshScope,
   ): Promise<ManagedAgent> {
     const requestedSession = this.agents.get(agentId)?.session;
     const ineligible = () =>
@@ -2378,7 +2408,7 @@ export class AgentManager {
         }
         const existing = this.agents.get(agentId);
         if (!existing && !requestedSession) {
-          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery);
+          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery, expected);
         }
         const handle = existing && getWorkerResumeHandle(existing.provider, existing.persistence);
         if (
@@ -2390,6 +2420,7 @@ export class AgentManager {
         ) {
           throw ineligible();
         }
+        assertWorkerRefreshScope(agentId, existing, expected);
 
         const assertIdle = () => {
           if (
@@ -2403,7 +2434,7 @@ export class AgentManager {
           }
         };
         assertIdle();
-        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle);
+        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle, expected);
 
         assertIdle();
         this.refreshingWorkerRuntimes.add(agentId);
@@ -2431,6 +2462,7 @@ export class AgentManager {
   private async checkStoppedWorkerRefresh(
     agentId: string,
     hasPendingDelivery: () => boolean,
+    expected: WorkerRefreshScope | undefined,
   ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
     const saved = record && getWorkerResumeHandle(record.provider, record.persistence);
@@ -2446,7 +2478,7 @@ export class AgentManager {
     }
     if (hasPendingDelivery())
       throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
-    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved);
+    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved, expected);
     throw new WorkerRefreshNextStartError(
       `Agent is stopped and will load configuration on next start: ${agentId}`,
     );
@@ -2456,6 +2488,7 @@ export class AgentManager {
     agentId: string,
     workspaceId: string,
     handle: AgentPersistenceHandle,
+    expected: WorkerRefreshScope | undefined,
   ): Promise<void> {
     const record = await this.requireRegistry().get(agentId);
     if (
@@ -2470,6 +2503,7 @@ export class AgentManager {
         `Agent is not registered and unarchived on this Worker Host: ${agentId}`,
       );
     }
+    assertWorkerRefreshScope(agentId, record, expected);
   }
 
   private reloadAgentSessionInternal(

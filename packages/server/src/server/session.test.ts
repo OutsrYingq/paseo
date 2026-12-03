@@ -2613,6 +2613,13 @@ test("Worker OMP refresh reopens the same native file once across connections an
   const second = a.connect(messages);
   const refresh = (session: Session, requestId: string) =>
     session.handleMessage({ type: "refresh_agent_request", requestId, agentId });
+  const scopedRefresh = (session: Session, requestId: string, cwd = "/workspace/a") =>
+    session.handleMessage({
+      type: "refresh_scoped_active_agent_request",
+      requestId,
+      agentId,
+      expected: { provider: "omp", workspaceId, cwd },
+    });
   try {
     const remote = await b.create();
     await refresh(first, "foreign");
@@ -2621,6 +2628,15 @@ test("Worker OMP refresh reopens the same native file once across connections an
       payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_rejected" }),
     });
     const original = await a.create();
+    await scopedRefresh(first, "moved", "/workspace/previous");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "moved",
+        code: "agent_refresh_scope_changed",
+      }),
+    });
+    expect(a.live()?.session).toBe(original.session);
     const pending = second.handleMessage({
       type: "send_agent_message_request",
       agentId,
@@ -2648,14 +2664,14 @@ test("Worker OMP refresh reopens the same native file once across connections an
       agentId,
       requestId: "settled",
     });
-    const refreshing = refresh(first, "first");
+    const refreshing = scopedRefresh(first, "first");
     await Promise.race([
       closeStarted.promise,
       refreshing.then(() => {
         throw new Error(`Refresh returned before closing: ${JSON.stringify(messages)}`);
       }),
     ]);
-    const joining = refresh(second, "second");
+    const joining = scopedRefresh(second, "second");
     observeSendAdmission = true;
     const sending = second.handleMessage({
       type: "send_agent_message_request",

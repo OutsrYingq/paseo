@@ -135,6 +135,8 @@ import {
   AgentRunCancellationError,
   WorkerRefreshRejectedError,
   WorkerRefreshNextStartError,
+  WorkerRefreshScopeChangedError,
+  type WorkerRefreshScope,
 } from "./agent/agent-manager.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
@@ -561,6 +563,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   resume_agent_request: true,
   refresh_agent_request: true,
   refresh_active_agent_request: true,
+  refresh_scoped_active_agent_request: true,
   directory_suggestions_request: true,
   archive_agent_request: true,
   set_agent_model_request: true,
@@ -827,6 +830,7 @@ function resolveWorkspaceLabelService(
 }
 
 function agentRefreshErrorCode(error: unknown): string {
+  if (error instanceof WorkerRefreshScopeChangedError) return "agent_refresh_scope_changed";
   if (error instanceof WorkerRefreshRejectedError) return "agent_refresh_rejected";
   return error instanceof WorktreeRequestError ? error.code : "agent_refresh_failed";
 }
@@ -3647,6 +3651,7 @@ export class Session {
         return this.handleImportAgentRequest(msg);
       case "refresh_agent_request":
       case "refresh_active_agent_request":
+      case "refresh_scoped_active_agent_request":
         return this.handleRefreshAgentRequest(msg);
       case "cancel_agent_request":
         return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
@@ -5758,14 +5763,19 @@ export class Session {
   private async handleRefreshAgentRequest(
     msg: Extract<
       SessionInboundMessage,
-      { type: "refresh_agent_request" | "refresh_active_agent_request" }
+      {
+        type:
+          | "refresh_agent_request"
+          | "refresh_active_agent_request"
+          | "refresh_scoped_active_agent_request";
+      }
     >,
   ): Promise<void> {
     const { agentId, requestId } = msg;
     this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);
 
     try {
-      if (msg.type === "refresh_active_agent_request" && !this.workerHost) {
+      if (msg.type !== "refresh_agent_request" && !this.workerHost) {
         throw new SessionRequestError("unavailable", "Active-agent refresh requires a Worker Host");
       }
       if (!this.workerHost) await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
@@ -5775,10 +5785,18 @@ export class Session {
       const refreshes =
         pendingAgentRefreshes.get(this.agentManager) ?? new Map<string, Promise<ManagedAgent>>();
       pendingAgentRefreshes.set(this.agentManager, refreshes);
-      const key = `${msg.type}:${agentId}`;
+      const expected =
+        msg.type === "refresh_scoped_active_agent_request" ? msg.expected : undefined;
+      const key = JSON.stringify([
+        msg.type,
+        agentId,
+        expected?.provider,
+        expected?.workspaceId,
+        expected?.cwd,
+      ]);
       let refresh = refreshes.get(key);
       if (!refresh) {
-        const started = this.refreshAgentFromPersistence(agentId, false);
+        const started = this.refreshAgentFromPersistence(agentId, false, expected);
         refresh = started;
         refreshes.set(key, started);
         void started
@@ -5844,6 +5862,7 @@ export class Session {
   private async refreshAgentFromPersistence(
     agentId: string,
     restoreArchived: boolean,
+    expected?: WorkerRefreshScope,
   ): Promise<ManagedAgent> {
     if (this.workerHost) {
       return this.agentManager.refreshWorkerAgentSession(
@@ -5852,6 +5871,7 @@ export class Session {
           pendingWorkerSends.get(this.agentManager)?.has(agentId) === true ||
           this.agentMessages.hasPending(agentId),
         restoreArchived,
+        expected,
       );
     }
     await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
