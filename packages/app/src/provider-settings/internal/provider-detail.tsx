@@ -14,9 +14,9 @@ import {
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { readAcpProviderInstallGuide } from "@/hooks/use-acp-provider-catalog";
-import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
-import { useHostRuntimeIsConnected, useHostRuntimeSnapshot } from "@/runtime/host-runtime";
+import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import { useHostSetting } from "@/screens/settings/host-setting";
 import { settingsStyles } from "@/styles/settings";
 import { openExternalUrl } from "@/utils/open-external-url";
 import {
@@ -153,39 +153,25 @@ export function ProviderDetail({
 }
 
 function WorkerBrowserPolicy({ serverId, provider }: { serverId: string; provider: string }) {
-  const snapshot = useHostRuntimeSnapshot(serverId);
-  const info = snapshot?.client?.getLastServerInfoMessage();
-  const isWorker = info?.features?.browserHosting === false;
-  const supported = info?.features?.workerBrowserHosting === true;
-  const { config, patchConfig } = useDaemonConfig(isWorker ? serverId : null);
+  const { t } = useTranslation();
+  const { isWorker, config, blocked, save } = useHostSetting(serverId, "workerBrowserHosting");
   const mutation = useMutation({
-    mutationFn: async (workerBrowser: boolean) => {
-      const updated = await patchConfig({
-        providers: { [provider]: { paseoTools: { workerBrowser } } },
-      });
-      if (!updated) throw new Error("Reconnect to the Worker Host to update the provider.");
-    },
+    mutationFn: (workerBrowser: boolean) => save(
+      { providers: { [provider]: { paseoTools: { workerBrowser } } } },
+      (saved) => (saved.providers[provider]?.paseoTools?.workerBrowser === true) === workerBrowser,
+    ),
   });
   if (!isWorker) return null;
   return (
     <View style={settingsStyles.section}>
       <SettingsCard>
         <SettingsSwitch
-          label="Worker Browser tools"
-          hint={
-            supported
-              ? "Enable for new agent sessions. Grant a local fixture tab separately in Desktop."
-              : "Update the Worker Host to enable Desktop Browser tools."
-          }
+          label={t("settings.host.hostSettings.workerBrowserPolicy")}
+          hint={blocked ?? t("settings.host.hostSettings.workerBrowserPolicyHint")}
           error={mutation.error?.message}
           testID="worker-browser-provider-policy"
-          value={config?.providers?.[provider]?.paseoTools?.workerBrowser === true}
-          disabled={
-            !supported ||
-            !config ||
-            mutation.isPending ||
-            !info?.permissions?.includes("daemon.manage")
-          }
+          value={config ? config.providers[provider]?.paseoTools?.workerBrowser === true : null}
+          disabled={Boolean(blocked) || mutation.isPending}
           onValueChange={mutation.mutate}
         />
       </SettingsCard>

@@ -8,16 +8,24 @@ import { useAgentSkills } from "./use-agent-skills";
 const runtime = vi.hoisted(() => ({
   connected: true,
   supported: true,
+  permissions: ["daemon.read", "daemon.manage"],
   clients: new Map<string, { getAgentSkillsStatus: ReturnType<typeof vi.fn> }>(),
 }));
 
-vi.mock("@/runtime/host-features", () => ({
-  useHostFeature: (_serverId: string, feature: string) =>
-    feature === "skillManagement" && runtime.supported,
-}));
 vi.mock("@/runtime/host-runtime", () => ({
   useHostRuntimeClient: (serverId: string) => runtime.clients.get(serverId) ?? null,
   useHostRuntimeIsConnected: () => runtime.connected,
+  useHostRuntimeSnapshot: (serverId: string) =>
+    runtime.clients.has(serverId)
+      ? {
+          client: {
+            getLastServerInfoMessage: () => ({
+              permissions: runtime.permissions,
+              features: { workerOrchestration: true, skillManagement: runtime.supported },
+            }),
+          },
+        }
+      : null,
 }));
 vi.mock("@/contexts/toast-context", () => ({
   useToast: () => ({ error: vi.fn() }),
@@ -37,6 +45,7 @@ describe("host agent skills", () => {
   beforeEach(() => {
     runtime.connected = true;
     runtime.supported = true;
+    runtime.permissions = ["daemon.read", "daemon.manage"];
     runtime.clients.clear();
   });
 
@@ -67,6 +76,16 @@ describe("host agent skills", () => {
 
     const { result } = renderHook(() => useAgentSkills("old-host"), { wrapper });
     expect(result.current.supported).toBe(false);
+    expect(client.getAgentSkillsStatus).not.toHaveBeenCalled();
+  });
+
+  it("does not read Worker skill state without daemon.read", () => {
+    runtime.permissions = ["daemon.manage"];
+    const client = { getAgentSkillsStatus: vi.fn() };
+    runtime.clients.set("worker", client);
+
+    const { result } = renderHook(() => useAgentSkills("worker"), { wrapper });
+    expect(result.current.canRead).toBe(false);
     expect(client.getAgentSkillsStatus).not.toHaveBeenCalled();
   });
 });

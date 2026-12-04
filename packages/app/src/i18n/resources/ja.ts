@@ -3130,6 +3130,7 @@ export const ja: TranslationResources = {
         workerManaged:
           "Agent Platform の環境にある Skills パネルから paseo-worker-orchestration スキルを注入します。新しいセッションは起動時にこのスキルを検出します。インストール済みのスキルは Agent Platform で確認できます。",
       },
+      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "指示",
         toolsTitle: "エージェントツール",

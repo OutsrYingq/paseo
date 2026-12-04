@@ -13,6 +13,8 @@ import {
 import type { TFunction } from "i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useMutation } from "@tanstack/react-query";
+import equal from "fast-deep-equal";
 import { Alert, Text, View } from "react-native";
 import { StyleSheet, useUnistyles, withUnistyles } from "react-native-unistyles";
 import type { TerminalProfile } from "@getpaseo/protocol/messages";
@@ -25,11 +27,10 @@ import { AgentSkillsSection } from "@/agent-skills";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { PageLayout } from "@/components/page-layout";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
-import { SettingsTextAreaCard } from "@/components/settings-textarea";
 import { Alert as InlineAlert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
-import { Switch } from "@/components/ui/switch";
+import { FormTextInput } from "@/components/ui/form-field";
 import {
   ProfileDraft,
   TerminalProfileEditModal,
@@ -62,7 +63,8 @@ import { ICON_SIZE } from "@/styles/theme";
 import type { Theme } from "@/styles/theme";
 import { useProviderIcon } from "@/components/provider-icons";
 import { BrowserToolsRow } from "./browser-tools-card";
-import { HostPaseoToolsRow } from "./paseo-tools-card";
+import { HostPaseoToolsRow, WorkerToolsRows } from "./paseo-tools-card";
+import { HostConfigSwitch, useHostSetting } from "./host-setting";
 import { RestartRecoveryRow } from "./restart-recovery-card";
 import { IdleRuntimeCleanupRow } from "./idle-runtime-cleanup-card";
 import { restartDaemonFromSettings, updateDaemonFromSettings } from "./daemon-lifecycle";
@@ -256,13 +258,14 @@ export function HostToolsPage({ serverId }: { serverId: string }) {
         <>
           <SettingsSection title={t("settings.host.tools.instructionsTitle")}>
             <SettingsCard>
-              <AppendSystemPromptRow serverId={serverId} />
+              <AppendSystemPromptRow key={serverId} serverId={serverId} />
             </SettingsCard>
           </SettingsSection>
           <SettingsSection title={t("settings.host.tools.toolsTitle")}>
             <SettingsCard testID="host-page-inject-mcp-card">
               <HostPaseoToolsRow serverId={serverId} />
               <BrowserToolsRow serverId={serverId} />
+              <WorkerToolsRows serverId={serverId} />
             </SettingsCard>
           </SettingsSection>
         </>
@@ -764,90 +767,46 @@ function UpdateDaemonCard({ host }: { host: HostProfile }) {
 }
 
 function AutoArchiveMergedWorkspacesCard({ serverId }: { serverId: string }) {
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  const { config, patchConfig } = useDaemonConfig(serverId);
-
-  const handleValueChange = useCallback(
-    (next: boolean) => {
-      void patchConfig({ autoArchiveAfterMerge: next }).catch((error) => {
-        console.error("[HostPage] Failed to update auto-archive after merge", error);
-        Alert.alert(
-          "Unable to update workspaces",
-          error instanceof Error ? error.message : String(error),
-        );
-      });
-    },
-    [patchConfig],
-  );
-
-  if (!isConnected) return null;
-
+  const { t } = useTranslation();
   return (
-    <View style={settingsStyles.card} testID="host-page-auto-archive-merged-workspaces-card">
-      <View style={settingsStyles.row}>
-        <View style={settingsStyles.rowContent}>
-          <Text style={settingsStyles.rowTitle}>Archive merged PR workspaces</Text>
-          <Text style={settingsStyles.rowHint}>
-            Automatically archive clean Paseo workspaces after their pull request is merged
-          </Text>
-        </View>
-        <Switch
-          value={config?.autoArchiveAfterMerge === true}
-          onValueChange={handleValueChange}
-          accessibilityLabel="Archive merged PR workspaces"
-          testID="host-page-auto-archive-merged-workspaces-switch"
-        />
-      </View>
-    </View>
+    <SettingsCard>
+      <HostConfigSwitch
+        serverId={serverId}
+        setting="autoArchiveAfterMergeSetting"
+        label={t("settings.host.hostSettings.autoArchive")}
+        hint={t("settings.host.hostSettings.autoArchiveHint")}
+        read={(config) => config.autoArchiveAfterMerge}
+        patch={(enabled) => ({ autoArchiveAfterMerge: enabled })}
+        testID="host-page-auto-archive-merged-workspaces"
+      />
+    </SettingsCard>
   );
 }
 
 function EnableTerminalAgentHooksCard({ serverId }: { serverId: string }) {
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  const { config, patchConfig } = useDaemonConfig(serverId);
-
-  const handleValueChange = useCallback(
-    (next: boolean) => {
-      void patchConfig({ enableTerminalAgentHooks: next }).catch((error) => {
-        console.error("[HostPage] Failed to update terminal agent hooks", error);
-        Alert.alert(
-          "Unable to update terminal agent hooks",
-          error instanceof Error ? error.message : String(error),
-        );
-      });
-    },
-    [patchConfig],
-  );
-
-  if (!isConnected) return null;
-
+  const { t } = useTranslation();
   return (
-    <View style={settingsStyles.card} testID="host-page-terminal-agent-hooks-card">
-      <View style={settingsStyles.row}>
-        <View style={settingsStyles.rowContent}>
-          <Text style={settingsStyles.rowTitle}>Enable terminal agent hooks</Text>
-          <Text style={settingsStyles.rowHint}>
-            Get notifications and status from terminal agents. This installs hooks in your agent
-            config files.
-          </Text>
-        </View>
-        <Switch
-          value={config?.enableTerminalAgentHooks === true}
-          onValueChange={handleValueChange}
-          accessibilityLabel="Enable terminal agent hooks"
-          testID="host-page-terminal-agent-hooks-switch"
-        />
-      </View>
-    </View>
+    <SettingsCard>
+      <HostConfigSwitch
+        serverId={serverId}
+        setting="workerTerminalHooks"
+        label={t("settings.host.hostSettings.terminalHooks")}
+        hint={t("settings.host.hostSettings.terminalHooksHint")}
+        read={(config) => config.enableTerminalAgentHooks}
+        patch={(enabled) => ({ enableTerminalAgentHooks: enabled })}
+        testID="host-page-terminal-agent-hooks"
+      />
+    </SettingsCard>
   );
 }
 
 function AppendSystemPromptRow({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  const { config, patchConfig } = useDaemonConfig(serverId);
+  const { config, blocked, save, isWorker } = useHostSetting(serverId, "appendSystemPromptSetting");
   const persistedPrompt = config?.appendSystemPrompt ?? "";
-  const [draft, setDraft] = useState(persistedPrompt);
+  const [draft, setDraft] = useState("");
+  const [inputRevision, setInputRevision] = useState(0);
+  const [error, setError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const header = useMemo<SheetHeader>(
@@ -855,50 +814,48 @@ function AppendSystemPromptRow({ serverId }: { serverId: string }) {
     [t],
   );
 
-  useEffect(() => {
-    setDraft(persistedPrompt);
-  }, [persistedPrompt]);
-
   const hasChanges = draft !== persistedPrompt;
 
   const handleOpen = useCallback(() => {
     setDraft(persistedPrompt);
+    setError(null);
     setIsEditing(true);
   }, [persistedPrompt]);
 
   const handleClose = useCallback(() => {
     if (isSaving) return;
-    setDraft(persistedPrompt);
     setIsEditing(false);
-  }, [isSaving, persistedPrompt]);
+  }, [isSaving]);
 
-  const handleSave = useCallback(() => {
+  const handleSave = useCallback(async () => {
     setIsSaving(true);
-    void patchConfig({ appendSystemPrompt: draft })
-      .then(() => {
-        setIsEditing(false);
-        return;
-      })
-      .catch((error) => {
-        console.error("[HostPage] Failed to save append system prompt", error);
-      })
-      .finally(() => setIsSaving(false));
-  }, [draft, patchConfig]);
+    setError(null);
+    try {
+      await save({ appendSystemPrompt: draft }, (saved) => saved.appendSystemPrompt === draft);
+      setIsEditing(false);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsSaving(false);
+    }
+  }, [draft, save]);
 
   const handleReset = useCallback(() => {
     setDraft(persistedPrompt);
+    setError(null);
+    setInputRevision((revision) => revision + 1);
   }, [persistedPrompt]);
-
-  if (!isConnected) return null;
 
   return (
     <>
       <SettingsRow
         label={t("settings.host.orchestration.systemPrompt.title")}
-        hint={t("settings.host.orchestration.systemPrompt.hint")}
+        hint={blocked ?? t(isWorker
+          ? "settings.host.hostSettings.workerPromptHint"
+          : "settings.host.orchestration.systemPrompt.hint")}
         testID="host-page-append-system-prompt-card"
       >
-        <Button variant="outline" onPress={handleOpen} testID="host-page-append-system-prompt-edit">
+        <Button variant="outline" onPress={handleOpen} disabled={Boolean(blocked)} testID="host-page-append-system-prompt-edit">
           {t("settings.host.orchestration.systemPrompt.edit")}
         </Button>
       </SettingsRow>
@@ -911,13 +868,23 @@ function AppendSystemPromptRow({ serverId }: { serverId: string }) {
           testID="host-page-append-system-prompt-sheet"
           desktopMaxWidth={560}
         >
-          <SettingsTextAreaCard
+          <FormTextInput
+            key={inputRevision}
             testID="host-page-append-system-prompt-input"
             accessibilityLabel={t("settings.host.orchestration.systemPrompt.accessibilityLabel")}
-            value={draft}
+            initialValue={draft}
             onChangeText={setDraft}
             placeholder={t("settings.host.orchestration.systemPrompt.placeholder")}
+            multiline
+            numberOfLines={4}
+            editable={!isSaving}
+            textAlignVertical="top"
           />
+          {error || blocked ? (
+            <Text accessibilityRole="alert" style={settingsStyles.rowError}>
+              {error ?? blocked}
+            </Text>
+          ) : null}
           <View style={styles.appendPromptActions}>
             <Button
               variant="ghost"
@@ -930,7 +897,7 @@ function AppendSystemPromptRow({ serverId }: { serverId: string }) {
             <Button
               variant="default"
               onPress={handleSave}
-              disabled={!hasChanges || isSaving}
+              disabled={!hasChanges || isSaving || Boolean(blocked)}
               testID="host-page-append-system-prompt-save"
             >
               {isSaving
@@ -967,6 +934,7 @@ interface TerminalProfileRowProps {
   profile: TerminalProfile;
   isFirst: boolean;
   isLast: boolean;
+  disabled: boolean;
   onEdit: (id: string) => void;
   onRemove: (id: string) => void;
   onMoveUp: (id: string) => void;
@@ -977,6 +945,7 @@ function TerminalProfileRow({
   profile,
   isFirst,
   isLast,
+  disabled,
   onEdit,
   onRemove,
   onMoveUp,
@@ -1027,7 +996,7 @@ function TerminalProfileRow({
           variant="ghost"
           leftIcon={moveUpIcon}
           onPress={handleMoveUp}
-          disabled={isFirst}
+          disabled={disabled || isFirst}
           accessibilityLabel={t("settings.host.terminalProfiles.moveUp")}
           testID={`terminal-profile-move-up-${profile.id}`}
         />
@@ -1035,7 +1004,7 @@ function TerminalProfileRow({
           variant="ghost"
           leftIcon={moveDownIcon}
           onPress={handleMoveDown}
-          disabled={isLast}
+          disabled={disabled || isLast}
           accessibilityLabel={t("settings.host.terminalProfiles.moveDown")}
           testID={`terminal-profile-move-down-${profile.id}`}
         />
@@ -1043,6 +1012,7 @@ function TerminalProfileRow({
           variant="ghost"
           leftIcon={editProfileIcon}
           onPress={handleEdit}
+          disabled={disabled}
           accessibilityLabel={t("settings.host.terminalProfiles.editProfile")}
           testID={`terminal-profile-edit-${profile.id}`}
         />
@@ -1050,6 +1020,7 @@ function TerminalProfileRow({
           variant="ghost"
           leftIcon={removeProfileIcon}
           onPress={handleRemove}
+          disabled={disabled}
           accessibilityLabel={t("settings.host.terminalProfiles.remove")}
           testID={`terminal-profile-remove-${profile.id}`}
         />
@@ -1060,8 +1031,8 @@ function TerminalProfileRow({
 
 function TerminalProfilesSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  const { config, patchConfig } = useDaemonConfig(serverId);
+  const { config, blocked, save, isWorker } = useHostSetting(serverId, "workerTerminalProfiles");
+  const [listError, setListError] = useState<string | null>(null);
   const [editingProfile, setEditingProfile] = useState<{
     id: string;
     draft: ProfileDraft;
@@ -1072,16 +1043,20 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
   // writes the whole list back, so resolving first would bake read-time prompt
   // adoption into the user's config the first time they reorder a row.
   const profiles = useMemo(
-    () => (config ? (config.terminalProfiles ?? DEFAULT_TERMINAL_PROFILES) : null),
-    [config],
+    () => (config ? (config.terminalProfiles ?? (isWorker ? [] : DEFAULT_TERMINAL_PROFILES)) : null),
+    [config, isWorker],
   );
 
-  const saveProfiles = useCallback(
-    async (next: TerminalProfile[]) => {
-      await patchConfig({ terminalProfiles: next });
-    },
-    [patchConfig],
-  );
+  const { mutateAsync: saveProfiles, isPending: isSaving } = useMutation({
+    mutationFn: (next: TerminalProfile[]) => save(
+      { terminalProfiles: next },
+      (saved) => saved.terminalProfiles?.length === next.length &&
+        saved.terminalProfiles.every((profile, index) =>
+          equal({ ...profile, args: profile.args ?? [] }, { ...next[index], args: next[index].args ?? [] }),
+        ),
+    ),
+  });
+  const disabled = Boolean(blocked) || isSaving;
 
   const handleAddOpen = useCallback(() => setIsAdding(true), []);
   const handleAddClose = useCallback(() => setIsAdding(false), []);
@@ -1155,13 +1130,11 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
         destructive: true,
       }).then(async (confirmed) => {
         if (!confirmed || !profiles) return;
+        setListError(null);
         try {
           await saveProfiles(profiles.filter((p) => p.id !== id));
         } catch (error) {
-          Alert.alert(
-            t("common.errors.unableToSave"),
-            error instanceof Error ? error.message : String(error),
-          );
+          setListError(error instanceof Error ? error.message : String(error));
         }
         return;
       });
@@ -1177,16 +1150,14 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
       const next = [...profiles];
       const [item] = next.splice(index, 1);
       next.splice(index - 1, 0, item);
+      setListError(null);
       try {
         await saveProfiles(next);
       } catch (error) {
-        Alert.alert(
-          t("common.errors.unableToSave"),
-          error instanceof Error ? error.message : String(error),
-        );
+        setListError(error instanceof Error ? error.message : String(error));
       }
     },
-    [profiles, saveProfiles, t],
+    [profiles, saveProfiles],
   );
 
   const handleMoveDown = useCallback(
@@ -1197,16 +1168,14 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
       const next = [...profiles];
       const [item] = next.splice(index, 1);
       next.splice(index + 1, 0, item);
+      setListError(null);
       try {
         await saveProfiles(next);
       } catch (error) {
-        Alert.alert(
-          t("common.errors.unableToSave"),
-          error instanceof Error ? error.message : String(error),
-        );
+        setListError(error instanceof Error ? error.message : String(error));
       }
     },
-    [profiles, saveProfiles, t],
+    [profiles, saveProfiles],
   );
 
   const addButton = useMemo(
@@ -1215,24 +1184,12 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
         variant="ghost"
         leftIcon={addProfileIcon}
         onPress={handleAddOpen}
-        disabled={!isConnected || !profiles}
+        disabled={disabled}
         testID="terminal-profiles-add-button"
       />
     ),
-    [handleAddOpen, isConnected, profiles],
+    [disabled, handleAddOpen],
   );
-
-  if (!isConnected) {
-    return (
-      <View style={settingsStyles.card} testID="terminal-profiles-unavailable">
-        <View style={terminalProfileStyles.emptyCard}>
-          <Text style={terminalProfileStyles.emptyText}>
-            {t("settings.host.terminalProfiles.unavailable")}
-          </Text>
-        </View>
-      </View>
-    );
-  }
 
   return (
     <>
@@ -1242,6 +1199,8 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
         testID="terminal-profiles-section"
       >
         <View style={settingsStyles.card} testID="terminal-profiles-card">
+          {blocked ? <SettingsRow label={blocked} /> : null}
+          {listError ? <SettingsRow label={t("common.errors.unableToSave")} error={listError} /> : null}
           {profiles && profiles.length > 0 ? (
             profiles.map((profile, index) => (
               <TerminalProfileRow
@@ -1249,19 +1208,20 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
                 profile={profile}
                 isFirst={index === 0}
                 isLast={index === profiles.length - 1}
+                disabled={disabled}
                 onEdit={handleEditOpen}
                 onRemove={handleRemove}
                 onMoveUp={handleMoveUp}
                 onMoveDown={handleMoveDown}
               />
             ))
-          ) : (
+          ) : profiles ? (
             <View style={terminalProfileStyles.emptyCard}>
               <Text style={terminalProfileStyles.emptyText}>
                 {t("settings.host.terminalProfiles.emptyState")}
               </Text>
             </View>
-          )}
+          ) : null}
         </View>
       </SettingsSection>
 
@@ -1288,6 +1248,7 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
 }
 
 export function HostTerminalsPage({ serverId }: { serverId: string }) {
+  const { t } = useTranslation();
   const host = useHostProfile(serverId);
 
   if (!host) {
@@ -1296,10 +1257,10 @@ export function HostTerminalsPage({ serverId }: { serverId: string }) {
 
   return (
     <View>
-      <SettingsSection title="Terminal agents">
+      <SettingsSection title={t("settings.host.hostSettings.terminalAgents")}>
         <EnableTerminalAgentHooksCard serverId={serverId} />
       </SettingsSection>
-      <TerminalProfilesSection serverId={serverId} />
+      <TerminalProfilesSection key={serverId} serverId={serverId} />
     </View>
   );
 }

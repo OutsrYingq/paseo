@@ -8,8 +8,8 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { useToast } from "@/contexts/toast-context";
 import { useFetchQuery } from "@/data/query";
-import { useHostFeature } from "@/runtime/host-features";
-import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import { useHostSettingsAccess } from "@/screens/settings/host-settings-access";
+import { useHostRuntimeClient } from "@/runtime/host-runtime";
 import { confirmDialog } from "@/utils/confirm-dialog";
 
 export type AgentSkillsController = ReturnType<typeof useAgentSkills>;
@@ -19,14 +19,16 @@ export function useAgentSkills(serverId: string) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const client = useHostRuntimeClient(serverId);
-  const connected = useHostRuntimeIsConnected(serverId);
-  const supported = useHostFeature(serverId, "skillManagement");
+  const { connected, supported, canRead, unavailable, isWorker } = useHostSettingsAccess(
+    serverId,
+    "skillManagement",
+  );
   const queryKey = useMemo(() => ["host", serverId, "agent-skills"] as const, [serverId]);
   const reportedQueryError = useRef<Error | null>(null);
   const report = useCallback(
     (message: string, error: Error) => {
       console.error(`[Agent skills: ${serverId}]`, error);
-      toast.error(message);
+      toast.error(`${message} ${error.message}`);
     },
     [serverId, toast],
   );
@@ -36,7 +38,7 @@ export function useAgentSkills(serverId: string) {
       if (!client) throw new Error(t("settings.host.skills.unavailable"));
       return client.getAgentSkillsStatus();
     },
-    enabled: supported && client !== null,
+    enabled: canRead && client !== null,
     retry: false,
     dataShape: "value",
     staleTimeMs: 0,
@@ -52,7 +54,7 @@ export function useAgentSkills(serverId: string) {
   );
   const reconcile = useMutation({
     mutationFn: async () => {
-      if (!client) throw new Error(t("settings.host.skills.unavailable"));
+      if (!client || unavailable) throw new Error(unavailable ?? t("settings.host.skills.unavailable"));
       return client.reconcileAgentSkills();
     },
     onSuccess: setStatus,
@@ -60,7 +62,7 @@ export function useAgentSkills(serverId: string) {
   });
   const uninstall = useMutation({
     mutationFn: async () => {
-      if (!client) throw new Error(t("settings.host.skills.unavailable"));
+      if (!client || unavailable) throw new Error(unavailable ?? t("settings.host.skills.unavailable"));
       return client.uninstallAgentSkills();
     },
     onSuccess: setStatus,
@@ -72,7 +74,7 @@ export function useAgentSkills(serverId: string) {
     { selection: AgentSkillSelection; confirmedRemovals: readonly string[] }
   >({
     mutationFn: async ({ selection, confirmedRemovals }) => {
-      if (!client) throw new Error(t("settings.host.skills.unavailable"));
+      if (!client || unavailable) throw new Error(unavailable ?? t("settings.host.skills.unavailable"));
       return client.saveAgentSkillsSelection(selection, confirmedRemovals);
     },
     onSuccess: setStatus,
@@ -118,6 +120,10 @@ export function useAgentSkills(serverId: string) {
   return {
     connected,
     supported,
+    canRead,
+    isWorker,
+    unavailable,
+    statusError: query.error?.message,
     status: query.data ?? null,
     isLoading: query.isLoading,
     isWorking,
