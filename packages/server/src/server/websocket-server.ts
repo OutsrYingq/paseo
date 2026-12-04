@@ -153,6 +153,7 @@ import {
 
 import type { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
 import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
+import { workerOrchestrationSkillsForHost } from "./orchestration-skills/worker.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
@@ -927,6 +928,9 @@ export class VoiceAssistantWebSocketServer {
         workspaceRegistry: logicalHost.workspaces,
         directorySync: logicalHost.directorySync,
         daemonConfigStore: logicalHost.configStore,
+        orchestrationSkills: logicalHost.getWorkerRuntime()
+          ? workerOrchestrationSkillsForHost(logicalHost)
+          : undefined,
         terminalManager: logicalHost.terminals ?? null,
         serverId: logicalHost.identity.serverId,
       };

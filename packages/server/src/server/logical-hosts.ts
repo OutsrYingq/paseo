@@ -162,6 +162,7 @@ export class LogicalHost {
         appendSystemPrompt: "",
         providers,
         agentProfiles: persisted.daemon?.agentProfiles ?? [],
+        skills: persisted.agents?.skills,
       },
       logger,
       {

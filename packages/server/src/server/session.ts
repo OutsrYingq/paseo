@@ -112,6 +112,8 @@ import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
 import type { LogicalHost } from "./logical-hosts.js";
+import type { OrchestrationSkills, SkillsSnapshot } from "./orchestration-skills/index.js";
+import { WorkerSkillsError } from "./orchestration-skills/worker.js";
 import { sendWorkerMessage } from "./worker-message-send.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
@@ -544,6 +546,10 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   "browser.host.register.request": true,
   "browser.automation.execute.response": true,
   "agent.create.request": true,
+  "agent.skills.get_status.request": true,
+  "agent.skills.reconcile.request": true,
+  "agent.skills.save_selection.request": true,
+  "agent.skills.uninstall.request": true,
   "creation.subscribe.request": true,
   "project.add.request": true,
   "project.create_directory.request": true,
@@ -707,7 +713,8 @@ export interface SessionOptions {
     }): Promise<UsageReportEntry[]>;
     listLegacyUsage(): Promise<{ fetchedAt: string; providers: ProviderUsage[] }>;
   };
-  orchestrationSkills?: import("./orchestration-skills/index.js").OrchestrationSkills;
+  orchestrationSkills?: Omit<OrchestrationSkills, "autoUpdate" | "importLegacySelectionIfUnset"> &
+    Partial<Pick<OrchestrationSkills, "importLegacySelectionIfUnset">>;
   mcpBaseUrl?: string | null;
   stt: Resolvable<SpeechToTextProvider | null>;
   sttLanguage?: string;
@@ -2834,7 +2841,8 @@ export class Session {
         await this.dispatchInboundMessage(msg, source);
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
-        this.sessionLogger.error({ err }, "Error handling message");
+        const workerSkillsError = err instanceof WorkerSkillsError ? err : null;
+        if (!workerSkillsError) this.sessionLogger.error({ err }, "Error handling message");
 
         const requestId =
           "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
@@ -2845,14 +2853,15 @@ export class Session {
               payload: {
                 requestId,
                 requestType: msg.type,
-                error: `Request failed: ${err.message}`,
-                code: "handler_error",
+                error: workerSkillsError?.message ?? `Request failed: ${err.message}`,
+                code: workerSkillsError?.code ?? "handler_error",
               },
             });
           } catch (emitError) {
             this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
           }
         }
+        if (workerSkillsError) return;
 
         this.emit({
           type: "activity_log",
@@ -3180,7 +3189,7 @@ export class Session {
         | "agent.skills.reconcile.response"
         | "agent.skills.uninstall.response",
       requestId: string,
-      operation: Promise<import("./orchestration-skills/index.js").SkillsSnapshot>,
+      operation: Promise<SkillsSnapshot>,
     ) =>
       operation.then((status) => {
         this.emit({ type, payload: { requestId, ...status } });
@@ -3217,7 +3226,7 @@ export class Session {
           });
       case "agent.skills.import_legacy_selection.request":
         return this.orchestrationSkills
-          .importLegacySelectionIfUnset(msg.selection)
+          .importLegacySelectionIfUnset?.(msg.selection)
           .then((result) => {
             this.emit({
               type: "agent.skills.import_legacy_selection.response",

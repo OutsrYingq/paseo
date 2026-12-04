@@ -511,7 +511,6 @@ test("routes host-scoped agent skills requests through the daemon owner", async 
       imported: true,
       selection,
     })),
-    autoUpdate: vi.fn(async () => status),
   };
   const session = createSessionForTest({ messages, orchestrationSkills });
 
