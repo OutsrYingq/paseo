@@ -153,13 +153,16 @@ export class LogicalHost {
       this.home,
       {
         relay: { enabled: false },
-        mcp: { enabled: false, injectIntoAgents: false },
+        mcp: {
+          enabled: false,
+          injectIntoAgents: worker ? (persisted.daemon?.mcp?.injectIntoAgents ?? true) : false,
+        },
         usage: { enabled: false },
-        browserTools: { enabled: false },
+        browserTools: { enabled: !!worker && persisted.daemon?.browserTools?.enabled === true },
         metadataGeneration: { providers: [] },
         autoArchiveAfterMerge: false,
         enableTerminalAgentHooks: false,
-        appendSystemPrompt: "",
+        appendSystemPrompt: worker ? (persisted.daemon?.appendSystemPrompt ?? "") : "",
         providers,
         agentProfiles: persisted.daemon?.agentProfiles ?? [],
         skills: persisted.agents?.skills,
@@ -288,15 +291,24 @@ export class LogicalHost {
   }
 
   patchConfig(patch: MutableDaemonConfigPatch) {
-    const { agentProfiles, providers, removeProviders, ...unsupported } = patch;
-    if (Object.keys(unsupported).length > 0) {
-      throw new Error(
-        "Only agent profiles and provider settings are configurable on a logical Host",
-      );
+    const {
+      agentProfiles, providers, removeProviders, mcp, browserTools, appendSystemPrompt, ...unsupported
+    } = patch;
+    if (
+      Object.keys(unsupported).length > 0 ||
+      (!this.worker &&
+        (mcp !== undefined || browserTools !== undefined || appendSystemPrompt !== undefined)) ||
+      (mcp && Object.keys(mcp).some((key) => key !== "injectIntoAgents")) ||
+      (browserTools && Object.keys(browserTools).some((key) => key !== "enabled"))
+    ) {
+      throw new Error("Unsupported daemon configuration for this logical Host");
     }
     return this.configStore.patch({
       agentProfiles,
       removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
       providers:
         providers &&
         Object.fromEntries(

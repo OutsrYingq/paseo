@@ -67,6 +67,7 @@ export function createWorkerHostRuntime(
   const agentManager = new AgentManager({
     ...providerSnapshotManager.getAgentManagerProviderState(),
     registry: host.agents,
+    appendSystemPrompt: host.configStore.get().appendSystemPrompt,
     resolveWorkerWorkspaceCwd: async (workspaceId, purpose) =>
       requireWorkerWorkspacePath(
         workspaceId ? await host.workspaces.get(workspaceId) : null,
@@ -74,9 +75,12 @@ export function createWorkerHostRuntime(
       ),
     logger,
   });
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
   agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
     createWorkerPaseoToolCatalog({
       agentManager,
+      agentMessages,
+      providerSnapshotManager,
       host,
       browserGrants,
       callerAgentId,
@@ -85,12 +89,14 @@ export function createWorkerHostRuntime(
     }),
   );
   const detachStorage = attachAgentStoragePersistence(logger, agentManager, host.agents);
+  const detachHostPrompt = host.configStore.onFieldChange("appendSystemPrompt", (value) => {
+    agentManager.setAppendSystemPrompt(typeof value === "string" ? value : "");
+  });
   const detachProviderConfig = attachMutableProviderConfigOwner({
     store: host.configStore,
     providerSnapshotManager,
     updateProviderRegistry: (state) => agentManager.updateProviderRegistry(state),
   });
-  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
   const receipts = join(host.home, "agent-requests");
   const creationService = new CreationService(
     join(host.home, "creations"),
@@ -142,6 +148,7 @@ export function createWorkerHostRuntime(
     async close(): Promise<void> {
       agentManager.prepareForShutdown();
       detachProviderConfig();
+      detachHostPrompt();
       const results = await Promise.allSettled([
         agentMessages.close(new Error("Worker Host generation retired")),
         providerSnapshotManager.shutdown(),

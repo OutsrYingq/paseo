@@ -48,7 +48,6 @@ import {
 import type { AgentBackgroundWorkInput } from "../../background-work/index.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
 import { workerAdmission, type WorkerAuthority } from "../../../paseo-admission.js";
-import { workerOrchestrationInstructions } from "../../../orchestration-skills/worker-instructions.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import { runProviderTurn } from "../provider-runner.js";
@@ -1018,6 +1017,8 @@ export class OmpAgentSession implements AgentSession {
       try {
         if (this.runtimeDead) await this.replaceRuntime(this.currentModeId ?? "full");
         if (this.closed) throw new Error("OMP session is closed");
+        if (this.worker) await this.hostTools?.refreshWorkerTools();
+        if (this.activeTurnId !== turnId) return;
         const ack = await this.runtimeSession.prompt({
           message: payload.text,
           images: payload.images,
@@ -2798,7 +2799,7 @@ export class OmpAgentClient implements AgentClient {
     if (this.launchWorker && Object.keys(servers ?? {}).length) {
       throw new Error("Central MCP servers are unavailable for Worker OMP");
     }
-    if (!catalog?.tools.size && !servers) return;
+    if (this.launchWorker ? !catalog : !catalog?.tools.size && !servers) return;
     const bridge = this.launchWorker
       ? undefined
       : await OmpMcpBridge.connect({
@@ -2810,7 +2811,8 @@ export class OmpAgentClient implements AgentClient {
         });
     const router = new OmpHostToolRouter({ runtimeSession, catalog, bridge, logger: this.logger });
     try {
-      await router.register();
+      if (this.launchWorker) await router.refreshWorkerTools();
+      else await router.register();
       return router;
     } catch (error) {
       await router.close();
@@ -2849,7 +2851,6 @@ export class OmpAgentClient implements AgentClient {
         config.systemPrompt,
         config.daemonAppendSystemPrompt,
         ...(config.pluginAppendSystemPrompt ?? []),
-        this.launchWorker ? workerOrchestrationInstructions(launchContext?.paseoTools) : undefined,
       ),
       env: launchContext?.env,
       wrap: launchContext?.wrap,
@@ -2933,12 +2934,6 @@ export class OmpAgentClient implements AgentClient {
     });
     startInput.modelRoles = launchMode.modelRoles;
     const paseoTools = historyOnly ? undefined : launchContext?.paseoTools;
-    if (this.launchWorker) {
-      startInput.systemPrompt = composeSystemPromptParts(
-        startInput.systemPrompt,
-        workerOrchestrationInstructions(paseoTools),
-      );
-    }
     const runtimeSession = await this.resolveRuntime(
       resumeConfig.config.providerOptions,
     ).startSession(startInput);

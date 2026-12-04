@@ -110,6 +110,7 @@ export class OmpHostToolRouter {
   private readonly logger: Logger;
   private readonly pendingCalls = new Map<string, PendingOmpHostToolCall>();
   private readonly idleWaiters = new Set<() => void>();
+  private advertisedWorkerTools?: PaseoToolCatalog["tools"];
 
   constructor(input: OmpHostToolRouterInput) {
     this.runtimeSession = input.runtimeSession;
@@ -123,6 +124,13 @@ export class OmpHostToolRouter {
       ...(this.catalog ? serializeOmpHostTools(this.catalog) : []),
       ...(this.bridge?.definitions ?? []),
     ]);
+  }
+
+  async refreshWorkerTools(): Promise<void> {
+    const tools = this.catalog?.tools;
+    if (!tools || this.advertisedWorkerTools === tools) return;
+    if (tools.size > 0 || this.advertisedWorkerTools?.size) await this.register();
+    this.advertisedWorkerTools = tools;
   }
 
   handleCall(request: OmpRpcHostToolCallRequest, workerAuthority?: WorkerAuthority): void {

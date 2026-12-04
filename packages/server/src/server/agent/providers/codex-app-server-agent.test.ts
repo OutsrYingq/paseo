@@ -104,13 +104,16 @@ import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { buildProviderRegistry } from "../provider-registry.js";
 import { isolatePaseoHome } from "../../../test-utils/isolated-paseo-home.js";
+import { WorkerBrowserGrants } from "../../browser-tools/worker-grants.js";
 import { LogicalHost } from "../../logical-hosts.js";
 import { workerAdmission, WorkerAuthority } from "../../paseo-admission.js";
+import { createManagedAgentMessageDelivery } from "../agent-messages/agent-delivery.js";
 import { attachAgentStoragePersistence } from "../../persistence-hooks.js";
 import { requireWorkerWorkspacePath } from "../../workspace-automation-gate.js";
 import { startAgentRun } from "../agent-prompt.js";
 import { createWorkerPaseoToolCatalog } from "../tools/worker-paseo-tools.js";
 
+import type { PaseoToolCatalog } from "../tools/types.js";
 isolatePaseoHome();
 
 interface CollaborationModeRecord {
@@ -292,7 +295,25 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     { scope: "ctr-000000000001", serverId: "srv_000000000001", hostname: "worker.test" },
     home,
     logger,
+    {
+      providers: ["codex"],
+      target: {
+        url: "wss://worker.test/v1/process",
+        podUid: "fixture-pod",
+        tlsServerName: "worker.test",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+    },
   );
+  const runtime = host.getWorkerRuntime()!;
+  const browserGrants = new WorkerBrowserGrants(host);
+  await host.patchConfig({
+    browserTools: { enabled: true },
+    appendSystemPrompt: "Worker Host instructions",
+    providers: { codex: { paseoTools: { workerBrowser: true } } },
+  });
   const workspaceId = "wks_0000000000000001";
   const cwd = "/workspace/project";
   const timestamp = new Date().toISOString();
@@ -326,13 +347,26 @@ test("dispatches a same-workspace child and reads its result through Worker Code
   const agentManager = new AgentManager({
     clients: { codex: provider },
     registry: host.agents,
+    appendSystemPrompt: host.configStore.get().appendSystemPrompt,
     resolveWorkerWorkspaceCwd: async (id) =>
       requireWorkerWorkspacePath(id ? await host.workspaces.get(id) : null),
     logger,
   });
-  agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
-    createWorkerPaseoToolCatalog({ agentManager, host, callerAgentId, paseoToolPolicy, logger }),
-  );
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
+  let catalog: PaseoToolCatalog | undefined;
+  agentManager.setPaseoToolCatalogFactory(({ callerAgentId }) => {
+    catalog = createWorkerPaseoToolCatalog({
+      agentManager,
+      agentMessages,
+      providerSnapshotManager: runtime.providerSnapshotManager,
+      host,
+      browserGrants,
+      callerAgentId,
+      paseoToolPolicy: host.configStore.get().providers.codex?.paseoTools,
+      logger,
+    });
+    return catalog;
+  });
   const detach = attachAgentStoragePersistence(logger, agentManager, host.agents);
   const authority = new WorkerAuthority(host, ["workspace.write", "workspace.read"]);
   const invoke = async (id: number, tool: string, args: Record<string, unknown>) => {
@@ -388,6 +422,21 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     parentApp.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
     if (dispatch.disposition !== "turn_started") throw new Error("Parent prompt did not start");
     await dispatch.started;
+    expect(parentApp.requests().find(({ method }) => method === "thread/start")?.params).toMatchObject({
+      developerInstructions: "Worker Host instructions",
+      dynamicTools: expect.arrayContaining([
+        expect.objectContaining({ name: "browser_list_tabs" }),
+        expect.objectContaining({ name: "create_agent" }),
+      ]),
+    });
+    expect((await invoke(1010, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
+      "Grant browser access",
+    );
+    await host.patchConfig({ browserTools: { enabled: false } });
+    expect(catalog?.tools.has("browser_list_tabs")).toBe(false);
+    expect((await invoke(1011, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
+      "Browser tools are disabled",
+    );
 
     // Native callbacks arrive outside the originating request's ALS context.
     const creation = invoke(1001, "create_agent", {
@@ -416,6 +465,17 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     const result = await invoke(1002, "get_agent_result", { agentId });
     expect(result.success).toBe(true);
     expect(JSON.parse(result.contentItems[0]!.text)).toMatchObject({ agentId, result: "6×7 = 42" });
+    const status = await invoke(1012, "get_agent_status", { agentId });
+    expect(status.success).toBe(true);
+    expect(JSON.parse(status.contentItems[0]!.text)).toMatchObject({ snapshot: { id: agentId } });
+    expect((await invoke(1013, "get_agent_status", { agentId: parent.id })).success).toBe(false);
+
+    await host.patchConfig({ mcp: { injectIntoAgents: false } });
+    expect(catalog?.tools.size).toBe(0);
+    const hostDisabled = await invoke(1014, "get_agent_result", { agentId });
+    expect(hostDisabled.success).toBe(false);
+    expect(hostDisabled.contentItems[0]?.text).toContain("Paseo tools are disabled");
+    await host.patchConfig({ mcp: { injectIntoAgents: true } });
 
     await agentManager.closeAgent(agentId);
     const cold = await invoke(1004, "get_agent_result", { agentId });
@@ -452,6 +512,7 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     expect(blocked.contentItems[0]?.text).toContain("Scripts are blocked");
   } finally {
     host.stopAccepting();
+    await agentMessages.close();
     await Promise.all(agentManager.listAgents().map((agent) => agentManager.closeAgent(agent.id)));
     await agentManager.flushForShutdown();
     detach();
