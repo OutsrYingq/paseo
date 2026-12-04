@@ -309,7 +309,7 @@ import {
   type CreatePaseoWorktreeInput,
   type CreatePaseoWorktreeResult,
 } from "./paseo-worktree-service.js";
-import { WorkspaceAutoName } from "./workspace-auto-name.js";
+import { autoNameWorkerWorkspace, WorkspaceAutoName } from "./workspace-auto-name.js";
 import {
   createPaseoWorktreeWorkflow as createWorktreeWorkflow,
   type CreatePaseoWorktreeWorkflowResult,
@@ -564,6 +564,10 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   "workspace.recovery.inspect.request": true,
   "workspace.recovery.restore.request": true,
   "workspace.create.request": true,
+  checkout_status_request: true,
+  validate_branch_request: true,
+  branch_suggestions_request: true,
+  "checkout.refresh.request": true,
   "workspace.metadata.update.request": true,
   "agent.metadata.update.request": true,
   create_agent_request: true,
@@ -598,6 +602,7 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
 const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
   "agent_permission_request",
   "agent_permission_resolved",
+  "checkout_status_update",
   "providers_snapshot_update",
   "project.update",
 ]);
@@ -1056,6 +1061,10 @@ export class Session {
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
   readonly logicalHost: LogicalHost | undefined;
 
+  private get workerWorkspaceGit() {
+    return this.logicalHost?.workspaceGit;
+  }
+
   constructor(options: SessionOptions) {
     this.logicalHost = options.logicalHost;
     const {
@@ -1221,6 +1230,7 @@ export class Session {
       },
       gitMutation: this.gitMutation,
       workspaceGitService: this.workspaceGitService,
+      workerWorkspaceGit: this.workerWorkspaceGit,
       github: this.github,
       checkoutDiffManager,
       gitMetadataGenerator: createGitMetadataGenerator({
@@ -1568,10 +1578,8 @@ export class Session {
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       worktreeManagers: this.pluginRuntime,
-      getWorkspace: async (workspaceId) => {
-        const workspace = await this.workspaceRegistry.get(workspaceId);
-        return workerOrganization && workspace?.kind !== "directory" ? null : workspace;
-      },
+      getWorkspace: (workspaceId) => this.workspaceRegistry.get(workspaceId),
+      workerDirectories: workerOrganization !== undefined,
       getProject: async (projectId) => {
         const project = await this.projectRegistry.get(projectId);
         return workerOrganization && project?.archivedAt ? null : project;
@@ -1994,10 +2002,17 @@ export class Session {
       if (workspace.kind !== "directory" && this.wantsEvent("checkout_status_update")) {
         // Recovery can refresh Git before this session starts observing again.
         // Publish the current status to replace any read made while archived.
-        const snapshot = await this.workspaceGitService.getSnapshot(workspace.cwd, {
-          includeForge: false,
-        });
-        this.checkoutSession.emitStatusUpdate(workspace.cwd, snapshot, { force: true });
+        const workerGit = this.workerWorkspaceGit;
+        let snapshot;
+        if (workerGit) {
+          snapshot = await workerGit.getFreshSnapshot(workspace.workspaceId);
+        } else if (!this.logicalHost) {
+          snapshot = await this.workspaceGitService.getSnapshot(workspace.cwd, {
+            includeForge: false,
+          });
+        }
+        if (snapshot)
+          this.checkoutSession.emitStatusUpdate(workspace.cwd, snapshot, { force: true });
       }
       await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
     } catch (error) {
@@ -5268,12 +5283,6 @@ export class Session {
       ) {
         throw new Error("Session is not authorized to create an agent");
       }
-      if (this.workerHost && request.source.kind !== "directory") {
-        throw new SessionRequestError(
-          "source_required",
-          "Worker workspaces require a directory source",
-        );
-      }
       const agentInput = request.agent;
       const creation = await this.creationService.create(
         {
@@ -8470,6 +8479,76 @@ export class Session {
     return descriptor;
   }
 
+  private async createWorkerWorktree(
+    request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
+    workspaceId: string | undefined,
+  ): Promise<WorkspaceDescriptorPayload> {
+    const git = this.logicalHost?.workspaceGit;
+    const organization = this.logicalHost?.workspaceOrganization;
+    const authority = workerAdmission.getStore();
+    if (
+      !git ||
+      !organization ||
+      !authority ||
+      authority.host !== this.logicalHost ||
+      !workspaceId
+    ) {
+      throw new Error("Worker worktree provisioning is unavailable");
+    }
+    if (request.source.kind !== "worktree") throw new Error("Unexpected workspace source");
+    const { kind: _kind, ...source } = request.source;
+    const workspace = await organization.withProjectRecords(async () => {
+      const project = await git.resolveProject(source);
+      const background = await this.workspaceBackgroundIntent(
+        request.background,
+        request.callerAgentId,
+      );
+      authority.assertAllowed();
+      const placement = await git.provisionWorktree({
+        projectId: project.projectId,
+        workspaceId,
+        source,
+      });
+      return this.workspaceProvisioning.createWorkspaceForWorktree({
+        ...placement,
+        workspaceId,
+        projectId: project.projectId,
+        title: request.title?.trim() || resolveFirstAgentPromptTitle(request.firstAgentContext),
+        metadata: request.metadata,
+        expectsInitialAgent: Boolean(request.firstAgentContext),
+        ...background,
+      });
+    });
+    if (request.firstAgentContext) {
+      const focused = this.getClientActivity()?.focusedAgentId;
+      void authority.track(
+        autoNameWorkerWorkspace({
+          workspaceId,
+          workspaces: this.workspaceRegistry,
+          git,
+          placeholderBranch:
+            source.action !== "checkout" && !source.branchName
+              ? (workspace.branch ?? undefined)
+              : undefined,
+          agentManager: this.agentManager,
+          providerSnapshotManager: this.providerSnapshotManager,
+          daemonConfig: this.readStructuredGenerationDaemonConfig(),
+          firstAgentContext: request.firstAgentContext,
+          currentSelection:
+            request.agent?.config ??
+            (focused && this.agentManager.getAgent(focused)?.workspaceId === workspaceId
+              ? this.getFocusedAgentSelectionForCwd(workspace.cwd)
+              : null),
+          signal: authority.signal,
+          logger: this.sessionLogger,
+        }).catch((err) =>
+          this.sessionLogger.warn({ err, workspaceId }, "Worker workspace naming failed"),
+        ),
+      );
+    }
+    return this.describeWorkspaceRecord(workspace);
+  }
+
   private async handleWorkspaceCreateWorktree(
     request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
     workspaceId?: string,
@@ -8479,6 +8558,7 @@ export class Session {
     }
 
     const source = request.source;
+    if (this.workerHost) return this.createWorkerWorktree(request, workspaceId);
 
     if (!source.cwd && !source.projectId) {
       throw new SessionRequestError(
@@ -8628,7 +8708,12 @@ export class Session {
       for (const project of await this.projectRegistry.list()) {
         projectsBefore.set(project.projectId, project);
       }
-      const project = await this.workspaceProvisioning.findOrCreateProjectForDirectory(cwd);
+      const add = async () => {
+        const project = await this.workspaceProvisioning.findOrCreateProjectForDirectory(cwd);
+        return this.logicalHost?.workspaceGit?.classifyProject(project) ?? project;
+      };
+      const organization = this.logicalHost?.workspaceOrganization;
+      const project = organization ? await organization.withProjectRecords(add) : await add();
       this.sessionLogger.info(
         {
           requestedCwd,
@@ -9223,9 +9308,8 @@ export class Session {
       await this.workspaceArchiveOperations.undo(request.workspaceId, (input) => {
         if (workerOrganization) {
           return workerOrganization.withProjectRecords(async () => {
-            const workspace = await workerOrganization.requireDirectoryWorkspace(
-              request.workspaceId,
-            );
+            const workspace = await this.workspaceRegistry.get(request.workspaceId);
+            if (!workspace) throw new Error(`Worker workspace not found: ${request.workspaceId}`);
             if (workspace.archivedAt) {
               await this.workspaceRecovery.restore(workspace.workspaceId);
             } else if (input.archivedAt) {

@@ -24,6 +24,7 @@ import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
+import { WorkerWorkspaceGit } from "./workspace-worker-git.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
@@ -116,6 +117,7 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
+  readonly workspaceGit?: WorkerWorkspaceGit;
   readonly terminals?: DaemonTerminalManager;
   terminalAvailable = false;
   skillsAvailable = false;
@@ -203,6 +205,7 @@ export class LogicalHost {
         this.logger,
         worker.customOmpAgents,
       );
+      this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
         projects: this.projects,
         workspaces: this.workspaces,

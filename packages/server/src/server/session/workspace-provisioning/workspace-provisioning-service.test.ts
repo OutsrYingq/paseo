@@ -180,7 +180,29 @@ test("Worker directory provisioning writes POSIX placement without a central che
   for (const workspace of await workspaceRegistry.listActive()) {
     expect(workspace).toMatchObject({ cwd, projectId: project.projectId, kind: "directory" });
   }
-  expect(await projectRegistry.list()).toEqual([project]);
+  const worktreeRoot = "/workspace/.paseo-worktrees/wks_topic/topic";
+  const worktree = await workerProvisioning.createWorkspaceForWorktree({
+    workspaceId: "wks_topic",
+    projectId: project.projectId,
+    sourceCwd: cwd,
+    cwd: `${worktreeRoot}/src`,
+    repoRoot: cwd,
+    worktreeRoot,
+    branch: "topic",
+    baseBranch: "refs/heads/main",
+    title: null,
+  });
+  expect(worktree).toMatchObject({
+    kind: "worktree",
+    projectId: project.projectId,
+    cwd: `${worktreeRoot}/src`,
+    worktreeRoot,
+    mainRepoRoot: cwd,
+    baseBranch: "refs/heads/main",
+  });
+  expect(await projectRegistry.list()).toMatchObject([
+    { projectId: project.projectId, rootPath: cwd, kind: "git" },
+  ]);
 });
 
 test("a workspace created during a base change records the new base", async () => {

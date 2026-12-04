@@ -354,15 +354,28 @@ export function createWorkspaceProvisioningService(deps: {
   async function createWorkspaceForWorktree(
     input: CreateWorktreeWorkspaceInput,
   ): Promise<PersistedWorkspaceRecord> {
-    const sourceCwd = resolve(input.sourceCwd);
-    const repoRoot = resolve(input.repoRoot);
-    const cwd = resolve(input.cwd);
-    const worktreeRoot = resolve(input.worktreeRoot);
-    const project = await resolveSourceProjectForWorktree({
-      sourceCwd,
-      projectId: input.projectId,
-      repoRoot,
-    });
+    const { resolve: resolvePath } = directoryPath;
+    const repoRoot = resolvePath(input.repoRoot);
+    const cwd = resolvePath(input.cwd);
+    const worktreeRoot = resolvePath(input.worktreeRoot);
+    if (deps.workerDirectories && !input.projectId) {
+      throw new Error("Worker worktree registration requires a project ID");
+    }
+    const project =
+      deps.workerDirectories && input.projectId
+        ? await requireActiveProject(input.projectId)
+        : await resolveSourceProjectForWorktree({
+            sourceCwd: resolvePath(input.sourceCwd),
+            projectId: input.projectId,
+            repoRoot,
+          });
+    if (deps.workerDirectories && project.kind !== "git") {
+      await projectRegistry.upsert({
+        ...project,
+        kind: "git",
+        updatedAt: new Date().toISOString(),
+      });
+    }
     const timestamp = new Date().toISOString();
     const workspace = createPersistedWorkspaceRecord({
       workspaceId: input.workspaceId ?? generateWorkspaceId(),

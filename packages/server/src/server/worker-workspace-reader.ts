@@ -46,6 +46,27 @@ class WorkerWorkspaceReadError extends Error {
   }
 }
 
+export class WorkerWorkspaceGitUnavailableError extends Error {
+  constructor() {
+    super("Worker workspace Git is unavailable");
+  }
+}
+
+export async function readWorkerCheckoutConfig(
+  target: WorkerBridgeTarget,
+  cwd: string,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  try {
+    return (await readWorkerWorkspaceFile(target, { cwd, path: "paseo.json", signal, maxBytes }))
+      .bytes;
+  } catch (error) {
+    if (error instanceof WorkerWorkspaceReadError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 interface ReadLocation {
   cwd: string;
   path: string;
@@ -91,6 +112,36 @@ export function createWorkerWorkspaceDirectory(
       }
       checkStatus(response, 201);
       return "created";
+    },
+  );
+}
+
+export function requestWorkerWorkspaceGit(
+  target: WorkerBridgeTarget,
+  input: { operation: string; cwd: string; project: string },
+  signal: AbortSignal,
+): Promise<unknown> {
+  const body = JSON.stringify({ ...input, podUid: target.podUid });
+  return requestWorkerWorkspace(
+    target,
+    "/v1/workspace/git",
+    { method: "POST", cwd: input.cwd, signal, body },
+    async (response) => {
+      if (response.statusCode === 404) {
+        throw new WorkerWorkspaceGitUnavailableError();
+      }
+      if (response.statusCode === 422) {
+        throw new WorkerWorkspaceReadError(400, "Worker rejected the workspace Git operation");
+      }
+      checkStatus(response, 200);
+      let size = 0;
+      const chunks: Buffer[] = [];
+      for await (const chunk of response as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size > MAX_ENTRIES_BYTES) throw new WorkerWorkspaceReadError(413);
+        chunks.push(chunk);
+      }
+      return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
     },
   );
 }
@@ -205,22 +256,30 @@ function readWorkerWorkspace<T>(
 
 async function requestWorkerWorkspace<T>(
   target: WorkerBridgeTarget,
-  endpoint: "/v1/workspace/entries" | "/v1/workspace/file" | "/v1/workspace/directory",
+  endpoint:
+    | "/v1/workspace/entries"
+    | "/v1/workspace/file"
+    | "/v1/workspace/directory"
+    | "/v1/workspace/git",
   location: { cwd: string; signal: AbortSignal } & (
     | { method: "GET"; path: string; maxBytes?: number }
     | { method: "HEAD" }
     | { method: "POST"; name: string }
+    | { method: "POST"; body: string }
   ),
   decode: (response: IncomingMessage) => T | Promise<T>,
 ): Promise<T> {
   const url = new URL(endpoint, `https://${new URL(target.url).host}`);
-  url.searchParams.set("podUid", target.podUid);
-  url.searchParams.set("cwd", location.cwd);
+  const body = "body" in location ? location.body : undefined;
+  if (body === undefined) {
+    url.searchParams.set("podUid", target.podUid);
+    url.searchParams.set("cwd", location.cwd);
+  }
   if (location.method === "GET") {
     url.searchParams.set("path", location.path);
     if (location.maxBytes !== undefined)
       url.searchParams.set("maxBytes", String(location.maxBytes));
-  } else if (location.method === "POST") {
+  } else if ("name" in location) {
     url.searchParams.set("name", location.name);
   }
 
@@ -232,11 +291,33 @@ async function requestWorkerWorkspace<T>(
     agent = new Agent(tls);
     // https.request does not follow redirects.
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      request(url, { agent, signal, method: location.method }, resolve).once("error", reject).end();
+      request(
+        url,
+        {
+          agent,
+          signal,
+          method: location.method,
+          ...(body === undefined
+            ? {}
+            : {
+                headers: {
+                  "Content-Type": "application/json",
+                  "Content-Length": Buffer.byteLength(body),
+                },
+              }),
+        },
+        resolve,
+      )
+        .once("error", reject)
+        .end(body);
     });
     return await decode(response);
   } catch (cause) {
-    if (cause instanceof WorkerWorkspaceReadError) throw cause;
+    if (
+      cause instanceof WorkerWorkspaceReadError ||
+      cause instanceof WorkerWorkspaceGitUnavailableError
+    )
+      throw cause;
     throw new WorkerWorkspaceReadError(503, undefined, { cause });
   } finally {
     agent?.destroy();

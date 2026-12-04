@@ -12,6 +12,8 @@ import {
 import type { GitMutationService } from "./session/git-mutation/git-mutation-service.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
+import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
+import type { WorkerWorkspaceGit } from "./workspace-worker-git.js";
 import {
   generateBranchNameFromFirstAgentContext,
   type GeneratedWorkspaceName,
@@ -21,6 +23,62 @@ import {
 type WorkspaceNameGenerator = typeof generateBranchNameFromFirstAgentContext;
 
 type CurrentSelection = GenerateBranchNameFromFirstAgentContextOptions["currentSelection"] | null;
+
+export async function autoNameWorkerWorkspace(input: {
+  workspaceId: string;
+  workspaces: Pick<WorkspaceRegistry, "get" | "update">;
+  git: WorkerWorkspaceGit;
+  placeholderBranch?: string;
+  agentManager: AgentManager;
+  providerSnapshotManager: ProviderSnapshotManager;
+  daemonConfig: StructuredGenerationDaemonConfig;
+  firstAgentContext: FirstAgentContext;
+  currentSelection: CurrentSelection;
+  signal: AbortSignal;
+  logger: pino.Logger;
+}): Promise<void> {
+  const workspace = await input.workspaces.get(input.workspaceId);
+  if (!workspace || workspace.archivedAt || workspace.untrustedSource) return;
+  const cwd = requireWorkerWorkspacePath(workspace);
+  input.signal.throwIfAborted();
+  const generated = await generateBranchNameFromFirstAgentContext({
+    agentManager: input.agentManager,
+    cwd,
+    workspaceId: workspace.workspaceId,
+    readMetadataOverrides: () => input.git.readMetadataOverrides(workspace.workspaceId),
+    providerSnapshotManager: input.providerSnapshotManager,
+    daemonConfig: input.daemonConfig,
+    currentSelection: input.currentSelection ?? undefined,
+    firstAgentContext: input.firstAgentContext,
+    logger: input.logger,
+  });
+  if (!generated) return;
+  input.signal.throwIfAborted();
+  const branch =
+    input.placeholderBranch && generated.branch
+      ? await input.git.applyFirstAgentBranchName(
+          workspace.workspaceId,
+          input.placeholderBranch,
+          generated.branch,
+        )
+      : null;
+  input.signal.throwIfAborted();
+  const promptTitle = resolveFirstAgentPromptTitle(input.firstAgentContext);
+  await input.workspaces.update(workspace.workspaceId, (current) => {
+    if (current.archivedAt || current.untrustedSource || current.cwd !== cwd) return current;
+    const title =
+      !current.title || current.title === promptTitle
+        ? (generated.title ?? current.title)
+        : current.title;
+    if (title === current.title && (!branch || branch === current.branch)) return current;
+    return {
+      ...current,
+      title,
+      ...(branch ? { branch } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  });
+}
 
 interface WorkspaceAutoNameOptions {
   agentManager: AgentManager;
