@@ -26,9 +26,11 @@ import {
   assertPullRequestAutoMergeDisableReady,
   assertPullRequestAutoMergeEnableReady,
 } from "../services/github-service.js";
+import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import type { UsageReportEntry, WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
+import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
 import {
   decodeFileTransferFrame,
   encodeFileTransferFrame,
@@ -39,6 +41,7 @@ import { Session } from "./session.js";
 import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
+import { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import {
@@ -316,6 +319,7 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 
 interface SessionForTestOptions {
   logicalHost?: SessionOptions["logicalHost"];
+  browserToolsBroker?: SessionOptions["browserToolsBroker"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
   clientId?: string;
@@ -411,6 +415,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
 
   const sessionOptions: SessionOptions = {
     logicalHost: options.logicalHost,
+    browserToolsBroker: options.browserToolsBroker,
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
@@ -2753,6 +2758,78 @@ test("Worker OMP refresh reopens the same native file once across connections an
     releaseReceipt.resolve();
     await Promise.all([first.cleanup(), second.cleanup()]);
     await Promise.all([a.close(), b.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the stock Desktop browser registration hosts ordinary sessions but does not grant Worker access", async () => {
+  const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
+  const logicalHost = new LogicalHost(
+    { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+    root,
+    pino({ level: "silent" }),
+    {
+      providers: ["omp"],
+      target: {
+        url: "wss://worker.test/v1/process",
+        podUid: "test-pod",
+        tlsServerName: "worker.test",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+    },
+  );
+  const broker = new BrowserToolsBroker({});
+  const ordinaryMessages: SessionOutboundMessage[] = [];
+  const workerMessages: SessionOutboundMessage[] = [];
+  const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+  const worker = createSessionForTest({ logicalHost, messages: workerMessages });
+  try {
+    const ordinarySocket = {};
+    const workerSocket = {};
+    const registration = {
+      hostKind: "desktop app",
+      label: "Test Desktop",
+      instanceId: "11111111-1111-4111-8111-111111111111",
+      supportedCommands: [...BROWSER_AUTOMATION_COMMAND_NAMES],
+    };
+    const capabilities = {
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+      [CLIENT_CAPS.browserHost]: registration,
+    };
+    ordinary.updateClientCapabilities(capabilities, ordinarySocket, "0.18.2");
+    worker.updateClientCapabilities(capabilities, workerSocket, "0.18.2");
+    const request = SessionInboundMessageSchema.parse({
+      type: "browser.host.register.request",
+      requestId: "stock-registration",
+      ...registration,
+    });
+
+    await ordinary.handleMessage(request, ordinarySocket);
+    expect(ordinaryMessages).toContainEqual({
+      type: "browser.host.register.response",
+      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+    });
+    expect(broker.getRegisteredClientCount()).toBe(1);
+
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+    await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
+    expect(workerMessages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "stock-registration",
+        requestType: "browser.host.register.request",
+        error: expect.stringContaining("requires an explicit Desktop workspace grant"),
+      }),
+    });
+    expect(workerMessages).not.toContainEqual(
+      expect.objectContaining({ type: "browser.host.register.response" }),
+    );
+  } finally {
+    await Promise.all([ordinary.cleanup(), worker.cleanup()]);
+    await logicalHost.getWorkerRuntime()?.close();
+    logicalHost.stopAccepting();
     rmSync(root, { recursive: true, force: true });
   }
 });

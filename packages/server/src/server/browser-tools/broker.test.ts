@@ -155,7 +155,18 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
       selected,
       pod.signal,
     );
+    const retiring = execute(owner);
+    const retired = expect(retiring).rejects.toThrow("admitted Host");
+    await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(3));
     pod.abort();
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: selected.receivedRequests[2]!.requestId },
+      },
+      [selected.id],
+    );
+    await retired;
     await expect(execute(owner)).rejects.toThrow("admitted Host");
   } finally {
     pod.abort();
