@@ -396,7 +396,7 @@ export function createWorkerPaseoToolCatalog(options: {
 
   for (const [name, tool] of tools) workspaceTools.set(name, tool);
   const browserGrants = options.browserGrants;
-  if (browserGrants && paseoToolPolicy?.workerBrowser === true)
+  if (browserGrants && paseoToolPolicy?.workerBrowser !== false)
     registerBrowserTools({
       callerAgentId,
       resolveCallerAgent: () =>
@@ -420,7 +420,7 @@ export function createWorkerPaseoToolCatalog(options: {
           name,
           description:
             name === "browser_list_tabs"
-              ? "List the local Desktop fixture tab explicitly granted to this Worker workspace."
+              ? "List existing Paseo Desktop browser tabs in this Worker workspace."
               : (config.description ?? name),
           async handler(input, context) {
             const { workerAuthority: authority, signal } = context;
@@ -447,8 +447,8 @@ export function createWorkerPaseoToolCatalog(options: {
                 provider,
                 assertHostToolEnabled(name).providers,
               );
-              if (policy?.workerBrowser !== true || !isPaseoToolEnabled(policy, name)) {
-                throw new Error("Enable Worker browser tools for this provider in Host settings");
+              if (policy?.workerBrowser === false || !isPaseoToolEnabled(policy, name)) {
+                throw new Error("Browser tools are disabled for this Worker provider");
               }
             };
             verifyCaller();

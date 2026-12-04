@@ -2354,6 +2354,7 @@ export class VoiceAssistantWebSocketServer {
                 "terminal-grapheme-widths": true,
               }
             : {}),
+          browserHosting: false,
           ...(logicalHost.getWorkerRuntime()
             ? {
                 creationLifecycle: true,
@@ -2373,6 +2374,8 @@ export class VoiceAssistantWebSocketServer {
                 agentConfigApply: true,
                 providerOptionControls: true,
                 networkTunnel: false,
+                browserHosting: session.getPermissions().includes("workspace.write"),
+                workerBrowserHosting: true,
                 providersSnapshot: true,
                 workerOrchestration: true,
                 entityMetadata: true,
@@ -2381,8 +2384,6 @@ export class VoiceAssistantWebSocketServer {
           agentProfiles: true,
           binaryChunkingV1: true,
           ownedSubscriptions: true,
-          browserHosting: false,
-          ...(logicalHost.getWorkerRuntime() ? { workerBrowserHosting: true } : {}),
           ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
           ...(logicalHost.workspaceGit?.existingWorktreesAvailable
             ? { checkoutWorktreeList: true, workspaceBaseBranch: true, worktreeRefActions: true }

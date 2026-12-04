@@ -312,7 +312,6 @@ test("dispatches a same-workspace child and reads its result through Worker Code
   await host.patchConfig({
     browserTools: { enabled: true },
     appendSystemPrompt: "Worker Host instructions",
-    providers: { codex: { paseoTools: { workerBrowser: true } } },
   });
   const workspaceId = "wks_0000000000000001";
   const cwd = "/workspace/project";
@@ -434,6 +433,38 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     expect((await invoke(1010, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
       "Grant browser access",
     );
+    const browserId = "11111111-1111-4111-8111-111111111111";
+    browserGrants.registerDesktop(
+      authority,
+      {
+        id: "desktop",
+        hostKind: "desktop app",
+        supportedCommands: ["list_tabs"],
+        sendBrowserAutomationRequest: (request) => {
+          expect(request.workspaceId).toBe(workspaceId);
+          browserGrants.receiveResponse(
+            {
+              type: "browser.automation.execute.response",
+              payload: {
+                requestId: request.requestId,
+                ok: true,
+                result: {
+                  command: "list_tabs",
+                  tabs: [
+                    { browserId, workspaceId, url: "https://example.test", title: "Worker tab" },
+                  ],
+                },
+              },
+            },
+            ["desktop"],
+          );
+        },
+      },
+      host.signal,
+    );
+    const tabs = await invoke(1020, "browser_list_tabs", {});
+    expect(tabs.success).toBe(true);
+    expect(tabs.contentItems[0]?.text).toContain(browserId);
     await host.patchConfig({ browserTools: { enabled: false } });
     expect(catalog?.tools.has("browser_list_tabs")).toBe(false);
     expect((await invoke(1011, "browser_list_tabs", {})).contentItems[0]?.text).toContain(

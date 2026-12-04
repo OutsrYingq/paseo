@@ -2989,25 +2989,26 @@ export class Session {
       if (
         !grants ||
         !authority ||
-        !request.workerGrant ||
+        request.hostKind !== "desktop app" ||
         !this.delivery.isModern(this.delivery.currentSource)
       ) {
-        throw new Error("Worker browser hosting requires an explicit Desktop workspace grant");
+        throw new Error("Worker browser hosting requires an admitted Desktop connection");
       }
       let unregister: (() => void) | undefined;
       const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
       try {
-        unregister = await grants.register(
-          authority,
-          request.workerGrant,
-          {
-            id: owner.id,
-            hostKind: "Desktop",
-            supportedCommands: request.supportedCommands,
-            sendBrowserAutomationRequest: (message) => owner.emitAndWait(message),
-          },
-          owner.signal,
-        );
+        const desktop = {
+          id: owner.id,
+          hostKind: request.hostKind,
+          label: request.label,
+          instanceId: request.instanceId,
+          supportedCommands: request.supportedCommands,
+          sendBrowserAutomationRequest: (message: Parameters<typeof owner.emitAndWait>[0]) =>
+            owner.emitAndWait(message),
+        };
+        unregister = request.workerGrant
+          ? await grants.register(authority, request.workerGrant, desktop, owner.signal)
+          : grants.registerDesktop(authority, desktop, owner.signal);
         this.emit({
           type: "browser.host.register.response",
           payload: { requestId: request.requestId, subscriptionId: owner.id },

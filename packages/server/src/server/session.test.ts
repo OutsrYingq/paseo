@@ -2762,7 +2762,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
   }
 });
 
-test("the stock Desktop browser registration hosts ordinary sessions but does not grant Worker access", async () => {
+test("an admitted stock Desktop can register browser hosting on a Worker", async () => {
   const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
   const logicalHost = new LogicalHost(
     { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
@@ -2816,16 +2816,9 @@ test("the stock Desktop browser registration hosts ordinary sessions but does no
     const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
     await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
     expect(workerMessages).toContainEqual({
-      type: "rpc_error",
-      payload: expect.objectContaining({
-        requestId: "stock-registration",
-        requestType: "browser.host.register.request",
-        error: expect.stringContaining("requires an explicit Desktop workspace grant"),
-      }),
+      type: "browser.host.register.response",
+      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
     });
-    expect(workerMessages).not.toContainEqual(
-      expect.objectContaining({ type: "browser.host.register.response" }),
-    );
   } finally {
     await Promise.all([ordinary.cleanup(), worker.cleanup()]);
     await logicalHost.getWorkerRuntime()?.close();
