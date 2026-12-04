@@ -149,13 +149,48 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
     await expect(execute(owner)).rejects.toThrow("Scripts are blocked");
     await workspaces.update("one", (workspace) => ({ ...workspace, untrustedSource: undefined }));
     await expect(execute(owner)).rejects.toThrow("connection starting the turn");
+
+    const desktop = new FakeBrowserHostClient("stock-desktop");
+    const revokeDesktop = grants.registerDesktop(owner, desktop, pod.signal);
+    await expect(execute(sibling)).rejects.toThrow("connection starting the turn");
+    await expect(
+      execute(owner, { ...input, command: { command: "new_tab", args: {} } }),
+    ).rejects.toThrow("unavailable to Worker agents");
+    const existing = execute(owner);
+    await vi.waitFor(() => expect(desktop.receivedRequests).toHaveLength(1));
+    expect(desktop.receivedRequests[0]).toMatchObject({
+      workspaceId: "one",
+      command: { command: "list_tabs" },
+    });
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: desktop.receivedRequests[0]!.requestId },
+      },
+      [desktop.id],
+    );
+    await expect(existing).resolves.toMatchObject({ ok: true, result: { command: "list_tabs" } });
+    revokeDesktop();
+    await expect(execute(owner)).rejects.toThrow("connection starting the turn");
+
     await grants.register(
       owner,
       { workspaceId: "one", browserId: BROWSER_ID },
       selected,
       pod.signal,
     );
+    const retiring = execute(owner);
+    const retired = expect(retiring).rejects.toThrow("admitted Host");
+    await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(3));
     pod.abort();
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: selected.receivedRequests[2]!.requestId },
+      },
+      [selected.id],
+    );
+    await retired;
     await expect(execute(owner)).rejects.toThrow("admitted Host");
   } finally {
     pod.abort();

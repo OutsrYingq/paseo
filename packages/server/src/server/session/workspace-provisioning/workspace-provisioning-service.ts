@@ -78,6 +78,7 @@ export interface WorkspaceProvisioningService {
       metadata?: Record<string, JsonValue>;
       background?: boolean;
       callerWorkspaceId?: string;
+      workerCheckout?: ProjectCheckoutLitePayload | null;
     },
   ): Promise<PersistedWorkspaceRecord>;
   createWorkspaceForWorktree(
@@ -271,18 +272,19 @@ export function createWorkspaceProvisioningService(deps: {
       metadata?: Record<string, JsonValue>;
       background?: boolean;
       callerWorkspaceId?: string;
+      workerCheckout?: ProjectCheckoutLitePayload | null;
     },
   ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = directoryPath.resolve(cwd);
     const checkout = deps.workerDirectories
-      ? null
+      ? (context?.workerCheckout ?? null)
       : await workspaceGitService.getCheckout(normalizedCwd);
     let project: PersistedProjectRecord;
     if (projectId) {
       project = await requireActiveProject(projectId);
-      if (checkout) {
+      if (checkout && !deps.workerDirectories) {
         project = await refreshProjectKind(project, normalizedCwd, checkout);
-      } else {
+      } else if (!checkout) {
         const relative = posix.relative(project.rootPath, normalizedCwd);
         if (relative === ".." || relative.startsWith("../") || posix.isAbsolute(relative)) {
           throw new Error("Worker workspace directory must be inside the project");
@@ -327,7 +329,7 @@ export function createWorkspaceProvisioningService(deps: {
     cwd: string,
     checkout: ProjectCheckoutLitePayload | null,
   ) {
-    if (!checkout) {
+    if (!checkout || deps.workerDirectories) {
       const untrustedSource = (await workspaceRegistry.listAll()).find((candidate) => {
         if (!candidate.untrustedSource) return false;
         const root = posix.resolve(candidate.worktreeRoot ?? candidate.cwd);
@@ -354,15 +356,28 @@ export function createWorkspaceProvisioningService(deps: {
   async function createWorkspaceForWorktree(
     input: CreateWorktreeWorkspaceInput,
   ): Promise<PersistedWorkspaceRecord> {
-    const sourceCwd = resolve(input.sourceCwd);
-    const repoRoot = resolve(input.repoRoot);
-    const cwd = resolve(input.cwd);
-    const worktreeRoot = resolve(input.worktreeRoot);
-    const project = await resolveSourceProjectForWorktree({
-      sourceCwd,
-      projectId: input.projectId,
-      repoRoot,
-    });
+    const { resolve: resolvePath } = directoryPath;
+    const repoRoot = resolvePath(input.repoRoot);
+    const cwd = resolvePath(input.cwd);
+    const worktreeRoot = resolvePath(input.worktreeRoot);
+    if (deps.workerDirectories && !input.projectId) {
+      throw new Error("Worker worktree registration requires a project ID");
+    }
+    const project =
+      deps.workerDirectories && input.projectId
+        ? await requireActiveProject(input.projectId)
+        : await resolveSourceProjectForWorktree({
+            sourceCwd: resolvePath(input.sourceCwd),
+            projectId: input.projectId,
+            repoRoot,
+          });
+    if (deps.workerDirectories && project.kind !== "git") {
+      await projectRegistry.upsert({
+        ...project,
+        kind: "git",
+        updatedAt: new Date().toISOString(),
+      });
+    }
     const timestamp = new Date().toISOString();
     const workspace = createPersistedWorkspaceRecord({
       workspaceId: input.workspaceId ?? generateWorkspaceId(),

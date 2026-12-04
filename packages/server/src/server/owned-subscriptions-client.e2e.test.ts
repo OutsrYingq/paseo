@@ -523,7 +523,25 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
     expect(sourceA).toEqual(expect.any(String));
     expect(b.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
-    expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).toBe(true);
+    const workerFeatures = a.getLastServerInfoMessage()!.features!;
+    expect(workerFeatures.agentConfigApply).toBe(true);
+    expect(workerFeatures.skillManagement).toBeUndefined();
+    await expect(a.getDaemonConfig()).resolves.toMatchObject({
+      config: {
+        mcp: { enabled: false, injectIntoAgents: true },
+        browserTools: { enabled: false },
+        appendSystemPrompt: "",
+      },
+    });
+    await expect(
+      a.patchDaemonConfig({ mcp: { enabled: true, injectIntoAgents: false } }),
+    ).rejects.toThrow(/Unsupported daemon configuration/);
+    await expect(a.patchDaemonConfig({ usage: { enabled: true } })).rejects.toThrow(
+      /Unsupported daemon configuration/,
+    );
+    await expect(a.getDaemonConfig()).resolves.toMatchObject({
+      config: { mcp: { enabled: false, injectIntoAgents: true } },
+    });
 
     const providerEnablement = async (client: PublicDaemonClient) =>
       Object.fromEntries(
@@ -584,9 +602,23 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
         codex: { models: [{ id: model, label: model, isDefault: true }], paseoTools: { enabled } },
       },
     });
-    const patchA = patch("model-a", true);
-    const patchB = patch("model-b", false);
-    await Promise.all([editor.patchDaemonConfig(patchA), b.patchDaemonConfig(patchB)]);
+    const patchA = {
+      ...patch("model-a", true),
+      mcp: { injectIntoAgents: false },
+      browserTools: { enabled: true },
+      appendSystemPrompt: "Worker A instructions",
+    };
+    const patchB = {
+      ...patch("model-b", false),
+      mcp: { injectIntoAgents: true },
+      browserTools: { enabled: false },
+      appendSystemPrompt: "",
+    };
+    const [savedA] = await Promise.all([
+      editor.patchDaemonConfig(patchA),
+      b.patchDaemonConfig(patchB),
+    ]);
+    expect(savedA.config).toMatchObject({ ...patchA, mcp: { ...patchA.mcp, enabled: false } });
     await editor.updateAgent(agentId, { name: "renamed-agent-a" });
     await editor.setWorkspaceTitle(workspaceId, "renamed-workspace-a");
     await b.setWorkspaceTitle(workspaceId, "renamed-workspace-b");
@@ -733,6 +765,8 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
     await expect(restartedB.getDaemonConfig()).resolves.toMatchObject({
       config: { ...patchB, providers: { ...patchB.providers, omp: { enabled: false } } },
     });
+    const clearedA = await restartedA.patchDaemonConfig({ appendSystemPrompt: "" });
+    expect(clearedA.config).toMatchObject({ ...patchA, appendSystemPrompt: "" });
     await expect(providerEnablement(restartedB)).resolves.toEqual({ codex: true, omp: false });
     const resetB = await restartedB.patchDaemonConfig({ removeProviders: ["omp"] });
     expect(resetB.config.providers?.omp).toEqual({ enabled: true });

@@ -26,6 +26,7 @@ interface Grant {
 export class WorkerBrowserGrants {
   private readonly broker = new BrowserToolsBroker({});
   private readonly byWorkspace = new Map<string, Set<Grant>>();
+  private readonly desktops = new Map<WorkerAuthority, { clientId: string; revoke: () => void }>();
 
   constructor(private readonly host: LogicalHost) {
     const stop = host.workspaces.subscribeToMutations(({ workspaceId, workspace }) => {
@@ -46,12 +47,29 @@ export class WorkerBrowserGrants {
       "abort",
       () => {
         stop();
+        for (const desktop of this.desktops.values()) desktop.revoke();
         for (const grants of this.byWorkspace.values()) {
           for (const grant of grants) grant.revoke();
         }
       },
       { once: true },
     );
+  }
+
+  registerDesktop(authority: WorkerAuthority, client: BrowserHostClient, signal: AbortSignal) {
+    this.assertOwnerPermission(authority);
+    signal.throwIfAborted();
+    this.desktops.get(authority)?.revoke();
+    const unregister = this.broker.registerClient(client);
+    const revoke = () => {
+      if (this.desktops.get(authority)?.revoke !== revoke) return;
+      this.desktops.delete(authority);
+      signal.removeEventListener("abort", revoke);
+      unregister();
+    };
+    this.desktops.set(authority, { clientId: client.id, revoke });
+    signal.addEventListener("abort", revoke, { once: true });
+    return revoke;
   }
 
   async register(
@@ -100,6 +118,21 @@ export class WorkerBrowserGrants {
     const cwd = requireWorkerWorkspacePath(await this.host.workspaces.get(workspaceId));
     this.assertOwnerPermission(authority);
     verifyCaller();
+    const desktop = this.desktops.get(authority);
+    if (desktop) {
+      if (input.cwd !== cwd) throw new Error("The Worker browser workspace changed");
+      const receipt = await this.broker.executeForClient(desktop.clientId, {
+        workspaceId,
+        command,
+      });
+      const currentCwd = requireWorkerWorkspacePath(await this.host.workspaces.get(workspaceId));
+      this.assertOwnerPermission(authority);
+      verifyCaller();
+      if (this.desktops.get(authority) !== desktop || currentCwd !== cwd) {
+        throw new Error("The Worker browser connection or workspace changed");
+      }
+      return receipt;
+    }
     const grants = this.byWorkspace.get(workspaceId);
     if (grants && grants.size > 1) {
       throw new Error("Multiple Desktop clients granted access. Revoke all but the selected grant");

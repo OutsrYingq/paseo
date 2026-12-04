@@ -11,7 +11,10 @@ import {
   type StructuredGenerationDaemonConfig,
 } from "./agent/structured-generation-providers.js";
 import { buildAgentBranchNameSeed } from "./agent/prompt-attachments.js";
-import { buildMetadataPrompt } from "../utils/build-metadata-prompt.js";
+import {
+  buildMetadataPrompt,
+  type BuildMetadataPromptOptions,
+} from "../utils/build-metadata-prompt.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 
@@ -24,7 +27,9 @@ interface BranchNameGeneratorLogger {
 export interface GenerateBranchNameFromFirstAgentContextOptions {
   agentManager: AgentManager;
   cwd: string;
+  workspaceId?: string;
   workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
+  readMetadataOverrides?: BuildMetadataPromptOptions["readMetadataOverrides"];
   providerSnapshotManager?: Pick<ProviderSnapshotManager, "listProviders">;
   daemonConfig?: StructuredGenerationDaemonConfig | null;
   currentSelection?: {
@@ -49,12 +54,14 @@ async function buildPrompt(
   options: {
     cwd: string;
     workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
+    readMetadataOverrides?: BuildMetadataPromptOptions["readMetadataOverrides"];
     hostInstructions?: string;
   },
 ): Promise<string> {
   return buildMetadataPrompt({
     cwd: options.cwd,
     workspaceGitService: options.workspaceGitService,
+    readMetadataOverrides: options.readMetadataOverrides,
     hostInstructions: options.hostInstructions,
     contract: [
       "Generate a title and a git branch name for a coding agent from the user prompt and attachments.",
@@ -115,9 +122,11 @@ export async function generateBranchNameFromFirstAgentContext(
     const result = await generator({
       manager: options.agentManager,
       cwd: options.cwd,
+      workspaceId: options.workspaceId,
       prompt: await buildPrompt(seed, {
         cwd: options.cwd,
         workspaceGitService: options.workspaceGitService,
+        readMetadataOverrides: options.readMetadataOverrides,
         hostInstructions: options.daemonConfig?.metadataGeneration?.instructions,
       }),
       schema: BranchNameSchema,

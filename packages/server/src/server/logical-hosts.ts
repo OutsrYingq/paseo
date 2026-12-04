@@ -2,8 +2,10 @@ import { setMaxListeners } from "node:events";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
-import { createApTerminalManager } from "../terminal/ap-terminal-manager.js";
-import type { DaemonTerminalManager } from "../terminal/worker-terminal-manager.js";
+import {
+  createApTerminalManager,
+  type ApTerminalManager,
+} from "../terminal/ap-terminal-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
 import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
@@ -24,6 +26,7 @@ import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
+import { WorkerWorkspaceGit } from "./workspace-worker-git.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
 
@@ -116,14 +119,18 @@ export class LogicalHost {
   readonly workspaces: FileBackedWorkspaceRegistry;
   readonly directorySync = new DirectorySyncService();
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
-  readonly terminals?: DaemonTerminalManager;
+  readonly workspaceGit?: WorkerWorkspaceGit;
+  readonly terminals?: ApTerminalManager;
   terminalAvailable = false;
+  skillsAvailable = false;
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
   private readonly workerRuntime?: WorkerHostRuntime;
   private readonly retiring = new AbortController();
   readonly signal = this.retiring.signal;
   private readonly operations = new Set<Promise<unknown>>();
   private readonly sendAdmissions = new Map<string, Promise<unknown>>();
+  private codexActivityOperation: Promise<unknown> = Promise.resolve();
+  private hasCodexActivitySelection: boolean;
   private sessionCount = 0;
 
   private idleTimer?: NodeJS.Timeout;
@@ -136,6 +143,7 @@ export class LogicalHost {
       target: WorkerBridgeTarget;
       providers: PaseoAdmission["workerProviders"];
       terminalUrl?: string;
+      workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
       customOmpAgents?: PaseoAdmission["customOmpAgents"];
     },
     private readonly onIdle?: () => void,
@@ -143,6 +151,8 @@ export class LogicalHost {
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
     const persisted = loadPersistedConfig(this.home, logger);
+    const daemon = persisted.daemon ?? {};
+    this.hasCodexActivitySelection = daemon.enableTerminalAgentHooks !== undefined;
     const providers = Object.fromEntries(
       Object.entries(persisted.agents?.providers ?? {}).map(([id, provider]) => [
         id,
@@ -153,15 +163,21 @@ export class LogicalHost {
       this.home,
       {
         relay: { enabled: false },
-        mcp: { enabled: false, injectIntoAgents: false },
+        mcp: {
+          enabled: false,
+          injectIntoAgents: worker ? (daemon.mcp?.injectIntoAgents ?? true) : false,
+        },
         usage: { enabled: false },
-        browserTools: { enabled: false },
+        browserTools: { enabled: !!worker && daemon.browserTools?.enabled === true },
         metadataGeneration: { providers: [] },
         autoArchiveAfterMerge: false,
-        enableTerminalAgentHooks: false,
-        appendSystemPrompt: "",
+        enableTerminalAgentHooks:
+          worker?.providers.includes("codex") === true && daemon.enableTerminalAgentHooks === true,
+        terminalProfiles: daemon.terminalProfiles,
+        appendSystemPrompt: worker ? (daemon.appendSystemPrompt ?? "") : "",
         providers,
-        agentProfiles: persisted.daemon?.agentProfiles ?? [],
+        agentProfiles: daemon.agentProfiles ?? [],
+        skills: persisted.agents?.skills,
       },
       logger,
       {
@@ -182,11 +198,16 @@ export class LogicalHost {
     if (worker) {
       setMaxListeners(0, this.signal);
       this.terminalAvailable = worker.terminalUrl !== undefined;
+      this.skillsAvailable = worker.workerSkillsVersion === "1";
       this.terminals = createApTerminalManager({
         url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
         workerId: identity.scope,
         target: worker.target,
         signal: this.signal,
+        codexActivitySelection: async () => {
+          await this.codexActivityOperation;
+          return this.configStore.get().enableTerminalAgentHooks;
+        },
       });
       this.workerRuntime = createWorkerHostRuntime(
         this,
@@ -195,6 +216,7 @@ export class LogicalHost {
         this.logger,
         worker.customOmpAgents,
       );
+      this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
         projects: this.projects,
         workspaces: this.workspaces,
@@ -202,6 +224,7 @@ export class LogicalHost {
         agentManager: this.workerRuntime.agentManager,
         sessionLogger: this.logger,
       });
+      this.restoreCodexActivity();
     }
   }
 
@@ -286,16 +309,63 @@ export class LogicalHost {
     await this.agents.flush();
   }
 
+  private serializeCodexActivity<T>(run: () => Promise<T>): Promise<T> {
+    const operation = this.codexActivityOperation.then(() => {
+      this.signal.throwIfAborted();
+      return run();
+    });
+    this.codexActivityOperation = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return this.track(operation);
+  }
+
+  restoreCodexActivity(): void {
+    const terminals = this.terminals;
+    if (
+      !this.hasCodexActivitySelection ||
+      !this.terminalAvailable ||
+      !terminals ||
+      !this.worker?.providers.includes("codex")
+    )
+      return;
+    void this.serializeCodexActivity(() =>
+      terminals.applyCodexActivity(this.configStore.get().enableTerminalAgentHooks),
+    ).catch(() => {
+      if (!this.signal.aborted) this.logger.warn("Could not restore isolated Codex terminal hooks");
+    });
+  }
+
   patchConfig(patch: MutableDaemonConfigPatch) {
-    const { agentProfiles, providers, removeProviders, ...unsupported } = patch;
-    if (Object.keys(unsupported).length > 0) {
-      throw new Error(
-        "Only agent profiles and provider settings are configurable on a logical Host",
-      );
+    const {
+      agentProfiles,
+      providers,
+      removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
+      terminalProfiles,
+      enableTerminalAgentHooks,
+      ...unsupported
+    } = patch;
+    if (
+      Object.keys(unsupported).length > 0 ||
+      (!this.worker &&
+        (mcp !== undefined || browserTools !== undefined || appendSystemPrompt !== undefined)) ||
+      (terminalProfiles !== undefined && !this.terminalAvailable) ||
+      (mcp && Object.keys(mcp).some((key) => key !== "injectIntoAgents")) ||
+      (browserTools && Object.keys(browserTools).some((key) => key !== "enabled"))
+    ) {
+      throw new Error("Unsupported daemon configuration for this logical Host");
     }
-    return this.configStore.patch({
+    const supportedPatch: MutableDaemonConfigPatch = {
       agentProfiles,
       removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
+      terminalProfiles,
       providers:
         providers &&
         Object.fromEntries(
@@ -306,6 +376,44 @@ export class LogicalHost {
             return [id, LogicalProviderSchema.strict().parse(provider)];
           }),
         ),
+    };
+    if (enableTerminalAgentHooks === undefined) return this.configStore.patch(supportedPatch);
+    const terminals = this.terminals;
+    if (
+      !terminals ||
+      !this.worker?.providers.includes("codex") ||
+      (enableTerminalAgentHooks && !this.terminalAvailable)
+    ) {
+      throw new Error("Isolated Codex terminal activity is unavailable on this logical Host");
+    }
+    return this.serializeCodexActivity(async () => {
+      if (!enableTerminalAgentHooks) {
+        // Persist the disabled selection before remote removal can fail.
+        terminals.suspendCodexActivity();
+        const updated = await this.configStore.patch({
+          ...supportedPatch,
+          enableTerminalAgentHooks,
+        });
+        this.hasCodexActivitySelection = true;
+        if (this.terminalAvailable) await terminals.applyCodexActivity(false);
+        return updated;
+      }
+      const previouslyEnabled = this.configStore.get().enableTerminalAgentHooks;
+      await terminals.applyCodexActivity(true);
+      try {
+        this.signal.throwIfAborted();
+        const updated = await this.configStore.patch({
+          ...supportedPatch,
+          enableTerminalAgentHooks,
+        });
+        this.hasCodexActivitySelection = true;
+        return updated;
+      } catch (error) {
+        if (!previouslyEnabled) {
+          await terminals.applyCodexActivity(false).catch(() => undefined);
+        }
+        throw error;
+      }
     });
   }
 
@@ -391,9 +499,14 @@ export class CentralWorkerHosts {
         const latest = sequence >= prior.latestAdmission;
         prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
         if (sameTarget && !prior.closing) {
-          prior.host.terminalAvailable ||= admission.terminalUrl !== undefined;
-          if (latest)
+          if (!prior.host.terminalAvailable && admission.terminalUrl !== undefined) {
+            prior.host.terminalAvailable = true;
+            prior.host.restoreCodexActivity();
+          }
+          if (latest) {
+            prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
             prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
+          }
           return {
             host: prior.host,
             permissions: admission.permissions,
@@ -425,6 +538,7 @@ export class CentralWorkerHosts {
             target: this.client.bridgeTarget(admission),
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
+            workerSkillsVersion: admission.workerSkillsVersion,
             customOmpAgents: admission.customOmpAgents,
           },
           () => this.retire(scope, generation),

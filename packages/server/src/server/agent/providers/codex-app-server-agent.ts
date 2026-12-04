@@ -62,7 +62,6 @@ import { z } from "zod";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-prompt.js";
 import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
-import { workerOrchestrationInstructions } from "../../orchestration-skills/worker-instructions.js";
 import {
   addModelVisibleStructuredContent,
   serializePaseoToolInputParameters,
@@ -3891,6 +3890,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private readonly config: AgentSessionConfig;
   private readonly instructionSnapshot: CodexInstructionSnapshot;
   private supportsInstructionSnapshots = false;
+  private workerNativeToolsRegistered = false;
   private readonly asyncQuestions: CodexAsyncQuestions;
   private readonly codexHome: string | null;
   private currentMode: string;
@@ -4066,7 +4066,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       validateProviderOptions("codex", CodexProviderOptionsSchema, config.providerOptions) ?? {};
     this.config = config;
     this.instructionSnapshot = new CodexInstructionSnapshot(
-      this.paseoInstructions(),
+      composeAgentSystemPrompt(this.config),
       resumeHandle?.metadata?.paseoInstructionReceipt,
     );
     this.harnessEnvironment = deps.environment ?? buildCodexAppServerEnv();
@@ -4081,6 +4081,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (this.resumeHandle?.sessionId) {
       this.currentThreadId = this.resumeHandle.sessionId;
       this.savedThreadId = this.resumeHandle.sessionId;
+      this.workerNativeToolsRegistered = this.resumeHandle.metadata?.workerNativeTools === true;
       this.historyIndexed = false;
       // Resuming can start a goal before the caller receives the session.
       if (this.initialResumePurpose === "interactive") this.startupEvents = [];
@@ -4223,21 +4224,12 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  private paseoInstructions(): string | undefined {
-    const toolsEnabled =
-      !this.resumeHandle || this.resumeHandle.metadata?.workerNativeTools === true;
-    return composeSystemPromptParts(
-      composeAgentSystemPrompt(this.config),
-      toolsEnabled ? workerOrchestrationInstructions(this.workerTools) : undefined,
-    );
-  }
-
   /**
    * Codex uses a thread's developerInstructions in place of the developer_instructions in its
    * config, so Paseo's instructions carry the configured ones ahead of them.
    */
   private threadDeveloperInstructions(): string | undefined {
-    const paseoInstructions = this.paseoInstructions();
+    const paseoInstructions = composeAgentSystemPrompt(this.config);
     if (!paseoInstructions) return undefined;
     return composeSystemPromptParts(this.configuredDeveloperInstructions, paseoInstructions);
   }
@@ -5106,8 +5098,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
       const authority =
-        this.workerTools?.tools.size &&
-        (!this.resumeHandle || this.resumeHandle.metadata?.workerNativeTools === true)
+        this.workerTools && this.workerNativeToolsRegistered
           ? workerAdmission.getStore()
           : undefined;
       if (authority) {
@@ -5710,10 +5701,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         systemPrompt: this.config.systemPrompt,
         mcpServers: this.config.mcpServers,
         asyncQuestions: this.asyncQuestions.serialize(),
-        ...(this.resumeHandle?.metadata?.workerNativeTools === true ||
-        (!this.resumeHandle && this.workerTools?.tools.size)
-          ? { workerNativeTools: true }
-          : {}),
+        ...(this.workerNativeToolsRegistered ? { workerNativeTools: true } : {}),
         ...(this.instructionSnapshot.describe(threadId)
           ? { paseoInstructionReceipt: this.instructionSnapshot.describe(threadId) }
           : {}),
@@ -6280,6 +6268,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.cachedRuntimeInfo = null;
     }
     this.currentThreadId = threadId;
+    this.workerNativeToolsRegistered = params.dynamicTools !== undefined;
     this.instructionSnapshot.recordNewThread(threadId);
   }
 

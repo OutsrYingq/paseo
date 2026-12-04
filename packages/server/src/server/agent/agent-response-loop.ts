@@ -96,6 +96,7 @@ export interface StructuredAgentGenerationOptions<T> {
   manager: AgentManager;
   agentConfig: AgentSessionConfig;
   agentId?: string;
+  workspaceId?: string;
   persistSession?: boolean;
   prompt: string;
   schema: z.ZodType<T> | JsonSchema;
@@ -107,6 +108,7 @@ export interface StructuredAgentGenerationOptions<T> {
 export interface StructuredAgentGenerationWithFallbackOptions<T> {
   manager: AgentManager;
   cwd: string;
+  workspaceId?: string;
   prompt: string;
   schema: z.ZodType<T> | JsonSchema;
   providers: readonly StructuredGenerationProvider[];
@@ -384,7 +386,7 @@ export async function generateStructuredAgentResponse<T>(
   const timeoutMs = options.timeoutMs ?? DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS;
   const agent = await manager.createAgent(agentConfig, agentId, {
     persistSession,
-    workspaceId: undefined,
+    workspaceId: options.workspaceId,
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
@@ -513,6 +515,7 @@ export async function generateStructuredAgentResponseWithFallback<T>(
     try {
       const result = await runStructured({
         manager,
+        workspaceId: options.workspaceId,
         prompt,
         schema,
         maxRetries,

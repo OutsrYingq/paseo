@@ -153,6 +153,7 @@ import {
 
 import type { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
 import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
+import { workerOrchestrationSkillsForHost } from "./orchestration-skills/worker.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
@@ -927,6 +928,9 @@ export class VoiceAssistantWebSocketServer {
         workspaceRegistry: logicalHost.workspaces,
         directorySync: logicalHost.directorySync,
         daemonConfigStore: logicalHost.configStore,
+        orchestrationSkills: logicalHost.skillsAvailable
+          ? workerOrchestrationSkillsForHost(logicalHost)
+          : undefined,
         terminalManager: logicalHost.terminals ?? null,
         serverId: logicalHost.identity.serverId,
       };
@@ -1958,16 +1962,7 @@ export class VoiceAssistantWebSocketServer {
     const clientId = message.clientId.trim();
     const pluginId = this.pluginSocketIds.get(ws);
     if (!this.validateHelloClientId(ws, pending, clientId, pluginId)) return;
-    if (this.pendingConnections.get(ws) !== pending) return;
-    if (pending.logicalHost?.signal.aborted) {
-      this.clearPendingConnection(ws);
-      ws.close(1012, "Worker generation was retired");
-      return;
-    }
 
-    const releaseWorkerHost = pending.releaseWorkerHost;
-    pending.releaseWorkerHost = undefined;
-    this.clearPendingConnection(ws);
     let admitted = pending.admission;
     if (!admitted) throw new Error("Admitted hello has no session admission");
     if (message.sessionPermissions)
@@ -1978,6 +1973,18 @@ export class VoiceAssistantWebSocketServer {
         ),
       };
     pending.admission = admitted;
+    if (pending.logicalHost) {
+      await this.probeWorkerWorkspaceFeatures(pending.logicalHost, admitted);
+    }
+    if (this.pendingConnections.get(ws) !== pending) return;
+    if (pending.logicalHost?.signal.aborted) {
+      this.clearPendingConnection(ws);
+      ws.close(1012, "Worker generation was retired");
+      return;
+    }
+    const releaseWorkerHost = pending.releaseWorkerHost;
+    pending.releaseWorkerHost = undefined;
+    this.clearPendingConnection(ws);
     pending.identity.clientId = clientId;
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
@@ -2000,6 +2007,17 @@ export class VoiceAssistantWebSocketServer {
       sessionKey,
       releaseWorkerHost,
     });
+  }
+
+  private async probeWorkerWorkspaceFeatures(
+    host: LogicalHost,
+    admission: SessionAdmission,
+  ): Promise<void> {
+    const workspaceGit = host.workspaceGit;
+    if (!workspaceGit) return;
+    await workerAdmission.run(new WorkerAuthority(host, admission.permissions), () =>
+      workspaceGit.probeExistingWorktrees(),
+    );
   }
 
   private finishNewHello(params: {
@@ -2336,6 +2354,7 @@ export class VoiceAssistantWebSocketServer {
                 "terminal-grapheme-widths": true,
               }
             : {}),
+          browserHosting: false,
           ...(logicalHost.getWorkerRuntime()
             ? {
                 creationLifecycle: true,
@@ -2355,6 +2374,8 @@ export class VoiceAssistantWebSocketServer {
                 agentConfigApply: true,
                 providerOptionControls: true,
                 networkTunnel: false,
+                browserHosting: session.getPermissions().includes("workspace.write"),
+                workerBrowserHosting: true,
                 providersSnapshot: true,
                 workerOrchestration: true,
                 entityMetadata: true,
@@ -2363,8 +2384,10 @@ export class VoiceAssistantWebSocketServer {
           agentProfiles: true,
           binaryChunkingV1: true,
           ownedSubscriptions: true,
-          browserHosting: false,
-          ...(logicalHost.getWorkerRuntime() ? { workerBrowserHosting: true } : {}),
+          ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
+          ...(logicalHost.workspaceGit?.existingWorktreesAvailable
+            ? { checkoutWorktreeList: true, workspaceBaseBranch: true, worktreeRefActions: true }
+            : {}),
           explicitEventSubscriptions: true,
           stableProjectIdentity: true,
           workspaceSortTimes: true,

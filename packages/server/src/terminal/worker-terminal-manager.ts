@@ -114,6 +114,7 @@ interface WorkerTerminalManagerOptions {
   worker: TerminalWorkerConnection;
   /** Reconnects a surviving worker; null means it is confirmed gone or the owner stopped. */
   reconnect?: () => Promise<TerminalWorkerConnection | null>;
+  onWorkerReattached?: (worker: TerminalWorkerConnection) => void;
   requestTimeoutMs?: number;
   getTerminalActivityUrl?: () => string | null;
   resolveCreateEnvironment?: () => TerminalCreateEnvironment;
@@ -668,6 +669,9 @@ export function createWorkerTerminalManager(
           workerDisconnected = false;
           attachWorker();
           await adoptTerminals();
+          if (!detached && worker === recovered && recovered.connected) {
+            managerOptions.onWorkerReattached?.(recovered);
+          }
           // Output emitted without a controller is retained in the worker's screen. Existing
           // streams must fetch that screen before applying further live output.
           for (const record of recordsById.values()) {

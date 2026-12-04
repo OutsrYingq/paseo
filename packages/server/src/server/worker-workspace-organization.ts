@@ -36,7 +36,8 @@ export class WorkerWorkspaceOrganization {
         if (signal.aborted) throw new WorkspaceArchiveCanceledError(archivedAt);
       };
       checkpoint();
-      const workspace = await this.requireDirectoryWorkspace(workspaceId);
+      const workspace = await this.deps.workspaces.get(workspaceId);
+      if (!workspace) throw new Error(`Worker workspace not found: ${workspaceId}`);
       if (workspace.archivedAt) {
         return { archivedAgentIds: [], archivedWorkspaceIds: [], removedDirectory: false };
       }
@@ -80,14 +81,6 @@ export class WorkerWorkspaceOrganization {
       // Keep placement metadata for history after the project disappears from active lists.
       await projects.archive(projectId, new Date().toISOString());
     });
-  }
-
-  async requireDirectoryWorkspace(workspaceId: string): Promise<PersistedWorkspaceRecord> {
-    const workspace = await this.deps.workspaces.get(workspaceId);
-    if (!workspace || workspace.kind !== "directory") {
-      throw new Error(`Worker directory workspace not found: ${workspaceId}`);
-    }
-    return workspace;
   }
 
   async restore(
