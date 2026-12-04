@@ -500,6 +500,20 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     expect(disabled.contentItems[0]?.text).toContain("disabled by provider policy");
     await host.patchConfig({ providers: { codex: { paseoTools: { disabledTools: [] } } } });
 
+    const beforeDetach = await invoke(1015, "list_agents", {});
+    expect(beforeDetach.success).toBe(true);
+    expect(JSON.parse(beforeDetach.contentItems[0]!.text.split("\n\n").at(-1)!).agents).toEqual([
+      expect.objectContaining({ id: agentId }),
+    ]);
+    const storedChild = await host.agents.get(agentId);
+    if (!storedChild) throw new Error("Missing stored child");
+    await host.agents.update(agentId, (record) => ({ ...record, labels: {} }));
+    const afterDetach = await invoke(1016, "list_agents", {});
+    expect(afterDetach.success).toBe(true);
+    expect(JSON.parse(afterDetach.contentItems[0]!.text.split("\n\n").at(-1)!).agents).toEqual([]);
+    expect((await invoke(1017, "get_agent_result", { agentId })).success).toBe(false);
+    await host.agents.upsert(storedChild);
+
     await host.workspaces.update(workspaceId, (record) => ({
       ...record,
       untrustedSource: {

@@ -9,14 +9,13 @@ import type { Logger } from "pino";
 import { z } from "zod";
 import type { LogicalHost } from "../../logical-hosts.js";
 import { workerAdmission } from "../../paseo-admission.js";
-import { requireWorkerWorkspacePath } from "../../workspace-automation-gate.js";
 import { summarizeAgentActivity } from "../activity-curator.js";
 import type { AgentMessageDelivery } from "../agent-messages/delivery.js";
-import type { AgentManager, ManagedAgent } from "../agent-manager.js";
-import type { StoredAgentRecord } from "../agent-storage.js";
+import type { AgentManager } from "../agent-manager.js";
 import { startCreatedAgentInitialPrompt } from "../agent-prompt.js";
 import { isPaseoToolEnabled, resolvePaseoToolPolicy } from "../paseo-tool-policy.js";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
+import { WorkerAgentPrincipal } from "../worker-agent-principal.js";
 import type { PaseoToolCatalog, PaseoToolDefinition, PaseoToolExecutionContext } from "./types.js";
 
 const createInput = z.strictObject({
@@ -41,13 +40,6 @@ const discoveryTools = new Set([
   "list_models",
   "inspect_provider",
 ]);
-
-interface WorkerToolBinding {
-  authority: NonNullable<PaseoToolExecutionContext["workerAuthority"]>;
-  parent: ManagedAgent;
-  workspaceId: string;
-  cwd: string;
-}
 
 export function createWorkerPaseoToolCatalog(options: {
   agentManager: AgentManager;
@@ -78,38 +70,20 @@ export function createWorkerPaseoToolCatalog(options: {
   async function authorize(
     name: string,
     context: PaseoToolExecutionContext,
-  ): Promise<WorkerToolBinding> {
-    const { workerAuthority: authority, signal } = context;
-    host.signal.throwIfAborted();
-    signal?.throwIfAborted();
-    if (!authority || authority.host !== host) throw new Error("Worker turn authority required");
-    authority.assertAllowed();
+  ): Promise<WorkerAgentPrincipal> {
     let permission: "workspace.read" | "workspace.write" | "daemon.read" = "workspace.read";
     if (name === createName || name === sendName) permission = "workspace.write";
     else if (discoveryTools.has(name)) permission = "daemon.read";
-    if (!authority.hasPermission(permission)) throw new Error(`Worker tool requires ${permission}`);
-    const parent = callerAgentId ? agentManager.getAgent(callerAgentId) : null;
-    if (!parent?.workspaceId) {
-      throw new Error("Worker orchestration requires a root agent in a registered workspace");
-    }
-    const workspaceId = parent.workspaceId;
-    const cwd = requireWorkerWorkspacePath(await host.workspaces.get(workspaceId));
-    const live = agentManager.getAgent(parent.id);
-    if (
-      !live ||
-      live.workspaceId !== workspaceId ||
-      live.cwd !== cwd ||
-      live.internal ||
-      live.lifecycle === "closed" ||
-      getParentAgentIdFromLabels(live.labels) ||
-      (live.provider !== "codex" && live.provider !== "omp")
-    ) {
-      throw new Error("Worker parent is no longer in its registered workspace");
-    }
-    authority.assertAllowed();
-    signal?.throwIfAborted();
-    assertProviderToolEnabled(live.provider, name);
-    return { authority, parent: live, workspaceId, cwd };
+    const principal = await WorkerAgentPrincipal.bind({
+      manager: agentManager,
+      host,
+      authority: context.workerAuthority,
+      sourceAgentId: callerAgentId,
+      permission,
+      signal: context.signal,
+    });
+    assertProviderToolEnabled(principal.requireLiveSource().provider, name);
+    return principal;
   }
 
   function assertProviderToolEnabled(provider: string, name: string) {
@@ -119,31 +93,15 @@ export function createWorkerPaseoToolCatalog(options: {
     }
   }
 
-  function isDirectChild(target: ManagedAgent | StoredAgentRecord, binding: WorkerToolBinding) {
-    return (
-      !target.internal &&
-      target.workspaceId === binding.workspaceId &&
-      target.provider === binding.parent.provider &&
-      target.cwd === binding.cwd &&
-      getParentAgentIdFromLabels(target.labels) === binding.parent.id
-    );
-  }
-
-  async function requireChild(agentId: string, binding: WorkerToolBinding) {
-    const record = await host.agents.get(agentId);
-    const child = agentManager.getAgent(agentId);
-    const target = child ?? record;
-    if (!target || record?.archivedAt || !isDirectChild(target, binding)) {
-      throw new Error("Worker child is not available in this workspace");
-    }
-    return { child, record };
-  }
-
   function registerScoped<T>(
     name: string,
     description: string,
     inputSchema: z.ZodType<T>,
-    handler: (input: T, binding: WorkerToolBinding, context: PaseoToolExecutionContext) => unknown,
+    handler: (
+      input: T,
+      binding: WorkerAgentPrincipal,
+      context: PaseoToolExecutionContext,
+    ) => unknown,
   ) {
     if (!isPaseoToolEnabled(paseoToolPolicy, name)) return;
     tools.set(name, {
@@ -156,21 +114,19 @@ export function createWorkerPaseoToolCatalog(options: {
         const structuredContent = await workerAdmission.run(binding.authority, () =>
           handler(args, binding, context),
         );
-        if (name !== sendName) await assertSameWorkspace(name, binding, context);
+        if (name !== sendName) await revalidate(name, binding, context);
         return { content: [], structuredContent };
       },
     });
   }
 
-  async function assertSameWorkspace(
+  async function revalidate(
     name: string,
-    binding: WorkerToolBinding,
+    binding: WorkerAgentPrincipal,
     context: PaseoToolExecutionContext,
   ) {
-    const current = await authorize(name, context);
-    if (current.workspaceId !== binding.workspaceId || current.cwd !== binding.cwd) {
-      throw new Error("Worker workspace changed during the tool call");
-    }
+    const source = await binding.revalidate(context.signal);
+    assertProviderToolEnabled(source.provider, name);
   }
 
   if (isPaseoToolEnabled(paseoToolPolicy, createName)) {
@@ -187,7 +143,9 @@ export function createWorkerPaseoToolCatalog(options: {
           workspaceId: requestedWorkspaceId,
         } = createInput.parse(input);
         if (initialPrompt.startsWith("/")) throw new Error("A child task must be a plain prompt");
-        const { authority, parent, cwd, workspaceId } = await authorize(createName, context);
+        const principal = await authorize(createName, context);
+        const { authority, cwd, workspaceId } = principal;
+        const parent = principal.requireLiveSource();
         if (requestedWorkspaceId !== undefined && requestedWorkspaceId !== workspaceId) {
           throw new Error("A Worker child must run in the caller's workspace");
         }
@@ -239,10 +197,7 @@ export function createWorkerPaseoToolCatalog(options: {
                 },
               );
               try {
-                const current = await authorize(createName, context);
-                if (current.workspaceId !== workspaceId || current.cwd !== cwd) {
-                  throw new Error("Worker workspace changed before child dispatch");
-                }
+                await revalidate(createName, principal, context);
                 const started = await startCreatedAgentInitialPrompt({
                   agentStorage: host.agents,
                   agentManager,
@@ -282,8 +237,8 @@ export function createWorkerPaseoToolCatalog(options: {
       async handler(input, context) {
         const { agentId } = resultInput.parse(input);
         const binding = await authorize(resultName, context);
-        const { authority, cwd, workspaceId } = binding;
-        const { record } = await requireChild(agentId, binding);
+        const { authority } = binding;
+        const { record } = await binding.requireChild(agentId);
         const lastMessage = record
           ? await authority.track(
               workerAdmission.run(authority, () =>
@@ -296,11 +251,8 @@ export function createWorkerPaseoToolCatalog(options: {
               ),
             )
           : await agentManager.getLastAssistantMessage(agentId);
-        const { child } = await requireChild(agentId, binding);
-        const current = await authorize(resultName, context);
-        if (current.workspaceId !== workspaceId || current.cwd !== cwd) {
-          throw new Error("Worker workspace changed before child result was read");
-        }
+        const { child } = await binding.requireChild(agentId);
+        await revalidate(resultName, binding, context);
         return {
           content: [],
           structuredContent: {
@@ -319,29 +271,14 @@ export function createWorkerPaseoToolCatalog(options: {
     "list_agents",
     "List direct children in your current Worker workspace.",
     z.strictObject({ limit: z.number().int().min(1).max(200).default(50) }),
-    async ({ limit }, binding) => {
-      const records = await host.agents.listByWorkspaces([binding.workspaceId]);
-      const agents = [];
-      for (const record of records) {
-        const live = agentManager.getAgent(record.id);
-        if (!isDirectChild(live ?? record, binding)) continue;
-        agents.push({
-          id: record.id,
-          title: live?.config.title ?? record.title,
-          status: live?.lifecycle ?? "closed",
-          workspaceId: binding.workspaceId,
-        });
-        if (agents.length === limit) break;
-      }
-      return { agents };
-    },
+    async ({ limit }, binding) => ({ agents: await binding.listChildren(limit) }),
   );
   registerScoped(
     "get_agent_status",
     "Read the status and approval state of a direct child in this Worker workspace.",
     resultInput,
     async ({ agentId }, binding) => {
-      const { child } = await requireChild(agentId, binding);
+      const { child } = await binding.requireChild(agentId);
       const status = child?.lifecycle ?? "closed";
       return {
         status,
@@ -358,7 +295,7 @@ export function createWorkerPaseoToolCatalog(options: {
     "Summarize a live direct child's recent activity. Use get_agent_result for a closed child.",
     resultInput.extend({ limit: z.number().int().min(1).max(20).default(10) }),
     async ({ agentId, limit }, binding) => {
-      const { child } = await requireChild(agentId, binding);
+      const { child } = await binding.requireChild(agentId);
       if (!child) throw new Error("Use get_agent_result for a closed Worker child");
       return {
         agentId,
@@ -377,32 +314,16 @@ export function createWorkerPaseoToolCatalog(options: {
     }),
     async ({ agentId, prompt, activeTurnBehavior }, binding, context) => {
       if (prompt.startsWith("/")) throw new Error("A child task must be a plain prompt");
-      const { child } = await requireChild(agentId, binding);
+      const { child } = await binding.requireChild(agentId);
       if (!child || child.lifecycle === "closed") throw new Error("The Worker child is closed");
-      await assertSameWorkspace(sendName, binding, context);
+      await revalidate(sendName, binding, context);
+      const source = binding.requireLiveSource();
+      const childCreatedAt = child.createdAt.getTime();
+      // A queued send can outlive the source turn. Check both agents before dispatch.
       const validateDispatch = () => {
-        binding.authority.assertAllowed();
-        const parent = agentManager.getAgent(binding.parent.id);
-        if (
-          !parent ||
-          parent.createdAt.getTime() !== binding.parent.createdAt.getTime() ||
-          parent.lifecycle === "closed" ||
-          parent.workspaceId !== binding.workspaceId ||
-          parent.cwd !== binding.cwd ||
-          getParentAgentIdFromLabels(parent.labels)
-        ) {
-          throw new Error("Worker caller is no longer in this workspace");
-        }
-        assertProviderToolEnabled(binding.parent.provider, sendName);
-        const current = agentManager.getAgent(agentId);
-        if (
-          !current ||
-          current.createdAt.getTime() !== child.createdAt.getTime() ||
-          current.lifecycle === "closed" ||
-          !isDirectChild(current, binding)
-        ) {
-          throw new Error("Worker child is not available in this workspace");
-        }
+        const parent = binding.requireLiveSource();
+        assertProviderToolEnabled(parent.provider, sendName);
+        binding.requireLiveChild(agentId, childCreatedAt);
       };
       context.signal?.throwIfAborted();
       validateDispatch();
@@ -410,7 +331,7 @@ export function createWorkerPaseoToolCatalog(options: {
         recipientId: agentId,
         prompt,
         activeTurnBehavior,
-        source: { kind: "agent-message", agentId: binding.parent.id },
+        source: { kind: "agent-message", agentId: source.id },
         beforeDispatch: validateDispatch,
         validateDispatch,
       });
