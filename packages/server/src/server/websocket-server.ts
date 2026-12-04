@@ -1973,7 +1973,9 @@ export class VoiceAssistantWebSocketServer {
         ),
       };
     pending.admission = admitted;
-    await this.probeWorkerWorkspaceFeatures(pending.logicalHost, admitted);
+    if (pending.logicalHost) {
+      await this.probeWorkerWorkspaceFeatures(pending.logicalHost, admitted);
+    }
     if (this.pendingConnections.get(ws) !== pending) return;
     if (pending.logicalHost?.signal.aborted) {
       this.clearPendingConnection(ws);
@@ -2008,12 +2010,13 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private async probeWorkerWorkspaceFeatures(
-    host: LogicalHost | undefined,
+    host: LogicalHost,
     admission: SessionAdmission,
   ): Promise<void> {
-    if (!host?.workspaceGit) return;
+    const workspaceGit = host.workspaceGit;
+    if (!workspaceGit) return;
     await workerAdmission.run(new WorkerAuthority(host, admission.permissions), () =>
-      host.workspaceGit?.probeExistingWorktrees(),
+      workspaceGit.probeExistingWorktrees(),
     );
   }
 
