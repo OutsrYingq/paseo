@@ -107,7 +107,7 @@ export class WorkerWorkspaceGit implements Pick<
   private async call(
     project: PersistedProjectRecord,
     request: {
-      operation: "snapshot" | "branches" | "create" | "rename-first-agent";
+      operation: "snapshot" | "branches" | "validate-branch" | "create" | "rename-first-agent";
       cwd: string;
       workspaceId?: string;
       slug?: string;
@@ -357,19 +357,19 @@ export class WorkerWorkspaceGit implements Pick<
     cwd: string,
     branch: string,
   ): Promise<WorkspaceGitBranchValidationResult> {
-    const refs = (await this.listRefs(cwd)).map(({ ref }) => ref);
-    const local = branch.replace(/^refs\/heads\//, "");
-    if (refs.includes(`refs/heads/${local}`)) return { kind: "local", name: local };
-    const remote = refs.find(
-      (ref) =>
-        ref.startsWith("refs/remotes/") &&
-        !ref.endsWith("/HEAD") &&
-        (ref === branch ||
-          ref === `refs/remotes/${branch}` ||
-          ref === `refs/remotes/origin/${branch}`),
-    );
-    return remote
-      ? { kind: "remote-only", remoteRef: remote.slice("refs/remotes/".length), name: branch }
-      : { kind: "not-found" };
+    const { cwd: location, project, workspace } = await this.readLocation(cwd);
+    const { branch: ref } = await this.call(project, {
+      operation: "validate-branch",
+      cwd: location,
+      workspaceId: workspace?.workspaceId,
+      ref: branch.trim(),
+    });
+    if (ref?.startsWith("refs/heads/")) {
+      return { kind: "local", name: ref.slice("refs/heads/".length) };
+    }
+    if (ref?.startsWith("refs/remotes/")) {
+      return { kind: "remote-only", remoteRef: ref.slice("refs/remotes/".length), name: branch };
+    }
+    return { kind: "not-found" };
   }
 }
