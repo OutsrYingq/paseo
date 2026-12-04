@@ -2620,6 +2620,8 @@ test("Worker OMP refresh reopens the same native file once across connections an
       },
       live: () => agentManager.getAgent(agentId),
       pendingDelivery: () => agentMessages.hasPending(agentId),
+      pendingReceipt: (messageId: string) =>
+        logicalHost.workerSends.get(logicalHost.workerSendKey(agentId))?.has(messageId) === true,
       runtimeIdle: () =>
         agentManager
           .getRuntimeCleanupCandidates()
@@ -2696,6 +2698,7 @@ test("Worker OMP refresh reopens the same native file once across connections an
     await vi.waitFor(() => {
       expect(a.prompts).toEqual([expect.stringContaining("queue before the swap")]);
       expect(a.pendingDelivery()).toBe(false);
+      expect(a.pendingReceipt("pending-delivery")).toBe(false);
       expect(a.runtimeIdle()).toBe(true);
     });
     const refreshing = scopedRefresh(first, "first");
