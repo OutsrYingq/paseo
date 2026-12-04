@@ -23,6 +23,8 @@ import {
 
 const UPGRADE = "paseo-terminal-v1";
 const ISOLATED_LAUNCH = "isolated-argv-v1";
+const WORKSPACE_ROOT = "workspace-root-v1";
+const ROOT_SELECTOR = "AP_TERMINAL_ROOT";
 const LAUNCH_FLAG = `--${ISOLATED_LAUNCH}`;
 const CODEX_ACTIVITY_FLAG = `--${AP_CODEX_ACTIVITY}`;
 const CODEX_PROGRAM = "/opt/agents/codex/node_modules/.bin/codex";
@@ -54,9 +56,20 @@ function workerShellArgs(
   return [cwd, flag, ...payload];
 }
 
+function requestsWorkspaceRoot(args: readonly string[] | undefined): boolean {
+  if (!args) return false;
+  for (let index = 2; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") return false;
+    if (arg.startsWith(`${ROOT_SELECTOR}=`)) return true;
+  }
+  return false;
+}
+
 function restrictProfileLaunch(
   connection: TerminalWorkerConnection,
   supportsLaunch: boolean,
+  supportsWorkspaceRoot: boolean,
   activityKey: string | null,
 ): TerminalWorkerConnection {
   const send = connection.send.bind(connection);
@@ -73,6 +86,14 @@ function restrictProfileLaunch(
             : "This Worker does not support terminal profiles",
         ),
       );
+      return false;
+    }
+    if (
+      !supportsWorkspaceRoot &&
+      message.type === "createTerminal" &&
+      requestsWorkspaceRoot(message.options.args)
+    ) {
+      callback(new Error("This Worker tunnel does not support workspace-root terminals"));
       return false;
     }
     return send(message, callback);
@@ -144,11 +165,17 @@ export function createApTerminalManager(input: {
         }
         // Recheck on each connection. A queued create may be sent after recovery.
         const supportsLaunch = response.headers["x-ap-terminal-launch"] === ISOLATED_LAUNCH;
+        const supportsWorkspaceRoot = response.headers["x-ap-terminal-root"] === WORKSPACE_ROOT;
         const activityKey = readApCodexActivityStreamKey(response.headers);
         void authenticateTerminalWorkerSocket(socket, secret, url)
           .then((connection) => {
             if (activityKey) activityKeys.set(connection, activityKey);
-            return restrictProfileLaunch(connection, supportsLaunch, activityKey);
+            return restrictProfileLaunch(
+              connection,
+              supportsLaunch,
+              supportsWorkspaceRoot,
+              activityKey,
+            );
           })
           .then(resolve, reject);
       });
@@ -272,7 +299,14 @@ export function createApTerminalManager(input: {
         throw new Error("Worker terminal directory is outside /workspace");
       }
       const codex = options.command === "codex" || options.command === CODEX_PROGRAM;
+      const rootSelector = options.env?.[ROOT_SELECTOR];
+      if (rootSelector !== undefined && rootSelector !== "1") {
+        throw new Error(`${ROOT_SELECTOR} must be 1`);
+      }
       const withActivity = codex && (await input.codexActivitySelection?.()) === true;
+      if (withActivity && rootSelector === "1") {
+        throw new Error("Workspace-root terminals do not support isolated Codex terminal hooks");
+      }
       if (withActivity && !activity.enabled) {
         throw new Error("Isolated Codex terminal hooks are not applied to the current Worker Pod");
       }
