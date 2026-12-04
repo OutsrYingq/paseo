@@ -83,6 +83,7 @@ export function createApCodexActivity({
             headers: {
               "x-ap-worker-id": workerId,
               "x-ap-pod-uid": target.podUid,
+              "x-ap-terminal-launch": "native-argv-v1",
               ...(method === "PUT" || method === "DELETE" ? { "content-length": "0" } : {}),
               ...(key ? { [streamHeader]: key } : {}),
             },

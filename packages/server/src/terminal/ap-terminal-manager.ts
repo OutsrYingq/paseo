@@ -23,7 +23,9 @@ import {
 
 const UPGRADE = "paseo-terminal-v1";
 const ISOLATED_LAUNCH = "isolated-argv-v1";
+const NATIVE_LAUNCH = "native-argv-v1";
 const LAUNCH_FLAG = `--${ISOLATED_LAUNCH}`;
+const NATIVE_LAUNCH_FLAG = `--${NATIVE_LAUNCH}`;
 const CODEX_ACTIVITY_FLAG = `--${AP_CODEX_ACTIVITY}`;
 const CODEX_PROGRAM = "/opt/agents/codex/node_modules/.bin/codex";
 const WORKER_SHELL = "/usr/local/bin/worker-terminal-shell";
@@ -56,16 +58,14 @@ function workerShellArgs(
 
 function restrictProfileLaunch(
   connection: TerminalWorkerConnection,
-  supportsLaunch: boolean,
+  launch: typeof NATIVE_LAUNCH | typeof ISOLATED_LAUNCH | null,
   activityKey: string | null,
 ): TerminalWorkerConnection {
   const send = connection.send.bind(connection);
   connection.send = (message, callback) => {
-    const mode = message.type === "createTerminal" ? message.options.args?.[1] : undefined;
-    if (
-      (mode === LAUNCH_FLAG && !supportsLaunch) ||
-      (mode === CODEX_ACTIVITY_FLAG && !activityKey)
-    ) {
+    const args = message.type === "createTerminal" ? message.options.args : undefined;
+    const mode = args?.[1];
+    if ((mode === LAUNCH_FLAG && !launch) || (mode === CODEX_ACTIVITY_FLAG && !activityKey)) {
       callback(
         new Error(
           mode === CODEX_ACTIVITY_FLAG
@@ -74,6 +74,20 @@ function restrictProfileLaunch(
         ),
       );
       return false;
+    }
+    if (
+      launch === NATIVE_LAUNCH &&
+      message.type === "createTerminal" &&
+      args &&
+      mode === LAUNCH_FLAG
+    ) {
+      return send(
+        {
+          ...message,
+          options: { ...message.options, args: [args[0], NATIVE_LAUNCH_FLAG, ...args.slice(2)] },
+        },
+        callback,
+      );
     }
     return send(message, callback);
   };
@@ -114,7 +128,12 @@ export function createApTerminalManager(input: {
           "x-ap-worker-id": workerId,
           "x-ap-pod-uid": target.podUid,
           ...(method === "GET"
-            ? { connection: "Upgrade", upgrade: UPGRADE, "x-ap-terminal-start": start ? "1" : "0" }
+            ? {
+                connection: "Upgrade",
+                upgrade: UPGRADE,
+                "x-ap-terminal-start": start ? "1" : "0",
+                "x-ap-terminal-launch": NATIVE_LAUNCH,
+              }
             : {}),
         },
       });
@@ -143,12 +162,13 @@ export function createApTerminalManager(input: {
           return;
         }
         // Recheck on each connection. A queued create may be sent after recovery.
-        const supportsLaunch = response.headers["x-ap-terminal-launch"] === ISOLATED_LAUNCH;
+        const mode = response.headers["x-ap-terminal-launch"];
+        const launch = mode === NATIVE_LAUNCH || mode === ISOLATED_LAUNCH ? mode : null;
         const activityKey = readApCodexActivityStreamKey(response.headers);
         void authenticateTerminalWorkerSocket(socket, secret, url)
           .then((connection) => {
             if (activityKey) activityKeys.set(connection, activityKey);
-            return restrictProfileLaunch(connection, supportsLaunch, activityKey);
+            return restrictProfileLaunch(connection, launch, activityKey);
           })
           .then(resolve, reject);
       });
