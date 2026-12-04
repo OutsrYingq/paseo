@@ -118,6 +118,7 @@ export class LogicalHost {
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
   readonly terminals?: DaemonTerminalManager;
   terminalAvailable = false;
+  skillsAvailable = false;
   private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
   private readonly workerRuntime?: WorkerHostRuntime;
   private readonly retiring = new AbortController();
@@ -136,6 +137,7 @@ export class LogicalHost {
       target: WorkerBridgeTarget;
       providers: PaseoAdmission["workerProviders"];
       terminalUrl?: string;
+      workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
       customOmpAgents?: PaseoAdmission["customOmpAgents"];
     },
     private readonly onIdle?: () => void,
@@ -186,6 +188,7 @@ export class LogicalHost {
     if (worker) {
       setMaxListeners(0, this.signal);
       this.terminalAvailable = worker.terminalUrl !== undefined;
+      this.skillsAvailable = worker.workerSkillsVersion === "1";
       this.terminals = createApTerminalManager({
         url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
         workerId: identity.scope,
@@ -292,7 +295,13 @@ export class LogicalHost {
 
   patchConfig(patch: MutableDaemonConfigPatch) {
     const {
-      agentProfiles, providers, removeProviders, mcp, browserTools, appendSystemPrompt, ...unsupported
+      agentProfiles,
+      providers,
+      removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
+      ...unsupported
     } = patch;
     if (
       Object.keys(unsupported).length > 0 ||
@@ -405,8 +414,10 @@ export class CentralWorkerHosts {
         prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
         if (sameTarget && !prior.closing) {
           prior.host.terminalAvailable ||= admission.terminalUrl !== undefined;
-          if (latest)
+          if (latest) {
+            prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
             prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
+          }
           return {
             host: prior.host,
             permissions: admission.permissions,
@@ -438,6 +449,7 @@ export class CentralWorkerHosts {
             target: this.client.bridgeTarget(admission),
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
+            workerSkillsVersion: admission.workerSkillsVersion,
             customOmpAgents: admission.customOmpAgents,
           },
           () => this.retire(scope, generation),

@@ -928,7 +928,7 @@ export class VoiceAssistantWebSocketServer {
         workspaceRegistry: logicalHost.workspaces,
         directorySync: logicalHost.directorySync,
         daemonConfigStore: logicalHost.configStore,
-        orchestrationSkills: logicalHost.getWorkerRuntime()
+        orchestrationSkills: logicalHost.skillsAvailable
           ? workerOrchestrationSkillsForHost(logicalHost)
           : undefined,
         terminalManager: logicalHost.terminals ?? null,
@@ -2361,6 +2361,9 @@ export class VoiceAssistantWebSocketServer {
                 networkTunnel: false,
                 providersSnapshot: true,
                 workerOrchestration: true,
+                paseoToolsSetting: true,
+                browserToolsSetting: true,
+                appendSystemPromptSetting: true,
                 entityMetadata: true,
               }
             : {}),
@@ -2369,6 +2372,7 @@ export class VoiceAssistantWebSocketServer {
           ownedSubscriptions: true,
           browserHosting: false,
           ...(logicalHost.getWorkerRuntime() ? { workerBrowserHosting: true } : {}),
+          ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
           explicitEventSubscriptions: true,
           stableProjectIdentity: true,
           workspaceSortTimes: true,

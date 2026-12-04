@@ -188,10 +188,18 @@ function MetadataModelSelectionRows({
 
   const modeOptions = useMemo(
     () => [
-      { value: "automatic" as const, label: t("settings.metadataGeneration.automatic") },
-      { value: "preferred" as const, label: t("settings.metadataGeneration.preferred") },
+      {
+        value: "automatic" as const,
+        label: t("settings.metadataGeneration.automatic"),
+        disabled: isSaving || Boolean(blocked),
+      },
+      {
+        value: "preferred" as const,
+        label: t("settings.metadataGeneration.preferred"),
+        disabled: isSaving || Boolean(blocked),
+      },
     ],
-    [t],
+    [blocked, isSaving, t],
   );
 
   const saveProviders = useCallback(
@@ -199,20 +207,21 @@ function MetadataModelSelectionRows({
       setIsSaving(true);
       setError(null);
       try {
-        await patchConfig(
-          { metadataGeneration: { providers: providersPatch } },
-          (saved) => {
-            const providers = saved.metadataGeneration.providers;
-            return providers.length === providersPatch.length &&
-              providersPatch.every((entry, index) =>
-                providers[index].provider === entry.provider &&
-                providers[index].model === entry.model &&
-                providers[index].thinkingOptionId === entry.thinkingOptionId);
-          },
-        );
+        await patchConfig({ metadataGeneration: { providers: providersPatch } }, (saved) => {
+          const savedProviders = saved.metadataGeneration.providers;
+          return (
+            savedProviders.length === providersPatch.length &&
+            providersPatch.every(
+              (entry, index) =>
+                savedProviders[index].provider === entry.provider &&
+                savedProviders[index].model === entry.model &&
+                savedProviders[index].thinkingOptionId === entry.thinkingOptionId,
+            )
+          );
+        });
         setChoosingModel(false);
-      } catch (error) {
-        setError(error instanceof Error ? error.message : String(error));
+      } catch (failure) {
+        setError(failure instanceof Error ? failure.message : String(failure));
       } finally {
         setIsSaving(false);
       }
@@ -263,7 +272,6 @@ function MetadataModelSelectionRows({
           options={modeOptions}
           value={mode}
           onValueChange={handleModeChange}
-          disabled={isSaving || Boolean(blocked)}
           testID="metadata-generation-mode"
         />
       </SettingsRow>
@@ -329,7 +337,10 @@ export function MetadataGenerationPage({ serverId }: { serverId: string }) {
             patchConfig={instructions.save}
           />
         ) : (
-          <SettingsRow label={t("settings.metadataGeneration.instructions")} hint={instructions.blocked} />
+          <SettingsRow
+            label={t("settings.metadataGeneration.instructions")}
+            hint={instructions.blocked}
+          />
         )}
       </SettingsCard>
     </SettingsSection>

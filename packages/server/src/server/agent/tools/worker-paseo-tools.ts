@@ -35,7 +35,12 @@ const browserExecution = new AsyncLocalStorage<{
 }>();
 const resultName = "get_agent_result";
 const sendName = "send_agent_prompt";
-const discoveryTools = ["list_profiles", "list_providers", "list_models", "inspect_provider"];
+const discoveryTools = new Set([
+  "list_profiles",
+  "list_providers",
+  "list_models",
+  "inspect_provider",
+]);
 
 interface WorkerToolBinding {
   authority: NonNullable<PaseoToolExecutionContext["workerAuthority"]>;
@@ -62,7 +67,8 @@ export function createWorkerPaseoToolCatalog(options: {
 
   function assertHostToolEnabled(name: string) {
     const config = host.configStore.get();
-    if (!config.mcp.injectIntoAgents) throw new Error("Paseo tools are disabled on this Worker Host");
+    if (!config.mcp.injectIntoAgents)
+      throw new Error("Paseo tools are disabled on this Worker Host");
     if (browserToolNames.has(name) && !config.browserTools.enabled) {
       throw new Error("Browser tools are disabled on this Worker Host");
     }
@@ -78,12 +84,9 @@ export function createWorkerPaseoToolCatalog(options: {
     signal?.throwIfAborted();
     if (!authority || authority.host !== host) throw new Error("Worker turn authority required");
     authority.assertAllowed();
-    const permission =
-      name === createName || name === sendName
-        ? "workspace.write"
-        : discoveryTools.includes(name)
-          ? "daemon.read"
-          : "workspace.read";
+    let permission: "workspace.read" | "workspace.write" | "daemon.read" = "workspace.read";
+    if (name === createName || name === sendName) permission = "workspace.write";
+    else if (discoveryTools.has(name)) permission = "daemon.read";
     if (!authority.hasPermission(permission)) throw new Error(`Worker tool requires ${permission}`);
     const parent = callerAgentId ? agentManager.getAgent(callerAgentId) : null;
     if (!parent?.workspaceId) {
@@ -177,8 +180,12 @@ export function createWorkerPaseoToolCatalog(options: {
         "Start one child in this workspace using your current provider, model, and permission mode. Returns the child ID after dispatch.",
       inputSchema: createInput,
       async handler(input, context) {
-        const { title, initialPrompt, provider, workspaceId: requestedWorkspaceId } =
-          createInput.parse(input);
+        const {
+          title,
+          initialPrompt,
+          provider,
+          workspaceId: requestedWorkspaceId,
+        } = createInput.parse(input);
         if (initialPrompt.startsWith("/")) throw new Error("A child task must be a plain prompt");
         const { authority, parent, cwd, workspaceId } = await authorize(createName, context);
         if (requestedWorkspaceId !== undefined && requestedWorkspaceId !== workspaceId) {
@@ -338,7 +345,11 @@ export function createWorkerPaseoToolCatalog(options: {
       const status = child?.lifecycle ?? "closed";
       return {
         status,
-        snapshot: { id: agentId, status, awaitingApproval: Boolean(child?.pendingPermissions.size) },
+        snapshot: {
+          id: agentId,
+          status,
+          awaitingApproval: Boolean(child?.pendingPermissions.size),
+        },
       };
     },
   );
@@ -371,6 +382,17 @@ export function createWorkerPaseoToolCatalog(options: {
       await assertSameWorkspace(sendName, binding, context);
       const validateDispatch = () => {
         binding.authority.assertAllowed();
+        const parent = agentManager.getAgent(binding.parent.id);
+        if (
+          !parent ||
+          parent.createdAt.getTime() !== binding.parent.createdAt.getTime() ||
+          parent.lifecycle === "closed" ||
+          parent.workspaceId !== binding.workspaceId ||
+          parent.cwd !== binding.cwd ||
+          getParentAgentIdFromLabels(parent.labels)
+        ) {
+          throw new Error("Worker caller is no longer in this workspace");
+        }
         assertProviderToolEnabled(binding.parent.provider, sendName);
         const current = agentManager.getAgent(agentId);
         if (
@@ -436,7 +458,11 @@ export function createWorkerPaseoToolCatalog(options: {
     "Inspect an installed Worker provider's availability and modes for this workspace.",
     z.strictObject({ provider: z.string() }),
     async ({ provider }, { cwd }) => {
-      const entry = await options.providerSnapshotManager.getProvider({ provider, cwd, wait: true });
+      const entry = await options.providerSnapshotManager.getProvider({
+        provider,
+        cwd,
+        wait: true,
+      });
       return {
         provider,
         label: entry.label,
@@ -496,7 +522,10 @@ export function createWorkerPaseoToolCatalog(options: {
               ) {
                 throw new Error("The Worker agent left its browser workspace");
               }
-              const policy = resolvePaseoToolPolicy(provider, assertHostToolEnabled(name).providers);
+              const policy = resolvePaseoToolPolicy(
+                provider,
+                assertHostToolEnabled(name).providers,
+              );
               if (policy?.workerBrowser !== true || !isPaseoToolEnabled(policy, name)) {
                 throw new Error("Enable Worker browser tools for this provider in Host settings");
               }

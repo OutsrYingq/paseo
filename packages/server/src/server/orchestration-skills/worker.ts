@@ -28,19 +28,23 @@ const saveReplySchema = replySchema.extend({
   confirmationRequired: AgentSkillsConfirmationSchema.nullable(),
 });
 
-type SaveCommand = {
+interface SaveCommand {
   op: "save";
   selection: AgentSkillSelection;
   previousSelection: AgentSkillSelection;
   confirmedRemovals: string[];
-};
-type StatusCommand = {
+}
+
+interface StatusCommand {
   op: "status" | "reconcile" | "uninstall";
   selection: AgentSkillSelection;
-};
+}
 
 export class WorkerSkillsError extends Error {
-  constructor(readonly code: "unavailable" | "access_denied" | "handler_error", message: string) {
+  constructor(
+    readonly code: "unavailable" | "access_denied" | "handler_error",
+    message: string,
+  ) {
     super(message);
   }
 }
@@ -66,22 +70,25 @@ async function callWorkerSkills<T extends z.infer<typeof replySchema>>(
   let agent: Agent | undefined;
   try {
     agent = new Agent(await loadWorkerBridgeTlsOptions(target, requestSignal));
-    const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
-    request(
-      url,
-      {
-        agent,
-        method: "POST",
-        signal: requestSignal,
-        headers: { "content-type": "application/json", "content-length": length },
-      },
-      resolve,
-    )
-      .once("error", reject)
-      .end(body);
-    const response = await promise;
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      request(
+        url,
+        {
+          agent,
+          method: "POST",
+          signal: requestSignal,
+          headers: { "content-type": "application/json", "content-length": length },
+        },
+        resolve,
+      )
+        .once("error", reject)
+        .end(body);
+    });
     if (response.statusCode === 422) {
-      throw new WorkerSkillsError("handler_error", "Worker skill files conflict with managed content");
+      throw new WorkerSkillsError(
+        "handler_error",
+        "Worker skill files conflict with managed content",
+      );
     }
     if (response.statusCode !== 200) throw unavailable();
     const chunks: Buffer[] = [];

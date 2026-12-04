@@ -50,6 +50,7 @@ const Admission = z.object({
     .url()
     .regex(/^https:\/\/[a-z0-9.-]+:4602\/v1\/terminal$/)
     .optional(),
+  workerSkillsVersion: z.literal("1").optional(),
   workerProviders: WorkerProviders,
   customOmpAgents: z.array(CustomOmpDefinitionSchema).max(16).optional(),
   permissions: z.array(DaemonPermissionSchema),
@@ -174,6 +175,7 @@ export class PaseoAdmissionClient {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(body),
           "ap-paseo-capabilities": "custom-omp/1",
+          "ap-paseo-worker-skills": "1",
         },
       };
       const url = new URL(path, this.origin);
