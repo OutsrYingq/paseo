@@ -3169,7 +3169,6 @@ export const es: TranslationResources = {
         workerManaged:
           "Inyecte la habilidad paseo-worker-orchestration en el panel Skills del entorno de Agent Platform. Las sesiones nuevas la detectan al iniciar. Consulte las habilidades instaladas en Agent Platform.",
       },
-      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "Instrucciones",
         toolsTitle: "Herramientas de agentes",

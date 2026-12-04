@@ -102,8 +102,8 @@ export function SkillSelectionSheet({
           }
         }
         onClose();
-      } catch (error) {
-        setSaveError(error instanceof Error ? error.message : t("settings.host.skills.saveFailed"));
+      } catch {
+        setSaveError(t("settings.host.skills.saveFailed"));
       }
     })();
   }, [draft, onClose, onSave, t]);

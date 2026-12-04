@@ -9,6 +9,7 @@ import type { TFunction } from "i18next";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { useHostFeature } from "@/runtime/host-features";
 import { settingsStyles } from "@/styles/settings";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { confirmDialog } from "@/utils/confirm-dialog";
@@ -48,12 +49,13 @@ export function hasSelectedSkills(status: AgentSkillsStatus | null): boolean {
 export function AgentSkillsSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
   const skills = useAgentSkills(serverId);
-  const { refresh, canRead, unavailable, reconcile, uninstall } = skills;
+  const isWorker = useHostFeature(serverId, "workerOrchestration");
+  const { refresh, connected, supported, reconcile, uninstall } = skills;
   useFocusEffect(
     useCallback(() => {
-      if (canRead) void refresh();
+      if (connected && supported) void refresh();
       return undefined;
-    }, [refresh, canRead]),
+    }, [refresh, connected, supported]),
   );
   const handleValueChange = useCallback(
     (next: boolean) => {
@@ -70,15 +72,18 @@ export function AgentSkillsSection({ serverId }: { serverId: string }) {
     [t],
   );
 
-  if (!canRead) {
+  if (!connected || !supported) {
+    let statusMessage = t("settings.host.skills.unavailable");
+    if (connected) {
+      statusMessage = isWorker
+        ? t("settings.host.skills.workerManaged")
+        : t("settings.host.skills.unsupported");
+    }
     return (
       <SettingsSection title={t("settings.host.skills.sectionTitle")} link={docsLink}>
         <View style={settingsStyles.card} testID="host-agent-skills-unavailable">
           <View style={styles.emptyCard}>
-            <Text style={styles.mutedText}>{unavailable}</Text>
-            {skills.connected && skills.isWorker && !skills.supported ? (
-              <Text style={styles.mutedText}>{t("settings.host.skills.workerManaged")}</Text>
-            ) : null}
+            <Text style={styles.mutedText}>{statusMessage}</Text>
           </View>
         </View>
       </SettingsSection>
@@ -92,7 +97,6 @@ export function AgentSkillsSection({ serverId }: { serverId: string }) {
           skills={skills}
           value={areSkillsInstalled(skills.status)}
           onValueChange={handleValueChange}
-          disabled={Boolean(unavailable)}
         />
       </SettingsCard>
     </SettingsSection>
@@ -150,7 +154,6 @@ export function AgentSkillsRow({
             ? t("settings.host.skills.updateAvailable")
             : t("settings.host.skills.description")
         }
-        error={skills.unavailable ?? skills.statusError}
       >
         <View style={styles.controls}>
           {needsUpdate ? (

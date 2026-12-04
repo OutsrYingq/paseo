@@ -3135,7 +3135,6 @@ export const ar: TranslationResources = {
         workerManaged:
           "أضف مهارة paseo-worker-orchestration من لوحة المهارات في بيئة Agent Platform. تكتشفها الجلسات الجديدة عند بدء التشغيل. تحقق من المهارات المثبتة في Agent Platform.",
       },
-      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "التعليمات",
         toolsTitle: "أدوات الوكلاء",

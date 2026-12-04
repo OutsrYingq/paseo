@@ -523,13 +523,8 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
     expect(sourceA).toEqual(expect.any(String));
     expect(b.getLastServerInfoMessage()?.serverId).toBe(entries[1].serverId);
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
-    expect(a.getLastServerInfoMessage()?.features?.agentConfigApply).toBe(true);
     const workerFeatures = a.getLastServerInfoMessage()!.features!;
-    expect(workerFeatures).toMatchObject({
-      paseoToolsSetting: true,
-      browserToolsSetting: true,
-      appendSystemPromptSetting: true,
-    });
+    expect(workerFeatures.agentConfigApply).toBe(true);
     expect(workerFeatures.skillManagement).toBeUndefined();
     await expect(a.getDaemonConfig()).resolves.toMatchObject({
       config: {

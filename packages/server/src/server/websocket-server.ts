@@ -2361,9 +2361,6 @@ export class VoiceAssistantWebSocketServer {
                 networkTunnel: false,
                 providersSnapshot: true,
                 workerOrchestration: true,
-                paseoToolsSetting: true,
-                browserToolsSetting: true,
-                appendSystemPromptSetting: true,
                 entityMetadata: true,
               }
             : {}),

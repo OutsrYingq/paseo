@@ -3157,7 +3157,6 @@ export const ru: TranslationResources = {
         workerManaged:
           "Добавьте навык paseo-worker-orchestration в разделе Skills среды Agent Platform. Новые сеансы обнаруживают его при запуске. Список установленных навыков отображается в Agent Platform.",
       },
-      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "Инструкции",
         toolsTitle: "Инструменты агентов",

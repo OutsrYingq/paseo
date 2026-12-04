@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Alert, Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import type { AgentProvider } from "@getpaseo/protocol/agent-types";
+import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { CombinedModelSelector } from "@/components/combined-model-selector";
 import {
@@ -13,10 +14,12 @@ import {
 } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { FormTextInput } from "@/components/ui/form-field";
+import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { buildSelectableProviderSelectorProviders } from "@/provider-selection/provider-selection";
-import { useHostSetting, type SaveHostSetting } from "./host-setting";
+import { useHostFeature } from "@/runtime/host-features";
 import { settingsStyles } from "@/styles/settings";
 
 const METADATA_GENERATION_DOCS_URL = "https://paseo.sh/docs/metadata-generation";
@@ -28,7 +31,7 @@ function MetadataInstructionsSheet({
   onClose,
 }: {
   initialInstructions: string;
-  patchConfig: SaveHostSetting;
+  patchConfig: (patch: MutableDaemonConfigPatch) => Promise<unknown>;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -64,17 +67,19 @@ function MetadataInstructionsSheet({
     setIsSaving(true);
     setError(null);
     try {
-      await patchConfig(
-        { metadataGeneration: { instructions: normalizedDraft } },
-        (saved) => (saved.metadataGeneration.instructions ?? "") === normalizedDraft,
-      );
+      const updated = await patchConfig({
+        metadataGeneration: { instructions: normalizedDraft },
+      });
+      if (!updated) {
+        throw new Error(t("workspace.terminal.hostDisconnected"));
+      }
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsSaving(false);
     }
-  }, [normalizedDraft, onClose, patchConfig]);
+  }, [normalizedDraft, onClose, patchConfig, t]);
 
   return (
     <AdaptiveModalSheet
@@ -130,7 +135,7 @@ function MetadataInstructionsRow({
   patchConfig,
 }: {
   savedInstructions: string;
-  patchConfig: SaveHostSetting;
+  patchConfig: (patch: MutableDaemonConfigPatch) => Promise<unknown>;
 }) {
   const { t } = useTranslation();
   const [isEditing, setIsEditing] = useState(false);
@@ -163,12 +168,10 @@ function MetadataModelSelectionRows({
   serverId,
   configuredProviders,
   patchConfig,
-  blocked,
 }: {
   serverId: string;
   configuredProviders: Array<{ provider: string; model?: string; thinkingOptionId?: string }>;
-  patchConfig: SaveHostSetting;
-  blocked: string | undefined;
+  patchConfig: (patch: MutableDaemonConfigPatch) => Promise<unknown>;
 }) {
   const { t } = useTranslation();
   const snapshot = useProvidersSnapshot(serverId);
@@ -181,66 +184,53 @@ function MetadataModelSelectionRows({
     [configuredProvider?.provider, snapshot.entries],
   );
   const savedMode: SelectionMode = configuredProvider ? "preferred" : "automatic";
-  const [choosingModel, setChoosingModel] = useState(false);
+  const [draftMode, setDraftMode] = useState<SelectionMode | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const mode = choosingModel ? "preferred" : savedMode;
+  const mode = draftMode ?? savedMode;
+
+  useEffect(() => {
+    setDraftMode(null);
+  }, [configuredProvider?.model, configuredProvider?.provider]);
 
   const modeOptions = useMemo(
     () => [
-      {
-        value: "automatic" as const,
-        label: t("settings.metadataGeneration.automatic"),
-        disabled: isSaving || Boolean(blocked),
-      },
-      {
-        value: "preferred" as const,
-        label: t("settings.metadataGeneration.preferred"),
-        disabled: isSaving || Boolean(blocked),
-      },
+      { value: "automatic" as const, label: t("settings.metadataGeneration.automatic") },
+      { value: "preferred" as const, label: t("settings.metadataGeneration.preferred") },
     ],
-    [blocked, isSaving, t],
+    [t],
   );
 
   const saveProviders = useCallback(
-    async (providersPatch: typeof configuredProviders) => {
+    async (providersPatch: { provider: string; model?: string }[]) => {
       setIsSaving(true);
-      setError(null);
       try {
-        await patchConfig({ metadataGeneration: { providers: providersPatch } }, (saved) => {
-          const savedProviders = saved.metadataGeneration.providers;
-          return (
-            savedProviders.length === providersPatch.length &&
-            providersPatch.every(
-              (entry, index) =>
-                savedProviders[index].provider === entry.provider &&
-                savedProviders[index].model === entry.model &&
-                savedProviders[index].thinkingOptionId === entry.thinkingOptionId,
-            )
-          );
-        });
-        setChoosingModel(false);
-      } catch (failure) {
-        setError(failure instanceof Error ? failure.message : String(failure));
+        await patchConfig({ metadataGeneration: { providers: providersPatch } });
+      } catch (error) {
+        setDraftMode(null);
+        Alert.alert(
+          t("settings.metadataGeneration.saveError"),
+          error instanceof Error ? error.message : String(error),
+        );
       } finally {
         setIsSaving(false);
       }
     },
-    [patchConfig],
+    [patchConfig, t],
   );
 
   const handleModeChange = useCallback(
     (next: SelectionMode) => {
-      setChoosingModel(next === "preferred" && savedMode === "automatic");
+      setDraftMode(next);
       if (next === "automatic") {
         void saveProviders([]);
       }
     },
-    [saveProviders, savedMode],
+    [saveProviders],
   );
 
   const handleModelSelect = useCallback(
     (provider: AgentProvider, model: string) => {
+      setDraftMode("preferred");
       void saveProviders([
         { provider, ...(model ? { model } : {}) },
         ...configuredProviders.slice(1),
@@ -266,7 +256,6 @@ function MetadataModelSelectionRows({
             ? t("settings.metadataGeneration.automaticHint")
             : t("settings.metadataGeneration.preferredHint")
         }
-        error={error ?? blocked}
       >
         <SegmentedControl
           options={modeOptions}
@@ -290,7 +279,7 @@ function MetadataModelSelectionRows({
               onOpen={handleSelectorOpen}
               onRetryProvider={handleRetryProvider}
               isRetryingProvider={snapshot.isRefreshing}
-              disabled={isSaving || Boolean(blocked)}
+              disabled={isSaving}
               serverId={serverId}
               desktopPlacement="bottom-start"
             />
@@ -303,13 +292,21 @@ function MetadataModelSelectionRows({
 
 export function MetadataGenerationPage({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
-  const { config, blocked, save } = useHostSetting(serverId, "metadataGenerationSetting");
+  const { config, isLoading: isConfigLoading, patchConfig } = useDaemonConfig(serverId);
   // COMPAT(metadataGenerationInstructions): added in v0.18.0, remove gate after 2027-06-01.
-  const instructions = useHostSetting(serverId, "metadataGenerationInstructions");
+  const supportsInstructions = useHostFeature(serverId, "metadataGenerationInstructions");
   const docsLink = useMemo(
     () => ({ href: METADATA_GENERATION_DOCS_URL, label: t("settings.metadataGeneration.docs") }),
     [t],
   );
+
+  if (isConfigLoading || !config) {
+    return (
+      <View style={styles.loading}>
+        <LoadingSpinner size="large" color={styles.spinnerColor.color} />
+      </View>
+    );
+  }
 
   return (
     <SettingsSection
@@ -319,35 +316,32 @@ export function MetadataGenerationPage({ serverId }: { serverId: string }) {
       testID="metadata-generation-settings"
     >
       <SettingsCard>
-        {config ? (
-          <MetadataModelSelectionRows
-            key={serverId}
-            serverId={serverId}
-            configuredProviders={config.metadataGeneration.providers}
-            patchConfig={save}
-            blocked={blocked}
-          />
-        ) : (
-          <SettingsRow label={t("settings.metadataGeneration.selection")} hint={blocked} />
-        )}
-        {instructions.config && !instructions.blocked ? (
+        <MetadataModelSelectionRows
+          serverId={serverId}
+          configuredProviders={config.metadataGeneration.providers}
+          patchConfig={patchConfig}
+        />
+        {supportsInstructions ? (
           <MetadataInstructionsRow
-            key={`instructions:${serverId}`}
-            savedInstructions={instructions.config.metadataGeneration.instructions ?? ""}
-            patchConfig={instructions.save}
+            key={serverId}
+            savedInstructions={config.metadataGeneration.instructions ?? ""}
+            patchConfig={patchConfig}
           />
-        ) : (
-          <SettingsRow
-            label={t("settings.metadataGeneration.instructions")}
-            hint={instructions.blocked}
-          />
-        )}
+        ) : null}
       </SettingsCard>
     </SettingsSection>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
+  loading: {
+    alignItems: "center",
+    justifyContent: "center",
+    minHeight: 180,
+  },
+  spinnerColor: {
+    color: theme.colors.foregroundMuted,
+  },
   sheetSubtitle: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,

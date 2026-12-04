@@ -3114,7 +3114,6 @@ export const ko: TranslationResources = {
         workerManaged:
           "Agent Platform 환경의 Skills 패널에서 paseo-worker-orchestration 스킬을 주입하세요. 새 세션은 시작할 때 이 스킬을 발견합니다. 설치된 스킬은 Agent Platform에서 확인할 수 있습니다.",
       },
-      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "지침",
         toolsTitle: "에이전트 도구",

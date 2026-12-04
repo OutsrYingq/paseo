@@ -3150,7 +3150,6 @@ export const ptBR: TranslationResources = {
         workerManaged:
           "Injete a skill paseo-worker-orchestration no painel Skills do ambiente do Agent Platform. Novas sessões a descobrem ao iniciar. Consulte as skills instaladas no Agent Platform.",
       },
-      hostSettings: en.settings.host.hostSettings,
       tools: {
         instructionsTitle: "Instruções",
         toolsTitle: "Ferramentas de agentes",

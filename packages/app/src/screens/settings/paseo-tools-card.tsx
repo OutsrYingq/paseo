@@ -3,22 +3,30 @@ import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { SettingsRow } from "@/components/settings";
 import { Switch } from "@/components/ui/switch";
-import { HostConfigSwitch, useHostSetting } from "./host-setting";
+import { useDaemonConfig } from "@/hooks/use-daemon-config";
+import { useHostFeature } from "@/runtime/host-features";
+import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 
 /** The host's "give agents Paseo tools" row, bound to the host's config, for composing inside a SettingsCard. */
 export function HostPaseoToolsRow({ serverId }: { serverId: string }) {
-  const { t } = useTranslation();
+  const isConnected = useHostRuntimeIsConnected(serverId);
+  const { config, patchConfig } = useDaemonConfig(serverId);
+  const isWorker = useHostFeature(serverId, "workerOrchestration");
+
+  const handleValueChange = useCallback(
+    (next: boolean) => {
+      void patchConfig({ mcp: { injectIntoAgents: next } });
+    },
+    [patchConfig],
+  );
+
+  if (!isConnected) return null;
+  if (isWorker) return <WorkerToolsRows serverId={serverId} />;
+
   return (
-    <HostConfigSwitch
-      serverId={serverId}
-      setting="paseoToolsSetting"
-      label={t("settings.host.orchestration.enableTools.title")}
-      hint={t("settings.host.orchestration.enableTools.hint")}
-      workerHint={t("settings.host.hostSettings.workerPaseoHint")}
-      read={(config) => config.mcp.injectIntoAgents}
-      patch={(enabled) => ({ mcp: { injectIntoAgents: enabled } })}
-      accessibilityLabel={t("settings.host.orchestration.enableTools.accessibilityLabel")}
-      testID="host-page-paseo-tools"
+    <PaseoToolsRow
+      value={config?.mcp.injectIntoAgents !== false}
+      onValueChange={handleValueChange}
     />
   );
 }
@@ -26,9 +34,9 @@ export function HostPaseoToolsRow({ serverId }: { serverId: string }) {
 const workerToolIds = ["create_agent", "get_agent_result"] as const;
 const workerProviders = ["codex", "omp"] as const;
 
-export function WorkerToolsRows({ serverId }: { serverId: string }) {
+function WorkerToolsRows({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
-  const { config, blocked, supported, save } = useHostSetting(serverId, "workerOrchestration");
+  const { config, patchConfig } = useDaemonConfig(serverId);
   const mutation = useMutation({
     mutationFn: async ({
       provider,
@@ -46,15 +54,12 @@ export function WorkerToolsRows({ serverId }: { serverId: string }) {
       }
       if (enabled) disabledTools.delete(tool);
       else disabledTools.add(tool);
-      await save(
-        { providers: { [provider]: { paseoTools: { enabled: true, disabledTools: [...disabledTools] } } } },
-        (saved) => {
-          const policy = saved.providers[provider]?.paseoTools;
-          return policy?.enabled === true &&
-            [...disabledTools].every((id) => policy.disabledTools?.includes(id)) &&
-            (policy.disabledTools?.length ?? 0) === disabledTools.size;
+      const updated = await patchConfig({
+        providers: {
+          [provider]: { paseoTools: { enabled: true, disabledTools: [...disabledTools] } },
         },
-      );
+      });
+      if (!updated) throw new Error(t("workspace.terminal.hostDisconnected"));
     },
   });
   const { mutate } = mutation;
@@ -70,14 +75,10 @@ export function WorkerToolsRows({ serverId }: { serverId: string }) {
       ),
     [mutate],
   );
-  if (!supported) return null;
-  if (!config) {
-    return <SettingsRow label={t("settings.host.hostSettings.workerProviderPolicy")} hint={blocked} />;
-  }
   return (
     <>
       {workerProviders.flatMap((provider) => {
-        const settings = config.providers[provider];
+        const settings = config?.providers[provider];
         if (!settings) return [];
         const policy = settings.paseoTools;
         return workerToolIds.map((tool) => {
@@ -90,19 +91,19 @@ export function WorkerToolsRows({ serverId }: { serverId: string }) {
             <SettingsRow
               key={`${provider}:${tool}`}
               label={label}
-              hint={blocked ?? t("settings.host.tools.workerHint")}
+              hint={t("settings.host.tools.workerHint")}
               error={
                 mutation.isError &&
                 mutation.variables?.provider === provider &&
                 mutation.variables.tool === tool
-                  ? mutation.error.message
+                  ? t("settings.host.orchestration.enableTools.updateFailed")
                   : undefined
               }
             >
               <Switch
                 value={policy?.enabled !== false && !policy?.disabledTools?.includes(tool)}
                 onValueChange={onValueChange[`${provider}:${tool}`]}
-                disabled={Boolean(blocked) || mutation.isPending || settings.enabled === false}
+                disabled={mutation.isPending || settings.enabled === false}
                 accessibilityLabel={label}
               />
             </SettingsRow>
