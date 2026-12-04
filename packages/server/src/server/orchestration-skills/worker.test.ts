@@ -40,7 +40,11 @@ test("Worker skills require current Host authority and persist only a confirmed 
         const chunks: Buffer[] = [];
         for await (const chunk of request as AsyncIterable<Buffer>) chunks.push(chunk);
         const command = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (request.method !== "POST" || request.url !== "/v1/skills" || command.podUid !== podUid) {
+        if (
+          request.method !== "POST" ||
+          request.url !== "/v1/skills" ||
+          command.podUid !== podUid
+        ) {
           response.writeHead(400).end();
           return;
         }
@@ -49,16 +53,18 @@ test("Worker skills require current Host authority and persist only a confirmed 
             ? { removals: [skill] }
             : null;
         if (command.op === "save" && !confirmationRequired) installed = false;
-        response.end(JSON.stringify({
-          podUid: replyPod,
-          status: {
-            state: installed ? "up-to-date" : "not-installed",
-            ops: [],
-            available: [skill],
-            installed: installed ? [skill] : [],
-          },
-          ...(command.op === "save" ? { confirmationRequired } : {}),
-        }));
+        response.end(
+          JSON.stringify({
+            podUid: replyPod,
+            status: {
+              state: installed ? "up-to-date" : "not-installed",
+              ops: [],
+              available: [skill],
+              installed: installed ? [skill] : [],
+            },
+            ...(command.op === "save" ? { confirmationRequired } : {}),
+          }),
+        );
       })().catch(() => response.writeHead(500).end());
     });
     const listening = once(bridge, "listening");
@@ -92,10 +98,12 @@ test("Worker skills require current Host authority and persist only a confirmed 
     const other = createHost("beta", "different-pod");
     const skills = workerOrchestrationSkillsForHost(host);
     const owner = new WorkerAuthority(host, ["daemon.read", "daemon.manage"]);
-    await expect(workerAdmission.run(new WorkerAuthority(other, ["daemon.read"]), skills.getStatus))
-      .rejects.toMatchObject({ code: "unavailable" });
-    await expect(workerAdmission.run(new WorkerAuthority(host, ["daemon.read"]), skills.uninstall))
-      .rejects.toMatchObject({ code: "access_denied" });
+    await expect(
+      workerAdmission.run(new WorkerAuthority(other, ["daemon.read"]), skills.getStatus),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    await expect(
+      workerAdmission.run(new WorkerAuthority(host, ["daemon.read"]), skills.uninstall),
+    ).rejects.toMatchObject({ code: "access_denied" });
     expect(requests).toBe(0);
     const otherReader = new WorkerAuthority(other, ["daemon.read"]);
     const otherSkills = workerOrchestrationSkillsForHost(other);
@@ -132,7 +140,10 @@ test("Worker skills require current Host authority and persist only a confirmed 
     });
   } finally {
     for (const host of hosts) host.stopAccepting();
-    await Promise.allSettled([...hosts.map((host) => host.close()), ...cleanup.map((close) => close())]);
+    await Promise.allSettled([
+      ...hosts.map((host) => host.close()),
+      ...cleanup.map((close) => close()),
+    ]);
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);

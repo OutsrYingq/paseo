@@ -2840,42 +2840,46 @@ export class Session {
         workerAdmission.getStore()?.assertAllowed();
         await this.dispatchInboundMessage(msg, source);
       } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        const workerSkillsError = err instanceof WorkerSkillsError ? err : null;
-        if (!workerSkillsError) this.sessionLogger.error({ err }, "Error handling message");
-
-        const requestId =
-          "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
-        if (typeof requestId === "string") {
-          try {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: workerSkillsError?.message ?? `Request failed: ${err.message}`,
-                code: workerSkillsError?.code ?? "handler_error",
-              },
-            });
-          } catch (emitError) {
-            this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
-          }
-        }
-        if (workerSkillsError) return;
-
-        this.emit({
-          type: "activity_log",
-          payload: {
-            id: uuidv4(),
-            timestamp: new Date(),
-            type: "error",
-            content: `Error: ${err.message}`,
-          },
-        });
+        this.handleDispatchError(msg, error);
       }
     } finally {
       this.inflightRequests--;
     }
+  }
+
+  private handleDispatchError(msg: SessionInboundMessage, error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const workerSkillsError = err instanceof WorkerSkillsError ? err : null;
+    if (!workerSkillsError) this.sessionLogger.error({ err }, "Error handling message");
+
+    const requestId =
+      "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
+    if (requestId !== undefined) {
+      try {
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId,
+            requestType: msg.type,
+            error: workerSkillsError?.message ?? `Request failed: ${err.message}`,
+            code: workerSkillsError?.code ?? "handler_error",
+          },
+        });
+      } catch (emitError) {
+        this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
+      }
+    }
+    if (workerSkillsError) return;
+
+    this.emit({
+      type: "activity_log",
+      payload: {
+        id: uuidv4(),
+        timestamp: new Date(),
+        type: "error",
+        content: `Error: ${err.message}`,
+      },
+    });
   }
 
   public setPermissions(permissions: readonly DaemonPermission[]): void {

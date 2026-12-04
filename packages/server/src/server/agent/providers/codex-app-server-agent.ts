@@ -5098,7 +5098,9 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
       const authority =
-        this.workerTools && this.workerNativeToolsRegistered ? workerAdmission.getStore() : undefined;
+        this.workerTools && this.workerNativeToolsRegistered
+          ? workerAdmission.getStore()
+          : undefined;
       if (authority) {
         this.workerToolTurn = {
           authority,

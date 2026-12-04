@@ -1025,10 +1025,9 @@ export class OmpAgentSession implements AgentSession {
           streamingBehavior,
         });
         this.activePromptRequestId = ack.requestId ?? null;
-        const correlatedResult = ack.requestId
-          ? this.pendingPromptResults.get(ack.requestId)
-          : undefined;
+        let correlatedResult;
         if (ack.requestId) {
+          correlatedResult = this.pendingPromptResults.get(ack.requestId);
           this.pendingPromptResults.delete(ack.requestId);
         }
         this.activePromptAgentInvoked = correlatedResult?.agentInvoked ?? ack.agentInvoked ?? null;
@@ -1042,30 +1041,32 @@ export class OmpAgentSession implements AgentSession {
           return;
         }
       } catch (error) {
-        if (this.activeTurnId !== turnId) {
-          return;
-        }
-        this.usagePoller.stopTurn();
-        this.resetActiveTurn({ terminalizeWork: true });
-        if (isOmpRequestAbortError(error)) {
-          this.emit({
-            type: "turn_canceled",
-            provider: this.provider,
-            turnId,
-            reason: toDiagnosticErrorMessage(error),
-          });
-          return;
-        }
-        this.emit({
-          type: "turn_failed",
-          provider: this.provider,
-          turnId,
-          error: toDiagnosticErrorMessage(error),
-        });
+        this.handlePromptFailure(turnId, error);
       }
     })();
 
     return { turnId };
+  }
+
+  private handlePromptFailure(turnId: string, error: unknown): void {
+    if (this.activeTurnId !== turnId) return;
+    this.usagePoller.stopTurn();
+    this.resetActiveTurn({ terminalizeWork: true });
+    if (isOmpRequestAbortError(error)) {
+      this.emit({
+        type: "turn_canceled",
+        provider: this.provider,
+        turnId,
+        reason: toDiagnosticErrorMessage(error),
+      });
+      return;
+    }
+    this.emit({
+      type: "turn_failed",
+      provider: this.provider,
+      turnId,
+      error: toDiagnosticErrorMessage(error),
+    });
   }
 
   async steerActiveTurn(

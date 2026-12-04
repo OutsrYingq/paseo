@@ -644,7 +644,9 @@ export async function createPaseoDaemon(
       },
     },
   });
-  const orchestrationSkills = logicalHosts ? undefined : createOrchestrationSkills(daemonConfigStore);
+  const orchestrationSkills = logicalHosts
+    ? undefined
+    : createOrchestrationSkills(daemonConfigStore);
   if (orchestrationSkills) {
     void orchestrationSkills.autoUpdate().catch((error) => {
       logger.error({ err: error }, "Failed to maintain orchestration skills at startup");

@@ -422,7 +422,9 @@ test("dispatches a same-workspace child and reads its result through Worker Code
     parentApp.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
     if (dispatch.disposition !== "turn_started") throw new Error("Parent prompt did not start");
     await dispatch.started;
-    expect(parentApp.requests().find(({ method }) => method === "thread/start")?.params).toMatchObject({
+    expect(
+      parentApp.requests().find(({ method }) => method === "thread/start")?.params,
+    ).toMatchObject({
       developerInstructions: "Worker Host instructions",
       dynamicTools: expect.arrayContaining([
         expect.objectContaining({ name: "browser_list_tabs" }),
