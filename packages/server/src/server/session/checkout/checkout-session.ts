@@ -128,7 +128,9 @@ export interface CheckoutSessionOptions {
   workerWorkspaceGit?: Pick<
     WorkspaceGitService,
     "getSnapshot" | "validateBranchRef" | "suggestBranchesForCwd"
-  >;
+  > & {
+    listExistingWorktrees(cwd: string): Promise<Awaited<ReturnType<typeof listGitWorktrees>>>;
+  };
   github: ForgeService;
   checkoutDiffManager: CheckoutDiffSubscriber;
   gitMetadataGenerator: GitMetadataGenerator;
@@ -304,7 +306,9 @@ export class CheckoutSession {
     const { cwd, requestId } = msg;
 
     try {
-      const worktrees = await listGitWorktrees({ cwd: expandTilde(cwd) });
+      const worktrees = this.workerWorkspaceGit
+        ? await this.workerWorkspaceGit.listExistingWorktrees(cwd)
+        : await listGitWorktrees({ cwd: expandTilde(cwd) });
       this.host.emit({
         type: "checkout.worktrees.list.response",
         payload: { cwd, worktrees, error: null, requestId },

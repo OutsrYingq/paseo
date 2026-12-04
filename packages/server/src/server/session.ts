@@ -565,6 +565,8 @@ const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>>
   "workspace.recovery.restore.request": true,
   "workspace.create.request": true,
   checkout_status_request: true,
+  "checkout.worktrees.list.request": true,
+  "workspace.base_branch.set.request": true,
   validate_branch_request: true,
   branch_suggestions_request: true,
   "checkout.refresh.request": true,
@@ -1574,6 +1576,7 @@ export class Session {
 
   private createWorkspaceRecovery(): WorkspaceRecoveryService {
     const workerOrganization = this.logicalHost?.workspaceOrganization;
+    const workerGit = this.logicalHost?.workspaceGit;
     return createWorkspaceRecoveryService({
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
@@ -1588,6 +1591,9 @@ export class Session {
         workerOrganization
           ? this.projectDirectories.isDirectory(path)
           : this.filesystem.isDirectory(path),
+      validateWorktree: workerGit
+        ? (workspace) => workerGit.isRegisteredCheckoutPresent(workspace)
+        : undefined,
       unarchiveWorkspace: async (workspace) => {
         if (workerOrganization) {
           await workerOrganization.restore(workspace);
@@ -4946,13 +4952,19 @@ export class Session {
     msg: WorkspaceBaseBranchSetRequest,
   ): Promise<void> {
     try {
-      this.workspaceBaseBranch ??= createWorkspaceBaseBranchService({
-        paseoHome: this.paseoHome,
-        worktreesRoot: this.worktreesRoot,
-        workspaceRegistry: this.workspaceRegistry,
-        workspaceGitService: this.workspaceGitService,
-      });
-      const baseRef = await this.workspaceBaseBranch.setBaseBranch(msg);
+      const workerGit = this.workerWorkspaceGit;
+      let baseRef: string;
+      if (workerGit) {
+        baseRef = await workerGit.setBaseBranch(msg);
+      } else {
+        this.workspaceBaseBranch ??= createWorkspaceBaseBranchService({
+          paseoHome: this.paseoHome,
+          worktreesRoot: this.worktreesRoot,
+          workspaceRegistry: this.workspaceRegistry,
+          workspaceGitService: this.workspaceGitService,
+        });
+        baseRef = await this.workspaceBaseBranch.setBaseBranch(msg);
+      }
       this.emit({
         type: "workspace.base_branch.set.response",
         payload: {
@@ -8419,6 +8431,7 @@ export class Session {
     }
 
     const cwd = this.projectDirectories.resolvePath(request.source.path);
+    const projectId = request.source.projectId;
     const explicitTitle = request.title?.trim() || null;
     const promptTitle = resolveFirstAgentPromptTitle(request.firstAgentContext);
     const backgroundIntent = await this.workspaceBackgroundIntent(
@@ -8430,14 +8443,19 @@ export class Session {
       if (!directoryExists) {
         throw new SessionRequestError("directory_not_found", `Directory not found: ${cwd}`);
       }
+      const workerCheckout = await this.logicalHost?.workspaceGit?.resolveDirectoryAttachment(
+        cwd,
+        projectId,
+      );
       return this.workspaceProvisioning.createWorkspaceForDirectory(
         cwd,
         explicitTitle ?? promptTitle,
-        request.source.projectId,
+        projectId,
         {
           expectsInitialAgent: Boolean(request.firstAgentContext),
           workspaceId,
           metadata: request.metadata,
+          workerCheckout,
           ...backgroundIntent,
         },
       );

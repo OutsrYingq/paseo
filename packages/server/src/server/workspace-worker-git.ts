@@ -1,5 +1,9 @@
 import { posix } from "node:path";
-import type { SessionInboundMessage } from "@getpaseo/protocol/messages";
+import type {
+  CheckoutWorktree,
+  ProjectCheckoutLitePayload,
+  SessionInboundMessage,
+} from "@getpaseo/protocol/messages";
 import { validateBranchSlug } from "@getpaseo/protocol/branch-slug";
 import {
   PaseoConfigSchema,
@@ -11,6 +15,7 @@ import type { LogicalHost } from "./logical-hosts.js";
 import { workerAdmission } from "./paseo-admission.js";
 import type { CreateWorktreeWorkspaceInput } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import {
+  probeWorkerWorkspaceWorktrees,
   readWorkerCheckoutConfig,
   requestWorkerWorkspaceGit,
   WorkerWorkspaceGitUnavailableError,
@@ -28,6 +33,19 @@ type WorktreeSource = Extract<
   { kind: "worktree" }
 >;
 
+const MANAGED_WORKTREES_ROOT = "/workspace/.paseo-worktrees";
+const ExistingWorktrees = z
+  .array(
+    z.object({
+      path: z.string(),
+      branchName: z.string().nullable(),
+      head: z.string().nullable(),
+      createdAt: z.iso.datetime(),
+      containsCwd: z.boolean(),
+    }),
+  )
+  .max(512)
+  .default([]);
 const Result = z.object({
   isGit: z.boolean(),
   repoRoot: z.string().nullable().default(null),
@@ -47,6 +65,7 @@ const Result = z.object({
     .array(z.object({ ref: z.string(), committerDate: z.int() }))
     .max(512)
     .default([]),
+  worktrees: ExistingWorktrees,
 });
 
 function upstreamState(result: z.output<typeof Result>): "tracked" | "unknown" | "none" {
@@ -65,6 +84,30 @@ function workerPath(value: string): string {
   return cwd;
 }
 
+function attachedCheckout(
+  cwd: string,
+  result: z.output<typeof Result>,
+): ProjectCheckoutLitePayload {
+  if (
+    !result.isGit ||
+    result.cwd !== cwd ||
+    result.worktreeRoot !== cwd ||
+    !result.repoRoot ||
+    result.repoRoot === cwd
+  ) {
+    throw new Error("Worker checkout is not a linked worktree of the registered project");
+  }
+  return {
+    cwd,
+    isGit: true,
+    worktreeRoot: cwd,
+    mainRepoRoot: result.repoRoot,
+    currentBranch: result.branch ?? null,
+    remoteUrl: null,
+    isPaseoOwnedWorktree: false,
+  };
+}
+
 type Placement = Pick<
   CreateWorktreeWorkspaceInput,
   "sourceCwd" | "cwd" | "repoRoot" | "worktreeRoot" | "branch" | "baseBranch"
@@ -75,7 +118,149 @@ export class WorkerWorkspaceGit implements Pick<
   WorkspaceGitService,
   "getSnapshot" | "suggestBranchesForCwd" | "validateBranchRef"
 > {
+  existingWorktreesAvailable = false;
+  private existingWorktreesProbe?: Promise<void>;
+
   constructor(private readonly host: LogicalHost) {}
+
+  probeExistingWorktrees(): Promise<void> {
+    if (this.existingWorktreesAvailable) return Promise.resolve();
+    return (this.existingWorktreesProbe ??= this.probeExistingWorktreesForTarget().finally(() => {
+      this.existingWorktreesProbe = undefined;
+    }));
+  }
+
+  private async probeExistingWorktreesForTarget(): Promise<void> {
+    const runtime = this.host.getWorkerRuntime();
+    const authority = workerAdmission.getStore();
+    if (!runtime || authority?.host !== this.host) return;
+    try {
+      const target = await runtime.resolveTarget();
+      this.existingWorktreesAvailable = await probeWorkerWorkspaceWorktrees(
+        target,
+        AbortSignal.any([authority.signal, AbortSignal.timeout(2_000)]),
+      );
+    } catch {
+      this.existingWorktreesAvailable = false;
+    }
+  }
+
+  private findManagedOwner(
+    projectId: string,
+    cwd: string,
+    records: readonly PersistedWorkspaceRecord[],
+  ): PersistedWorkspaceRecord | undefined {
+    return records.find(
+      (record) =>
+        record.projectId === projectId &&
+        record.isPaseoOwnedWorktree &&
+        record.worktreeRoot &&
+        within(`${MANAGED_WORKTREES_ROOT}/${record.workspaceId}`, record.worktreeRoot) &&
+        within(record.worktreeRoot, cwd),
+    );
+  }
+
+  private async bridgeWorkspace(
+    project: PersistedProjectRecord,
+    cwd: string,
+    workspace?: PersistedWorkspaceRecord,
+  ): Promise<PersistedWorkspaceRecord | undefined> {
+    if (!within(MANAGED_WORKTREES_ROOT, cwd)) return workspace;
+    const owner = this.findManagedOwner(
+      project.projectId,
+      cwd,
+      await this.host.workspaces.listAll(),
+    );
+    if (!owner) throw new Error("Worker managed checkout is not registered to this project");
+    return owner;
+  }
+
+  private async loadPlacementRecords(project: PersistedProjectRecord) {
+    const [projects, records] = await Promise.all([
+      this.host.projects.list(),
+      this.host.workspaces.listAll(),
+    ]);
+    return {
+      records,
+      belongsToAnotherProject: (cwd: string) =>
+        projects.some(
+          (other) =>
+            other.projectId !== project.projectId &&
+            !other.archivedAt &&
+            within(other.rootPath, cwd) &&
+            (other.rootPath === cwd || !within(other.rootPath, project.rootPath)),
+        ) ||
+        records.some(
+          (record) =>
+            record.projectId !== project.projectId &&
+            within(cwd, record.worktreeRoot ?? record.cwd),
+        ),
+    };
+  }
+
+  async listExistingWorktrees(raw: string): Promise<CheckoutWorktree[]> {
+    if (!this.existingWorktreesAvailable) throw new WorkerWorkspaceGitUnavailableError();
+    const cwd = workerPath(raw);
+    const project = await this.resolveProject({ cwd });
+    const { worktrees } = await this.call(project, { operation: "worktrees", cwd });
+    const { records, belongsToAnotherProject } = await this.loadPlacementRecords(project);
+    return worktrees.filter(
+      ({ path }) =>
+        workerPath(path) === path &&
+        !belongsToAnotherProject(path) &&
+        (!within(MANAGED_WORKTREES_ROOT, path) ||
+          this.findManagedOwner(project.projectId, path, records)?.worktreeRoot === path),
+    );
+  }
+
+  async resolveDirectoryAttachment(
+    raw: string,
+    projectId?: string,
+  ): Promise<ProjectCheckoutLitePayload | null> {
+    const cwd = workerPath(raw);
+    const managed = within(MANAGED_WORKTREES_ROOT, cwd);
+    if (!projectId) {
+      if (managed) throw new Error("A registered project is required");
+      return null;
+    }
+    const project = await this.resolveProject({ projectId });
+    const insideProject = !managed && within(project.rootPath, cwd);
+    if (!this.existingWorktreesAvailable) {
+      if (insideProject) return null;
+      throw new WorkerWorkspaceGitUnavailableError();
+    }
+    if (insideProject && project.kind !== "git") return null;
+    const { records, belongsToAnotherProject } = await this.loadPlacementRecords(project);
+    if (belongsToAnotherProject(cwd)) throw new Error("Worker checkout belongs to another project");
+    const owner = managed ? this.findManagedOwner(projectId, cwd, records) : undefined;
+    if (managed && owner?.worktreeRoot !== cwd) {
+      throw new Error("Worker managed checkout is not registered to this project");
+    }
+    const result = await this.call(project, {
+      operation: "attach",
+      cwd,
+      workspaceId: owner?.workspaceId,
+    });
+    if (!result.isGit && insideProject) return null;
+    return attachedCheckout(cwd, result);
+  }
+
+  async isRegisteredCheckoutPresent(workspace: PersistedWorkspaceRecord): Promise<boolean> {
+    if (workspace.isPaseoOwnedWorktree) {
+      const project = await this.resolveProject({ projectId: workspace.projectId });
+      const snapshot = await this.readSnapshot(project, workspace.cwd, workspace);
+      return (
+        snapshot.git.isGit &&
+        snapshot.git.repoRoot === workspace.worktreeRoot &&
+        snapshot.git.mainRepoRoot === workspace.mainRepoRoot
+      );
+    }
+    const checkout = await this.resolveDirectoryAttachment(workspace.cwd, workspace.projectId);
+    return (
+      checkout?.worktreeRoot === workspace.worktreeRoot &&
+      checkout?.mainRepoRoot === workspace.mainRepoRoot
+    );
+  }
 
   async resolveProject(source: {
     projectId?: string;
@@ -97,7 +282,11 @@ export class WorkerWorkspaceGit implements Pick<
 
   private async readLocation(raw: string) {
     const cwd = workerPath(raw);
-    const workspace = (await this.host.workspaces.listActive()).find((entry) => entry.cwd === cwd);
+    const records = (await this.host.workspaces.listActive()).filter((entry) => entry.cwd === cwd);
+    const workspace = records.find((record) => record.isPaseoOwnedWorktree) ?? records[0];
+    if (workspace && records.some((record) => record.projectId !== workspace.projectId)) {
+      throw new Error("Worker checkout placement is ambiguous");
+    }
     const project = await this.resolveProject(
       workspace ? { projectId: workspace.projectId } : { cwd },
     );
@@ -107,7 +296,14 @@ export class WorkerWorkspaceGit implements Pick<
   private async call(
     project: PersistedProjectRecord,
     request: {
-      operation: "snapshot" | "branches" | "validate-branch" | "create" | "rename-first-agent";
+      operation:
+        | "snapshot"
+        | "branches"
+        | "validate-branch"
+        | "create"
+        | "rename-first-agent"
+        | "worktrees"
+        | "attach";
       cwd: string;
       workspaceId?: string;
       slug?: string;
@@ -209,16 +405,62 @@ export class WorkerWorkspaceGit implements Pick<
     return result.branch ?? null;
   }
 
+  async setBaseBranch(input: { workspaceId: string; baseRef: string }): Promise<string> {
+    const organization = this.host.workspaceOrganization;
+    if (!organization || !this.existingWorktreesAvailable) {
+      throw new WorkerWorkspaceGitUnavailableError();
+    }
+    return organization.withProjectRecords(async () => {
+      const workspace = await this.host.workspaces.get(input.workspaceId);
+      if (!workspace?.isPaseoOwnedWorktree || workspace.archivedAt || !workspace.worktreeRoot) {
+        throw new Error("Workspace is not an active Paseo worktree");
+      }
+      const project = await this.resolveProject({ projectId: workspace.projectId });
+      const result = await this.call(project, {
+        operation: "validate-branch",
+        cwd: workspace.cwd,
+        workspaceId: workspace.workspaceId,
+        ref: input.baseRef.trim(),
+      });
+      const baseRef = result.branch;
+      if (
+        !result.isGit ||
+        result.worktreeRoot !== workspace.worktreeRoot ||
+        result.repoRoot !== workspace.mainRepoRoot
+      ) {
+        throw new Error("Worker worktree placement changed");
+      }
+      if (!baseRef) throw new Error("Base branch does not exist on this Worker");
+      const updated = await this.host.workspaces.update(workspace.workspaceId, (current) => {
+        this.host.signal.throwIfAborted();
+        if (
+          current.archivedAt ||
+          !current.isPaseoOwnedWorktree ||
+          current.projectId !== workspace.projectId ||
+          current.cwd !== workspace.cwd ||
+          current.worktreeRoot !== workspace.worktreeRoot ||
+          current.mainRepoRoot !== workspace.mainRepoRoot
+        ) {
+          throw new Error("Worker worktree placement changed");
+        }
+        return { ...current, baseBranch: baseRef, updatedAt: new Date().toISOString() };
+      });
+      if (!updated) throw new Error("Workspace is unavailable");
+      return baseRef;
+    });
+  }
+
   private async readSnapshot(
     project: PersistedProjectRecord,
     cwd: string,
     workspace?: PersistedWorkspaceRecord,
   ) {
+    const placement = await this.bridgeWorkspace(project, cwd, workspace);
     const result = await this.call(project, {
       operation: "snapshot",
       cwd,
-      workspaceId: workspace?.workspaceId,
-      base: workspace?.baseBranch ?? undefined,
+      workspaceId: placement?.workspaceId,
+      base: placement?.baseBranch ?? undefined,
     });
     return {
       cwd,
@@ -322,12 +564,25 @@ export class WorkerWorkspaceGit implements Pick<
     const result = await this.call(project, {
       operation: "branches",
       cwd,
-      workspaceId: workspace?.workspaceId,
+      workspaceId: (await this.bridgeWorkspace(project, cwd, workspace))?.workspaceId,
     });
     return result.branches;
   }
 
   async suggestBranchesForCwd(cwd: string, options?: WorkspaceGitBranchSuggestionsOptions) {
+    if (options?.refMode === "exact") {
+      const query = options.query?.trim().toLowerCase() ?? "";
+      const limit = Math.min(Math.max(1, options.limit ?? 50), 200);
+      return (await this.listRefs(cwd))
+        .filter(({ ref }) => !ref.endsWith("/HEAD") && ref.toLowerCase().includes(query))
+        .slice(0, limit)
+        .map(({ ref, committerDate }) => ({
+          name: ref,
+          hasLocal: ref.startsWith("refs/heads/"),
+          hasRemote: ref.startsWith("refs/remotes/"),
+          committerDate,
+        }));
+    }
     const query = options?.query?.toLowerCase() ?? "";
     const limit = Math.min(Math.max(1, options?.limit ?? 20), 100);
     const details = new Map<
@@ -361,7 +616,7 @@ export class WorkerWorkspaceGit implements Pick<
     const { branch: ref } = await this.call(project, {
       operation: "validate-branch",
       cwd: location,
-      workspaceId: workspace?.workspaceId,
+      workspaceId: (await this.bridgeWorkspace(project, location, workspace))?.workspaceId,
       ref: branch.trim(),
     });
     if (ref?.startsWith("refs/heads/")) {

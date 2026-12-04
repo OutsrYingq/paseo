@@ -1962,16 +1962,7 @@ export class VoiceAssistantWebSocketServer {
     const clientId = message.clientId.trim();
     const pluginId = this.pluginSocketIds.get(ws);
     if (!this.validateHelloClientId(ws, pending, clientId, pluginId)) return;
-    if (this.pendingConnections.get(ws) !== pending) return;
-    if (pending.logicalHost?.signal.aborted) {
-      this.clearPendingConnection(ws);
-      ws.close(1012, "Worker generation was retired");
-      return;
-    }
 
-    const releaseWorkerHost = pending.releaseWorkerHost;
-    pending.releaseWorkerHost = undefined;
-    this.clearPendingConnection(ws);
     let admitted = pending.admission;
     if (!admitted) throw new Error("Admitted hello has no session admission");
     if (message.sessionPermissions)
@@ -1982,6 +1973,16 @@ export class VoiceAssistantWebSocketServer {
         ),
       };
     pending.admission = admitted;
+    await this.probeWorkerWorkspaceFeatures(pending.logicalHost, admitted);
+    if (this.pendingConnections.get(ws) !== pending) return;
+    if (pending.logicalHost?.signal.aborted) {
+      this.clearPendingConnection(ws);
+      ws.close(1012, "Worker generation was retired");
+      return;
+    }
+    const releaseWorkerHost = pending.releaseWorkerHost;
+    pending.releaseWorkerHost = undefined;
+    this.clearPendingConnection(ws);
     pending.identity.clientId = clientId;
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
@@ -2004,6 +2005,16 @@ export class VoiceAssistantWebSocketServer {
       sessionKey,
       releaseWorkerHost,
     });
+  }
+
+  private async probeWorkerWorkspaceFeatures(
+    host: LogicalHost | undefined,
+    admission: SessionAdmission,
+  ): Promise<void> {
+    if (!host?.workspaceGit) return;
+    await workerAdmission.run(new WorkerAuthority(host, admission.permissions), () =>
+      host.workspaceGit?.probeExistingWorktrees(),
+    );
   }
 
   private finishNewHello(params: {
@@ -2370,6 +2381,9 @@ export class VoiceAssistantWebSocketServer {
           browserHosting: false,
           ...(logicalHost.getWorkerRuntime() ? { workerBrowserHosting: true } : {}),
           ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
+          ...(logicalHost.workspaceGit?.existingWorktreesAvailable
+            ? { checkoutWorktreeList: true, workspaceBaseBranch: true, worktreeRefActions: true }
+            : {}),
           explicitEventSubscriptions: true,
           stableProjectIdentity: true,
           workspaceSortTimes: true,

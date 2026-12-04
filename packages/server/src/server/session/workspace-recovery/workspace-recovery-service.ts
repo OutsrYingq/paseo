@@ -77,6 +77,7 @@ export function createWorkspaceRecoveryService(deps: {
   getProject: (projectId: string) => Promise<PersistedProjectRecord | null>;
   isDirectory: (path: string) => Promise<boolean>;
   workerDirectories?: boolean;
+  validateWorktree?: (workspace: PersistedWorkspaceRecord) => Promise<boolean>;
   unarchiveWorkspace: (workspace: PersistedWorkspaceRecord) => Promise<void>;
   waitForDeferredPublication?: (workspaceId: string) => Promise<boolean>;
   isCheckoutUntrusted?: (checkoutPath: string) => Promise<boolean>;
@@ -117,7 +118,12 @@ export function createWorkspaceRecoveryService(deps: {
       };
     }
 
-    if (await deps.isDirectory(workspace.cwd)) {
+    if (
+      (await deps.isDirectory(workspace.cwd)) &&
+      (workspace.kind !== "worktree" ||
+        !deps.validateWorktree ||
+        (await deps.validateWorktree(workspace)))
+    ) {
       return createRecoveryPlan({ action: "unarchive", workspace });
     }
 

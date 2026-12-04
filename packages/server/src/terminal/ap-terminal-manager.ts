@@ -3,6 +3,11 @@ import { posix } from "node:path";
 import type { WorkerBridgeTarget } from "../server/logical-host-config.js";
 import { loadWorkerBridgeTlsOptions } from "../server/worker-bridge-tls.js";
 import {
+  AP_CODEX_ACTIVITY,
+  createApCodexActivity,
+  readApCodexActivityStreamKey,
+} from "./ap-codex-activity.js";
+import {
   authenticateTerminalWorkerSocket,
   type TerminalWorkerConnection,
 } from "./terminal-worker-client.js";
@@ -19,11 +24,14 @@ import {
 const UPGRADE = "paseo-terminal-v1";
 const ISOLATED_LAUNCH = "isolated-argv-v1";
 const LAUNCH_FLAG = `--${ISOLATED_LAUNCH}`;
+const CODEX_ACTIVITY_FLAG = `--${AP_CODEX_ACTIVITY}`;
+const CODEX_PROGRAM = "/opt/agents/codex/node_modules/.bin/codex";
 const WORKER_SHELL = "/usr/local/bin/worker-terminal-shell";
 
 function workerShellArgs(
   cwd: string,
   { command, args, env }: Parameters<DaemonTerminalManager["createTerminal"]>[0],
+  flag = LAUNCH_FLAG,
 ): string[] {
   if (command === undefined && args?.length) {
     throw new Error("Worker terminal arguments require a profile command");
@@ -43,16 +51,28 @@ function workerShellArgs(
       throw new Error("Invalid or oversized isolated Worker terminal launch");
     }
   }
-  return [cwd, LAUNCH_FLAG, ...payload];
+  return [cwd, flag, ...payload];
 }
 
-function restrictLegacyProfileLaunch(
+function restrictProfileLaunch(
   connection: TerminalWorkerConnection,
+  supportsLaunch: boolean,
+  activityKey: string | null,
 ): TerminalWorkerConnection {
   const send = connection.send.bind(connection);
   connection.send = (message, callback) => {
-    if (message.type === "createTerminal" && message.options.args?.[1] === LAUNCH_FLAG) {
-      callback(new Error("This Worker does not support terminal profiles"));
+    const mode = message.type === "createTerminal" ? message.options.args?.[1] : undefined;
+    if (
+      (mode === LAUNCH_FLAG && !supportsLaunch) ||
+      (mode === CODEX_ACTIVITY_FLAG && !activityKey)
+    ) {
+      callback(
+        new Error(
+          mode === CODEX_ACTIVITY_FLAG
+            ? "This Worker tunnel does not support isolated Codex terminal activity"
+            : "This Worker does not support terminal profiles",
+        ),
+      );
       return false;
     }
     return send(message, callback);
@@ -60,17 +80,25 @@ function restrictLegacyProfileLaunch(
   return connection;
 }
 
+export interface ApTerminalManager extends DaemonTerminalManager {
+  applyCodexActivity(selection: boolean): Promise<void>;
+  suspendCodexActivity(): void;
+}
+
 export function createApTerminalManager(input: {
   url: string;
   workerId: string;
   target: WorkerBridgeTarget;
   signal: AbortSignal;
-}): DaemonTerminalManager {
+  codexActivitySelection?: () => Promise<boolean>;
+}): ApTerminalManager {
   const { url, workerId, target, signal } = input;
   let active = false;
   let creations = 0;
   let releasing: Promise<void> | undefined;
   let closing = false;
+  const activity = createApCodexActivity(input);
+  const activityKeys = new WeakMap<TerminalWorkerConnection, string>();
 
   async function open(method: "GET" | "DELETE", start = false) {
     const deadline = AbortSignal.timeout(12_000);
@@ -104,17 +132,24 @@ export function createApTerminalManager(input: {
       });
       req.once("upgrade", (response, socket, head) => {
         const secret = response.headers["x-ap-terminal-secret"];
-        if (response.headers.upgrade !== UPGRADE || typeof secret !== "string" || head.length) {
+        if (
+          response.statusCode !== 101 ||
+          response.headers.upgrade !== UPGRADE ||
+          typeof secret !== "string" ||
+          head.length
+        ) {
           socket.destroy();
           reject(new Error("Invalid Worker terminal upgrade"));
           return;
         }
         // Recheck on each connection. A queued create may be sent after recovery.
         const supportsLaunch = response.headers["x-ap-terminal-launch"] === ISOLATED_LAUNCH;
+        const activityKey = readApCodexActivityStreamKey(response.headers);
         void authenticateTerminalWorkerSocket(socket, secret, url)
-          .then((connection) =>
-            supportsLaunch ? connection : restrictLegacyProfileLaunch(connection),
-          )
+          .then((connection) => {
+            if (activityKey) activityKeys.set(connection, activityKey);
+            return restrictProfileLaunch(connection, supportsLaunch, activityKey);
+          })
           .then(resolve, reject);
       });
       req.end();
@@ -148,7 +183,7 @@ export function createApTerminalManager(input: {
         retire = resolve;
       });
       let recovery: Promise<TerminalWorkerConnection | null> | undefined;
-      const manager = createWorkerTerminalManager({
+      const manager: DaemonTerminalManager = createWorkerTerminalManager({
         worker,
         resolveCreateEnvironment: () => ({
           baseEnv: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
@@ -159,6 +194,10 @@ export function createApTerminalManager(input: {
             if (retired || closing || signal.aborted) return null;
             try {
               const connection = await connect(false);
+              if (connection && (retired || closing || signal.aborted)) {
+                connection.disconnect();
+                return null;
+              }
               if (!connection) retireWorker();
               return connection;
             } catch {
@@ -167,6 +206,10 @@ export function createApTerminalManager(input: {
             }
           })();
           return recovery;
+        },
+        onWorkerReattached: (connection) => {
+          if (retired || closing || signal.aborted) return;
+          activity.bind(connection, activityKeys.get(connection) ?? null, manager);
         },
       });
       function retireWorker() {
@@ -198,6 +241,7 @@ export function createApTerminalManager(input: {
       };
       try {
         await manager.adoptTerminals();
+        activity.bind(worker, activityKeys.get(worker) ?? null, manager);
       } catch (error) {
         retireWorker();
         await manager.detach();
@@ -220,12 +264,23 @@ export function createApTerminalManager(input: {
   });
   return {
     ...pool,
+    applyCodexActivity: activity.apply,
+    suspendCodexActivity: activity.suspend,
     async createTerminal(options) {
       const cwd = posix.normalize(options.cwd);
       if (cwd !== "/workspace" && !cwd.startsWith("/workspace/")) {
         throw new Error("Worker terminal directory is outside /workspace");
       }
-      const args = workerShellArgs(cwd, options);
+      const codex = options.command === "codex" || options.command === CODEX_PROGRAM;
+      const withActivity = codex && (await input.codexActivitySelection?.()) === true;
+      if (withActivity && !activity.enabled) {
+        throw new Error("Isolated Codex terminal hooks are not applied to the current Worker Pod");
+      }
+      const args = workerShellArgs(
+        cwd,
+        withActivity ? { ...options, command: CODEX_PROGRAM } : options,
+        withActivity ? CODEX_ACTIVITY_FLAG : LAUNCH_FLAG,
+      );
       const { workspaceId, name, rows, cols, defaultColors } = options;
       return pool.createTerminal({
         cwd,
@@ -240,6 +295,7 @@ export function createApTerminalManager(input: {
     },
     async closeTerminals() {
       closing = true;
+      activity.close();
       await pool.closeTerminals();
     },
   };

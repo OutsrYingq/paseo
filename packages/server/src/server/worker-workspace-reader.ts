@@ -116,6 +116,20 @@ export function createWorkerWorkspaceDirectory(
   );
 }
 
+export function probeWorkerWorkspaceWorktrees(
+  target: WorkerBridgeTarget,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const body = JSON.stringify({ podUid: target.podUid, operation: "worktrees-capability" });
+  return requestWorkerWorkspace(
+    target,
+    "/v1/workspace/git",
+    { method: "POST", cwd: "/workspace", signal, body },
+    (response) =>
+      response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1",
+  );
+}
+
 export function requestWorkerWorkspaceGit(
   target: WorkerBridgeTarget,
   input: { operation: string; cwd: string; project: string },
