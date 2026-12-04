@@ -17,6 +17,48 @@ import {
 } from "./worker-terminal-manager.js";
 
 const UPGRADE = "paseo-terminal-v1";
+const ISOLATED_LAUNCH = "isolated-argv-v1";
+const LAUNCH_FLAG = `--${ISOLATED_LAUNCH}`;
+const WORKER_SHELL = "/usr/local/bin/worker-terminal-shell";
+
+function workerShellArgs(
+  cwd: string,
+  { command, args, env }: Parameters<DaemonTerminalManager["createTerminal"]>[0],
+): string[] {
+  if (command === undefined && args?.length) {
+    throw new Error("Worker terminal arguments require a profile command");
+  }
+  const argv = command === undefined ? [] : [command, ...(args ?? [])];
+  const entries = Object.entries(env ?? {});
+  if (argv.length === 0 && entries.length === 0) return [cwd];
+  if (argv.length > 64 || entries.length > 32 || command === "" || command?.startsWith("-")) {
+    throw new Error("Invalid isolated Worker terminal launch");
+  }
+  const payload = entries.map(([name, value]) => `${name}=${value}`);
+  payload.push("--", ...argv);
+  let bytes = 0;
+  for (const value of payload) {
+    bytes += Buffer.byteLength(value) + 1;
+    if (bytes > 32 * 1024 || value.includes("\0")) {
+      throw new Error("Invalid or oversized isolated Worker terminal launch");
+    }
+  }
+  return [cwd, LAUNCH_FLAG, ...payload];
+}
+
+function restrictLegacyProfileLaunch(
+  connection: TerminalWorkerConnection,
+): TerminalWorkerConnection {
+  const send = connection.send.bind(connection);
+  connection.send = (message, callback) => {
+    if (message.type === "createTerminal" && message.options.args?.[1] === LAUNCH_FLAG) {
+      callback(new Error("This Worker does not support terminal profiles"));
+      return false;
+    }
+    return send(message, callback);
+  };
+  return connection;
+}
 
 export function createApTerminalManager(input: {
   url: string;
@@ -67,7 +109,13 @@ export function createApTerminalManager(input: {
           reject(new Error("Invalid Worker terminal upgrade"));
           return;
         }
-        void authenticateTerminalWorkerSocket(socket, secret, url).then(resolve, reject);
+        // Recheck on each connection. A queued create may be sent after recovery.
+        const supportsLaunch = response.headers["x-ap-terminal-launch"] === ISOLATED_LAUNCH;
+        void authenticateTerminalWorkerSocket(socket, secret, url)
+          .then((connection) =>
+            supportsLaunch ? connection : restrictLegacyProfileLaunch(connection),
+          )
+          .then(resolve, reject);
       });
       req.end();
     });
@@ -177,9 +225,7 @@ export function createApTerminalManager(input: {
       if (cwd !== "/workspace" && !cwd.startsWith("/workspace/")) {
         throw new Error("Worker terminal directory is outside /workspace");
       }
-      if (options.command || options.args?.length) {
-        throw new Error("Worker terminals only support the isolated default shell");
-      }
+      const args = workerShellArgs(cwd, options);
       const { workspaceId, name, rows, cols, defaultColors } = options;
       return pool.createTerminal({
         cwd,
@@ -188,8 +234,8 @@ export function createApTerminalManager(input: {
         rows,
         cols,
         defaultColors,
-        args: [cwd],
-        command: "/usr/local/bin/worker-terminal-shell",
+        args,
+        command: WORKER_SHELL,
       });
     },
     async closeTerminals() {

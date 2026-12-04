@@ -164,6 +164,7 @@ export class LogicalHost {
         metadataGeneration: { providers: [] },
         autoArchiveAfterMerge: false,
         enableTerminalAgentHooks: false,
+        terminalProfiles: persisted.daemon?.terminalProfiles,
         appendSystemPrompt: worker ? (persisted.daemon?.appendSystemPrompt ?? "") : "",
         providers,
         agentProfiles: persisted.daemon?.agentProfiles ?? [],
@@ -301,12 +302,14 @@ export class LogicalHost {
       mcp,
       browserTools,
       appendSystemPrompt,
+      terminalProfiles,
       ...unsupported
     } = patch;
     if (
       Object.keys(unsupported).length > 0 ||
       (!this.worker &&
         (mcp !== undefined || browserTools !== undefined || appendSystemPrompt !== undefined)) ||
+      (terminalProfiles !== undefined && !this.terminalAvailable) ||
       (mcp && Object.keys(mcp).some((key) => key !== "injectIntoAgents")) ||
       (browserTools && Object.keys(browserTools).some((key) => key !== "enabled"))
     ) {
@@ -318,6 +321,7 @@ export class LogicalHost {
       mcp,
       browserTools,
       appendSystemPrompt,
+      terminalProfiles,
       providers:
         providers &&
         Object.fromEntries(
