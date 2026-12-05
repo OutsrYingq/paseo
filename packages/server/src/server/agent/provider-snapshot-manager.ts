@@ -137,7 +137,6 @@ export interface ProviderSnapshotManagerOptions {
   extraClients?: Partial<Record<AgentProvider, AgentClient>>;
   /** Worker runtimes define the complete provider set and use POSIX checkout paths. */
   workerProvidersOnly?: boolean;
-  workerRegistrations?: readonly ProviderRegistration[];
   refreshTimeoutMs?: number;
   diagnosticTimeoutMs?: number;
   openCodeBridge?: OpenCodeBridge;
@@ -322,9 +321,7 @@ export class ProviderSnapshotManager {
       : null;
     this.pluginProviders = new PluginAgentClientRegistry(
       options.logger.child({ module: "plugin-providers" }),
-      options.workerProvidersOnly,
     );
-    if (options.workerRegistrations) this.pluginProviders.replace(options.workerRegistrations);
     this.workspaceGitService = options.workspaceGitService;
     this.managedProcesses = options.managedProcesses;
     this.openCodeBridge = options.openCodeBridge;
@@ -989,8 +986,7 @@ export class ProviderSnapshotManager {
 
     if (this.workerProvidersOnly) {
       for (const provider of Object.keys(registry)) {
-        if (!Object.hasOwn(this.extraClients, provider) && !this.pluginProviders.has(provider))
-          delete registry[provider];
+        if (!Object.hasOwn(this.extraClients, provider)) delete registry[provider];
       }
     }
     for (const [provider, client] of Object.entries(this.extraClients) as Array<

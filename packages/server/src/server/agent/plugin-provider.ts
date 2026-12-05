@@ -1090,10 +1090,7 @@ interface AdaptedPluginProvider {
 export class PluginAgentClientRegistry {
   private readonly providers = new Map<string, AdaptedPluginProvider>();
 
-  constructor(
-    private readonly logger: Logger,
-    private readonly bindToAgentId = false,
-  ) {}
+  constructor(private readonly logger: Logger) {}
 
   replace(registrations: readonly ProviderRegistration[]): void {
     const incoming = new Map<string, ProviderRegistration>();
@@ -1114,16 +1111,12 @@ export class PluginAgentClientRegistry {
 
     for (const [id, registration] of incoming) {
       if (this.providers.has(id)) continue;
-      const client = new PluginAgentClient(registration, undefined, this.bindToAgentId);
+      const client = new PluginAgentClient(registration);
       const clients = new Set([client]);
       const definition = createPluginProviderDefinition(
         registration,
         (_logger, runtimeSettings) => {
-          const configuredClient = new PluginAgentClient(
-            registration,
-            runtimeSettings,
-            this.bindToAgentId,
-          );
+          const configuredClient = new PluginAgentClient(registration, runtimeSettings);
           clients.add(configuredClient);
           return configuredClient;
         },
@@ -1194,11 +1187,7 @@ class PluginAgentClient implements AgentClient {
   readonly installation?: AgentClientInstallation;
   readonly supportsLaunchWrap: boolean;
 
-  constructor(
-    registration: ProviderRegistration,
-    runtimeSettings?: ProviderRuntimeSettings,
-    private readonly bindToAgentId = false,
-  ) {
+  constructor(registration: ProviderRegistration, runtimeSettings?: ProviderRuntimeSettings) {
     this.provider = registration.id;
     this.label = registration.label;
     this.catalogRefresh = registration.catalogRefresh;
@@ -1380,10 +1369,7 @@ class PluginAgentClient implements AgentClient {
     history: "replay" | "skip";
     persist: boolean;
   }): Promise<PluginAgentSession> {
-    const agentId = input.launchContext?.agentId;
-    if (this.bindToAgentId && !agentId)
-      throw new Error("Worker provider requires a registered Paseo Agent ID");
-    const sessionId = this.bindToAgentId && agentId ? agentId : randomUUID();
+    const sessionId = randomUUID();
     const bridge = await this.runtime.openSession({
       sessionId,
       config: mapSessionConfig(input.config, input.launchContext, input.persist),
@@ -1407,7 +1393,7 @@ class PluginAgentClient implements AgentClient {
       async (persistence, state, options) => {
         forget();
         return await this.runtime.openSession({
-          sessionId: this.bindToAgentId ? sessionId : randomUUID(),
+          sessionId: randomUUID(),
           config: {
             ...config,
             model: state.model,

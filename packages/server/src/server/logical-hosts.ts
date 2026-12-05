@@ -149,7 +149,6 @@ export class LogicalHost {
       providers: PaseoAdmission["workerProviders"];
       terminalUrl?: string;
       workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
-      customOmpAgents?: PaseoAdmission["customOmpAgents"];
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -219,7 +218,6 @@ export class LogicalHost {
         worker.target,
         worker.providers,
         this.logger,
-        worker.customOmpAgents,
       );
       this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
@@ -703,7 +701,6 @@ export class CentralWorkerHosts {
             prior.host.restoreCodexActivity();
           }
           prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
-          prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
         }
         return {
           host: prior.host,
@@ -730,7 +727,6 @@ export class CentralWorkerHosts {
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
             workerSkillsVersion: admission.workerSkillsVersion,
-            customOmpAgents: admission.customOmpAgents,
           },
           () => this.retire(scope, generation),
           this.workerSends,

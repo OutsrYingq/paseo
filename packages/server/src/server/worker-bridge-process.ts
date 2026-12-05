@@ -15,7 +15,6 @@ const STDIN_QUEUE_LIMIT = 128 * 1024 * 1024 + WINDOW;
 
 export type WorkerLaunch = { cwd: string; writerKey: string } & (
   | { launch: "codex-app-server"; codex?: { goals: boolean } }
-  | { launch: "omp-custom-agent"; customOmp: { configId: string; revision: number } }
   | {
       launch: "omp-rpc-ui";
       omp: {

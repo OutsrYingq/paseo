@@ -21,7 +21,7 @@ const openssl = async (cwd: string, ...args: string[]) => {
 
 type Worker = Pick<
   PaseoAdmission,
-  "workerId" | "serverId" | "target" | "workerProviders" | "customOmpAgents" | "terminalUrl"
+  "workerId" | "serverId" | "target" | "workerProviders" | "terminalUrl"
 > & {
   password: string;
   released?: boolean;
@@ -198,7 +198,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         reply(409, { code: "worker_released" });
         return;
       }
-      const { workerId, serverId, target, workerProviders, customOmpAgents, terminalUrl } = worker;
+      const { workerId, serverId, target, workerProviders, terminalUrl } = worker;
       reply(200, {
         version: version(),
         revision: worker.revision ?? 1,
@@ -206,7 +206,6 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         serverId,
         target,
         workerProviders,
-        customOmpAgents,
         terminalUrl,
         permissions,
       });

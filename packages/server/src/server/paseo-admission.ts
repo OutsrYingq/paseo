@@ -40,7 +40,7 @@ export type PaseoWorkerSnapshot = z.infer<typeof WorkerSnapshot>;
 export function comparePaseoObservations(a: PaseoObservationVersion, b: PaseoObservationVersion) {
   return a.epoch - b.epoch || a.sequence - b.sequence;
 }
-const WorkerProvider = z.enum(["ap-omp", "codex", "omp"]);
+const WorkerProvider = z.enum(["codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
   .min(1)
@@ -48,17 +48,6 @@ const WorkerProviders = z
   .refine((providers) => providers.length === new Set(providers).size)
   .transform((providers) => providers.sort())
   .readonly();
-
-const CustomOmpDefinitionSchema = z.object({
-  configId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
-  revision: z.number().int().positive(),
-  name: z.string().min(1).max(100),
-  model: z
-    .string()
-    .regex(/^[^/\s]+\/\S+$/)
-    .max(160),
-});
-export type CustomOmpDefinition = z.infer<typeof CustomOmpDefinitionSchema>;
 
 const Admission = z.object({
   version: ObservationVersion,
@@ -80,7 +69,6 @@ const Admission = z.object({
     .optional(),
   workerSkillsVersion: z.literal("1").optional(),
   workerProviders: WorkerProviders,
-  customOmpAgents: z.array(CustomOmpDefinitionSchema).max(16).optional(),
   permissions: z.array(DaemonPermissionSchema),
 });
 
@@ -244,7 +232,6 @@ export class PaseoAdmissionClient {
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(body),
-          "ap-paseo-capabilities": "custom-omp/1",
           "ap-paseo-worker-skills": "1",
         },
       };

@@ -231,65 +231,6 @@ test("an unattached Worker generation retires after its last accepted operation 
   }
 });
 
-test("a projected Custom OMP catalog update keeps the admitted Host and its active work", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-worker-catalog-"));
-  const cp = await createPaseoAdmissionFixture(root);
-  const hosts = new CentralWorkerHosts(
-    await PaseoAdmissionClient.create(cp.config),
-    root,
-    pino({ level: "silent" }),
-  );
-  const turn = Promise.withResolvers<void>();
-  const signal = new AbortController().signal;
-  const worker = {
-    workerId: "ctr-00000000000a",
-    serverId: "srv_00000000000a",
-    password: randomUUID(),
-    target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
-  };
-  const v1 = { configId: "review", revision: 1, name: "Review", model: "worker/model" };
-  const v2 = { ...v1, revision: 2 };
-  try {
-    cp.workers.set("a.test", { ...worker, workerProviders: ["omp"] });
-    const first = await hosts.admit("a.test", worker.password, signal);
-    first.host.track(turn.promise);
-    cp.workers.set("a.test", {
-      ...worker,
-      workerProviders: ["ap-omp", "omp"],
-      customOmpAgents: [v1],
-    });
-    const second = await hosts.admit("a.test", worker.password, signal);
-    expect(second.host).toBe(first.host);
-    const manager = second.host.getWorkerRuntime()?.providerSnapshotManager;
-    if (!manager) throw new Error("missing Worker runtime");
-    const models = async () =>
-      (await manager.listModels({ provider: "ap-omp", cwd: "/workspace/review", wait: true })).map(
-        ({ id }) => id,
-      );
-    expect(await models()).toEqual(["review@1"]);
-
-    cp.workers.set("a.test", {
-      ...worker,
-      workerProviders: ["ap-omp", "omp"],
-      customOmpAgents: [v1, v2],
-    });
-    const third = await hosts.admit("a.test", worker.password, signal);
-    expect(third.host).toBe(first.host);
-    expect(first.host.signal.aborted).toBe(false);
-    await expect.poll(models).toEqual(["review@1", "review@2"]);
-    turn.resolve();
-    await turn.promise;
-    first.release();
-    second.release();
-    third.release();
-  } finally {
-    turn.resolve();
-    await hosts.close();
-    await cp.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("the Worker state stream retires released hosts and reclaims only permanently purged state", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-worker-purge-"));
   const cp = await createPaseoAdmissionFixture(root);
