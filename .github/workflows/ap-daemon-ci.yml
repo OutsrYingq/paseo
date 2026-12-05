@@ -81,6 +81,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
         run: npm run build:server-deps
 
+      - name: Install Claude CLI required by daemon unit tests
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.daemon == 'true'
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code
+
       - name: Build and test daemon and CLI contracts
         if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.daemon == 'true'
         run: |
