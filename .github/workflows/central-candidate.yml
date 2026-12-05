@@ -2,7 +2,7 @@ name: Central candidate image
 
 on:
   push:
-    branches: [ap-develop]
+    branches: [main]
     paths:
       - ".github/workflows/central-candidate.yml"
       - ".dockerignore"

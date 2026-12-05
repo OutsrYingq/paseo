@@ -2,7 +2,7 @@ name: AP daemon CI
 
 on:
   pull_request:
-    branches: [main, ap-develop]
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
