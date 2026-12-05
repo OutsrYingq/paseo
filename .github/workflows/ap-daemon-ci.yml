@@ -1,0 +1,107 @@
+name: AP daemon CI
+
+on:
+  pull_request:
+    branches: [main, ap-develop]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ap-daemon-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: "false"
+  NPM_CONFIG_FUND: "false"
+
+jobs:
+  verify:
+    if: github.repository == 'OutsrYingq/paseo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Route daemon and Desktop contracts
+        id: changes
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@d1c1ffe0248fe513906c8e24db8ea791d46f8590 # v3.0.3
+        with:
+          base: ${{ github.ref }}
+          filters: |
+            shared:
+              - '.github/workflows/ap-daemon-ci.yml'
+              - '.npmrc'
+              - 'package.json'
+              - 'package-lock.json'
+              - 'patches/**'
+              - 'scripts/npm-retry.mjs'
+              - 'scripts/postinstall-patches.mjs'
+              - 'tsconfig*.json'
+              - 'vitest.config.ts'
+              - 'packages/{client,protocol,plugin}/**'
+            daemon:
+              - 'docker/base/**'
+              - 'packages/{server,cli,relay,highlight}/**'
+              - 'plugins/**'
+              - 'skills/**'
+              - 'scripts/{daemon-launch-contract.test,clean-package-dist,is-main-module,trace-daemon,build-daemon-web-ui}.mjs'
+              - 'packages/website/public/schemas/paseo.config.v1.json'
+            app:
+              - 'packages/app/{package.json,*config.ts,vitest.setup.ts}'
+              - 'packages/app/src/{agent-skills,data,desktop,hooks,provider-settings,runtime}/**'
+              - 'packages/app/src/screens/settings/paseo-tools-card*'
+              - 'packages/app/src/screens/workspace/terminals/**'
+              - 'packages/{expo-two-way-audio,highlight,react-native-enriched-markdown}/**'
+            desktop:
+              - 'packages/desktop/{package.json,tsconfig.json}'
+              - 'packages/desktop/src/{main,preload}.ts'
+              - 'packages/desktop/src/{daemon,features/browser-automation}/**'
+
+      - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build workspace dependencies
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
+        run: npm run build:server-deps
+
+      - name: Build and test daemon and CLI contracts
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.daemon == 'true'
+        run: |
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          npm run build --workspace=@getpaseo/server
+          npm run build --workspace=@getpaseo/cli
+          node --test scripts/daemon-launch-contract.test.mjs
+          npm run test:unit --workspace=@getpaseo/server
+          npm exec --workspace=@getpaseo/server -- vitest run src/server/owned-subscriptions-client.e2e.test.ts
+
+      - name: Test shared browser protocol
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true'
+        run: npm exec --workspace=@getpaseo/protocol -- vitest run
+
+      - name: Test Desktop connection, browser routing and settings
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.app == 'true'
+        run: |
+          npx playwright install chromium
+          npm run build --workspace=@getpaseo/expo-two-way-audio
+          npm run test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts src/desktop/browser/proxy/internal/use-host-browser-proxy.test.ts src/desktop/browser/store/state.test.ts src/screens/settings/paseo-tools-card.browser.test.tsx
+
+      - name: Test Electron browser bridge and daemon paths
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.desktop == 'true'
+        run: npm exec --workspace=@getpaseo/desktop -- vitest run src/features/browser-automation src/daemon/runtime-paths.test.ts
