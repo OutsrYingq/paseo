@@ -24,7 +24,8 @@ interface Grant {
 
 /** Grants and pending browser receipts live only in the admitted Pod generation. */
 export class WorkerBrowserGrants {
-  private readonly broker = new BrowserToolsBroker({});
+  // A Desktop instance can have multiple sockets. Worker turns address the socket that sent them.
+  private readonly broker = new BrowserToolsBroker({ connectionScoped: true });
   private readonly byWorkspace = new Map<string, Set<Grant>>();
   private readonly desktops = new Map<WorkerAuthority, { clientId: string; revoke: () => void }>();
 
@@ -116,11 +117,11 @@ export class WorkerBrowserGrants {
       throw new Error("This browser command is unavailable to Worker agents");
     }
     const cwd = requireWorkerWorkspacePath(await this.host.workspaces.get(workspaceId));
+    if (input.cwd !== cwd) throw new Error("The Worker browser workspace changed");
     this.assertOwnerPermission(authority);
     verifyCaller();
     const desktop = this.desktops.get(authority);
     if (desktop) {
-      if (input.cwd !== cwd) throw new Error("The Worker browser workspace changed");
       const receipt = await this.broker.executeForClient(desktop.clientId, {
         workspaceId,
         command,
@@ -138,10 +139,8 @@ export class WorkerBrowserGrants {
       throw new Error("Multiple Desktop clients granted access. Revoke all but the selected grant");
     }
     const grant = grants?.values().next().value;
-    if (!grant || grant.authority !== authority || grant.cwd !== cwd || input.cwd !== cwd) {
-      throw new Error(
-        "Grant browser access from this workspace and the Desktop connection starting the turn",
-      );
+    if (!grant || grant.authority !== authority || grant.cwd !== cwd) {
+      return this.broker.executeForClient(undefined, { workspaceId, command });
     }
     if ("browserId" in command.args && command.args.browserId !== grant.browserId) {
       throw new Error("This browser tab is outside the Worker browser grant");

@@ -371,6 +371,26 @@ export class ProviderSnapshotManager {
     return this.getSnapshotForTarget(target);
   }
 
+  async getWorkerSettingsSnapshot(): Promise<ProviderSnapshot> {
+    const target = createGlobalSnapshotTarget();
+    const error = "Timed out loading this Worker's provider catalog";
+    try {
+      // The provider's own refresh deadline can exceed the Desktop snapshot RPC deadline.
+      await withTimeout(this.warmUp(target), 20_000, error);
+      return this.getOrCreateTarget(target.snapshotCwd).snapshot;
+    } catch {
+      const snapshot = this.getOrCreateTarget(target.snapshotCwd).snapshot;
+      return {
+        ...snapshot,
+        records: snapshot.records.map((record) =>
+          record.entry.status === "loading"
+            ? identifyEntry({ ...record.entry, status: "error", error })
+            : record,
+        ),
+      };
+    }
+  }
+
   async refreshSnapshotForCwd(options: ProviderSnapshotRefreshOptions): Promise<void> {
     const target = createWorkspaceSnapshotTarget(options.cwd, this.workerProvidersOnly);
     const providers = this.resolveRefreshProviders(options.providers);

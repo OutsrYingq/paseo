@@ -1,5 +1,7 @@
 import { setMaxListeners } from "node:events";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import {
@@ -20,6 +22,7 @@ import {
   workerAdmission,
   type PaseoAdmissionClient,
   type PaseoAdmission,
+  type PaseoWorkerStates,
 } from "./paseo-admission.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
@@ -232,9 +235,9 @@ export class LogicalHost {
     return this.workerRuntime;
   }
 
-  stopAccepting(): void {
+  stopAccepting(reason?: string): void {
     clearTimeout(this.idleTimer);
-    this.retiring.abort();
+    this.retiring.abort(reason);
   }
 
   abandonNativeProcesses(): void {
@@ -466,20 +469,72 @@ export class CentralWorkerHosts {
     private readonly home: string,
     private readonly logger: Logger,
   ) {
-    this.purgeCheck = setInterval(() => void this.reapPurgedWorkerSends(), 60_000);
-    this.purgeCheck.unref();
+    this.stateWatch = this.watchWorkerStates();
   }
 
-  private readonly purgeCheck: NodeJS.Timeout;
+  private readonly stateWatch: Promise<void>;
 
-  private async reapPurgedWorkerSends(): Promise<void> {
-    const held = this.workerSends.heldWorkerIds();
-    if (!held.size || this.shutdown.signal.aborted) return;
-    try {
-      const purged = await this.client.purgedWorkers(held, this.shutdown.signal);
+  private async watchWorkerStates(): Promise<void> {
+    const signal = this.shutdown.signal;
+    let backoff = 1_000;
+    while (!signal.aborted) {
+      try {
+        for await (const states of this.client.watchWorkerStates(signal)) {
+          await this.applyWorkerStates(states);
+          backoff = 1_000;
+        }
+      } catch (err) {
+        if (!signal.aborted) this.logger.debug({ err }, "Worker state stream interrupted");
+      }
+      if (signal.aborted) return;
+      await delay(backoff, undefined, { signal, ref: false }).catch(() => {});
+      backoff = Math.min(backoff * 2, 30_000);
+    }
+  }
+
+  private async applyWorkerStates(states: PaseoWorkerStates): Promise<void> {
+    const signal = this.shutdown.signal;
+    const retirements: Promise<void>[] = [];
+    for (const [id, generation] of this.active) {
+      const state = states[id];
+      if (state?.state === "released") {
+        retirements.push(
+          this.retire(id, generation, "Worker is released. Wake it in AgentPlatform."),
+        );
+      } else if (
+        (state?.state === "unreachable" && state.podUid === generation.target.target.podUid) ||
+        (state?.state === "connected" && state.podUid !== generation.target.target.podUid)
+      ) {
+        retirements.push(this.retire(id, generation, "Worker connection changed. Reconnecting."));
+        if (state.state === "connected") generation.host.abandonNativeProcesses();
+      }
+    }
+    await Promise.all(retirements);
+
+    const directory = join(this.home, "logical-hosts");
+    const known = this.workerSends.heldWorkerIds();
+    for (const id of this.active.keys()) known.add(id);
+    const entries = await readdir(directory, { withFileTypes: true }).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return [];
+        throw err;
+      },
+    );
+    for (const entry of entries) {
+      if (entry.isDirectory() && /^host-ctr-[a-f0-9]{12}$/.test(entry.name)) {
+        known.add(entry.name.slice("host-".length));
+      }
+    }
+    const missing = [...known].filter((id) => !Object.hasOwn(states, id));
+    for (let i = 0; i < missing.length; i += 1024) {
+      const purged = await this.client.purgedWorkers(new Set(missing.slice(i, i + 1024)), signal);
+      for (const id of purged) {
+        signal.throwIfAborted();
+        const generation = this.active.get(id);
+        if (generation) await this.retire(id, generation, "Worker was permanently deleted.");
+        await rm(join(directory, `host-${id}`), { recursive: true, force: true });
+      }
       this.workerSends.purgeHeld(purged);
-    } catch (err) {
-      this.logger.debug({ err }, "Could not confirm permanent deletion of Workers with held sends");
     }
   }
 
@@ -560,7 +615,7 @@ export class CentralWorkerHosts {
     );
   }
 
-  private retire(scope: string, generation: WorkerGeneration): Promise<void> {
+  private retire(scope: string, generation: WorkerGeneration, reason?: string): Promise<void> {
     if (generation.closing) return generation.closing;
     generation.closing = workerAdmission.exit(async () => {
       // Publish the fence before aborting sockets or asking the old runtime to close.
@@ -568,7 +623,7 @@ export class CentralWorkerHosts {
       await generation.host.close();
       if (this.active.get(scope) === generation) this.active.delete(scope);
     });
-    generation.host.stopAccepting();
+    generation.host.stopAccepting(reason);
     void generation.closing.catch(() => {
       this.logger.error({ scope }, "Could not retire Worker Host runtime");
     });
@@ -577,11 +632,11 @@ export class CentralWorkerHosts {
 
   async close(): Promise<void> {
     this.shutdown.abort();
-    clearInterval(this.purgeCheck);
     await Promise.allSettled(
       [...this.active.values()].map((generation) =>
         this.retire(generation.host.identity.scope, generation),
       ),
     );
+    await this.stateWatch;
   }
 }

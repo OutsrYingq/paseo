@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, readFile } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -30,6 +31,8 @@ export interface PaseoAdmissionFixture {
   config: PaseoAdmissionConfig;
   workers: Map<string, Worker>;
   readonly admitCount: number;
+  publishWorkerStates(): void;
+  disconnectWorkerStateStreams(): void;
   workerCertificate(dir: string, uid: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -123,6 +126,18 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     rejectUnauthorized: true,
     minVersion: "TLSv1.3",
   });
+  const stateStreams = new Set<ServerResponse>();
+  const workerStatesLine = () =>
+    JSON.stringify(
+      Object.fromEntries(
+        [...workers.values()].map((worker) => [
+          worker.workerId,
+          worker.released
+            ? { state: "released" }
+            : { state: "connected", podUid: worker.target.podUid },
+        ]),
+      ),
+    ) + "\n";
   server.on("request", (request, response) => {
     const reply = (status: number, value: object) => {
       response.writeHead(status, { "content-type": "application/json" });
@@ -130,6 +145,13 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     };
     if ((request.socket as TLSSocket).getPeerCertificate().subjectaltname !== `URI:${centralUri}`) {
       reply(403, { code: "authorization_revoked" });
+      return;
+    }
+    if (request.method === "GET" && request.url === "/internal/paseo/v1/worker-states") {
+      response.writeHead(200, { "content-type": "application/x-ndjson" });
+      stateStreams.add(response);
+      response.once("close", () => stateStreams.delete(response));
+      response.write(workerStatesLine());
       return;
     }
     if (
@@ -189,6 +211,12 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       bridgeDirectory,
     },
     workers,
+    publishWorkerStates() {
+      for (const response of stateStreams) response.write(workerStatesLine());
+    },
+    disconnectWorkerStateStreams() {
+      for (const response of stateStreams) response.destroy();
+    },
     get admitCount() {
       return admitCount;
     },

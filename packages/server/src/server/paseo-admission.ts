@@ -14,6 +14,18 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const WorkerId = z.string().regex(/^ctr-[a-f0-9]{12}$/);
 const PurgedWorkersResponse = z.object({ workerIds: z.array(WorkerId).max(1024) }).strict();
+const WorkerStates = z.record(
+  WorkerId,
+  z.discriminatedUnion("state", [
+    z.object({ state: z.literal("released") }).strict(),
+    z.object({ state: z.literal("unknown") }).strict(),
+    z.object({ state: z.literal("connected"), podUid: z.string().regex(/^[a-z0-9-]+$/) }).strict(),
+    z
+      .object({ state: z.literal("unreachable"), podUid: z.string().regex(/^[a-z0-9-]+$/) })
+      .strict(),
+  ]),
+);
+export type PaseoWorkerStates = z.infer<typeof WorkerStates>;
 const WorkerProvider = z.enum(["ap-omp", "codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
@@ -143,6 +155,48 @@ export class PaseoAdmissionClient {
       throw new AdmissionError("invalid_response");
     }
     return new Set(result.data.workerIds);
+  }
+
+  async *watchWorkerStates(signal: AbortSignal): AsyncGenerator<PaseoWorkerStates> {
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const options: RequestOptions & Pick<ConnectionOptions, "secureContext"> = {
+        agent: false,
+        secureContext: this.secureContext,
+        rejectUnauthorized: true,
+        signal,
+      };
+      const req = request(
+        new URL("/internal/paseo/v1/worker-states", this.origin),
+        options,
+        resolve,
+      );
+      req.once("error", reject);
+      req.setTimeout(45_000, () => req.destroy(new Error("Worker state stream timed out")));
+      req.end();
+    });
+    try {
+      if (
+        response.statusCode !== 200 ||
+        response.headers["content-type"] !== "application/x-ndjson"
+      ) {
+        throw new AdmissionError("invalid_response");
+      }
+      response.setEncoding("utf8");
+      let pending = "";
+      for await (const chunk of response as AsyncIterable<string>) {
+        pending += chunk;
+        let end: number;
+        while ((end = pending.indexOf("\n")) !== -1) {
+          if (end > 1024 * 1024) throw new AdmissionError("invalid_response");
+          const value: unknown = JSON.parse(pending.slice(0, end));
+          pending = pending.slice(end + 1);
+          if (value !== null) yield WorkerStates.parse(value);
+        }
+        if (pending.length > 1024 * 1024) throw new AdmissionError("invalid_response");
+      }
+    } finally {
+      response.destroy();
+    }
   }
 
   bridgeTarget({ target }: PaseoAdmission): WorkerBridgeTarget {

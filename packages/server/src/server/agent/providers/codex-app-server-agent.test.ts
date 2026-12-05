@@ -431,7 +431,7 @@ test("dispatches a same-workspace child and reads its result through Worker Code
       ]),
     });
     expect((await invoke(1010, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
-      "Grant browser access",
+      "No browser automation host is connected",
     );
     const browserId = "11111111-1111-4111-8111-111111111111";
     browserGrants.registerDesktop(

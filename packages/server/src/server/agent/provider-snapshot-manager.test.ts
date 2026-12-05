@@ -833,6 +833,29 @@ describe("ProviderSnapshotManager public surface", () => {
     }
   });
 
+  test("Worker Settings returns an error for a slow provider before the snapshot RPC times out", async () => {
+    vi.useFakeTimers();
+    const manager = new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      workerProvidersOnly: true,
+      extraClients: {
+        codex: createExtraClient("codex", { isAvailable: (signal) => waitUntilAborted(signal) }),
+      },
+    });
+    try {
+      const response = manager.getWorkerSettingsSnapshot();
+      await vi.advanceTimersByTimeAsync(20_000);
+      const { records } = await response;
+      expect(records.find(({ entry }) => entry.provider === "codex")?.entry).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("Timed out"),
+      });
+    } finally {
+      manager.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   test("one refresh timeout covers availability and catalog discovery", async () => {
     vi.useFakeTimers();
     const manager = new ProviderSnapshotManager({

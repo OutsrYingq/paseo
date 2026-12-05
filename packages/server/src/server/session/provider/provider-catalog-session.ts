@@ -471,7 +471,11 @@ export class ProviderCatalogSession {
         ? await this.resolveWorkerCwd(msg.cwd)
         : resolveSnapshotCwd(expandTilde(msg.cwd));
     }
-    const snapshot = this.visibleSnapshot(this.providerSnapshotManager.getSnapshot(cwd));
+    const snapshot = this.visibleSnapshot(
+      this.resolveWorkerCwd && cwd === undefined
+        ? await this.providerSnapshotManager.getWorkerSettingsSnapshot()
+        : this.providerSnapshotManager.getSnapshot(cwd),
+    );
     this.host.emit({
       type: "get_providers_snapshot_response",
       payload: {
