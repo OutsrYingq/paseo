@@ -26,9 +26,11 @@ import {
   assertPullRequestAutoMergeDisableReady,
   assertPullRequestAutoMergeEnableReady,
 } from "../services/github-service.js";
+import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import type { UsageReportEntry, WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
+import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
 import {
   decodeFileTransferFrame,
   encodeFileTransferFrame,
@@ -37,6 +39,10 @@ import {
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
 import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
+import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
+import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
+import { BrowserToolsBroker } from "./browser-tools/broker.js";
+import { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import {
   terminalCleanupRecordPath,
@@ -44,10 +50,11 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
+import { WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
-import type { StoredAgentRecord } from "./agent/agent-storage.js";
-import type { AgentManagerEvent } from "./agent/agent-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { AgentManager, type AgentManagerEvent } from "./agent/agent-manager.js";
 import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { WorkspaceLabelError, type WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
@@ -311,6 +318,8 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 });
 
 interface SessionForTestOptions {
+  logicalHost?: SessionOptions["logicalHost"];
+  browserToolsBroker?: SessionOptions["browserToolsBroker"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
   clientId?: string;
@@ -361,6 +370,17 @@ interface SessionForTestOptions {
   messageReceipts?: SessionOptions["messageReceipts"];
 }
 
+function resolveTestAgentStorage(
+  agentStorage: SessionForTestOptions["agentStorage"],
+): AgentStorage {
+  if (agentStorage instanceof AgentStorage) return agentStorage;
+  return asAgentStorage({
+    get: vi.fn().mockResolvedValue(undefined),
+    list: vi.fn().mockResolvedValue([]),
+    ...agentStorage,
+  });
+}
+
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const logger = pino({ level: "silent" });
   const github = options.github ?? {
@@ -394,6 +414,8 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const messages = options.messages ?? [];
 
   const sessionOptions: SessionOptions = {
+    logicalHost: options.logicalHost,
+    browserToolsBroker: options.browserToolsBroker,
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
@@ -415,18 +437,17 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
     paseoHome: options.paseoHome ?? "/tmp/paseo-home",
-    agentManager: asAgentManager({
-      listAgents: vi.fn(() => []),
-      listProviderSubagentActivity: vi.fn(() => []),
-      getAgentBackgroundWorkSummary: () => undefined,
-      subscribe: vi.fn(() => () => {}),
-      ...options.agentManager,
-    }),
-    agentStorage: asAgentStorage({
-      get: vi.fn().mockResolvedValue(undefined),
-      list: vi.fn().mockResolvedValue([]),
-      ...options.agentStorage,
-    }),
+    agentManager:
+      options.agentManager instanceof AgentManager
+        ? options.agentManager
+        : asAgentManager({
+            listAgents: vi.fn(() => []),
+            listProviderSubagentActivity: vi.fn(() => []),
+            getAgentBackgroundWorkSummary: () => undefined,
+            subscribe: vi.fn(() => () => {}),
+            ...options.agentManager,
+          }),
+    agentStorage: resolveTestAgentStorage(options.agentStorage),
     projectRegistry: {
       list: vi.fn().mockResolvedValue([]),
       get: vi.fn(),
@@ -495,7 +516,6 @@ test("routes host-scoped agent skills requests through the daemon owner", async 
       imported: true,
       selection,
     })),
-    autoUpdate: vi.fn(async () => status),
   };
   const session = createSessionForTest({ messages, orchestrationSkills });
 
@@ -2469,6 +2489,342 @@ function createTerminalManagerStub(options?: { setTerminalTitle?: ReturnType<typ
 
 afterEach(() => {
   vi.clearAllMocks();
+});
+
+test("Worker OMP refresh reopens the same native file once across connections and stays on its Host", async () => {
+  const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
+  const logger = pino({ level: "silent" });
+  const closeStarted = Promise.withResolvers<void>();
+  const releaseClose = Promise.withResolvers<void>();
+  const sendWaiting = Promise.withResolvers<void>();
+  let observeSendAdmission = false;
+  const receiptStarted = Promise.withResolvers<void>();
+  const releaseReceipt = Promise.withResolvers<void>();
+  const agentId = "00000000-0000-4000-8000-000000000234";
+  const workspaceId = "wks_refresh";
+
+  function fixture(scope: string) {
+    const logicalHost = new LogicalHost(
+      {
+        hostname: scope,
+        scope,
+        serverId: `srv_${scope}`,
+      },
+      root,
+      logger,
+      {
+        providers: ["omp"],
+        target: {
+          url: `wss://${scope}.test/v1/process`,
+          podUid: scope,
+          tlsServerName: `${scope}.test`,
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const cwd = `/workspace/${scope}`;
+    let closes = 0;
+    const nativeFile = `/home/worker/.omp/agent/sessions/${scope}.jsonl`;
+    const beforeResumeSession = vi.fn(async (handle: { nativeHandle?: string }) => {
+      expect(closes).toBe(1);
+      expect(handle.nativeHandle).toBe(nativeFile);
+    });
+    const prompts: unknown[] = [];
+    const client = createTestAgentClient("omp", {
+      beforeResumeSession,
+      closeSession: async () => {
+        if (++closes === 1 && scope === "a") {
+          closeStarted.resolve();
+          await releaseClose.promise;
+        }
+      },
+      onStartTurn: (prompt) => prompts.push(prompt),
+    });
+    const create = client.createSession.bind(client);
+    client.createSession = async (...args) => {
+      const session = await create(...args);
+      const describePersistence = session.describePersistence.bind(session);
+      session.describePersistence = () => {
+        const handle = describePersistence();
+        return handle && { ...handle, nativeHandle: nativeFile };
+      };
+      session.canStopRuntime = async () => true;
+      return session;
+    };
+    const resume = client.resumeSession.bind(client);
+    client.resumeSession = async (handle, ...args) => {
+      const session = await resume(handle, ...args);
+      const describePersistence = session.describePersistence.bind(session);
+      session.describePersistence = () => {
+        const resumed = describePersistence();
+        return resumed && { ...resumed, nativeHandle: handle.nativeHandle };
+      };
+      return session;
+    };
+    const agentStorage = logicalHost.agents;
+    const agentManager = new AgentManager({
+      clients: { omp: client },
+      registry: agentStorage,
+      logger,
+      resolveWorkerWorkspaceCwd: async (id) => {
+        if (id !== workspaceId) throw new Error(`Unknown workspace: ${id}`);
+        return cwd;
+      },
+    });
+    const waitForClose = agentManager.waitForAgentClose.bind(agentManager);
+    agentManager.waitForAgentClose = async (id) => {
+      if (scope === "a" && observeSendAdmission) sendWaiting.resolve();
+      await waitForClose(id);
+    };
+    const agentMessages = createManagedAgentMessageDelivery(
+      agentManager,
+      agentStorage,
+      logger,
+      true,
+    );
+    const runtime = logicalHost.getWorkerRuntime();
+    if (!runtime) throw new Error("Missing test Worker runtime");
+    runtime.agentMessages = agentMessages;
+    const receipts = runtime.messageReceipts;
+    const beginQueued = receipts.beginQueued.bind(receipts);
+    vi.spyOn(receipts, "beginQueued").mockImplementation(async (...args) => {
+      receiptStarted.resolve();
+      await releaseReceipt.promise;
+      return beginQueued(...args);
+    });
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+    return {
+      connect: (messages: unknown[]) =>
+        createSessionForTest({
+          logicalHost,
+          agentManager,
+          agentStorage,
+          agentMessages,
+          messages,
+        }),
+      send: (session: Session, request: SessionInboundMessage) =>
+        workerAdmission.run(authority, () => session.handleMessage(request)),
+      async create() {
+        const timestamp = new Date().toISOString();
+        await logicalHost.workspaces.upsert(
+          createPersistedWorkspaceRecord({
+            workspaceId,
+            projectId: `prj_${scope}`,
+            cwd,
+            kind: "directory",
+            displayName: scope,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          }),
+        );
+        return agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
+          workspaceId,
+        });
+      },
+      live: () => agentManager.getAgent(agentId),
+      pendingDelivery: () => agentMessages.hasPending(agentId),
+      pendingReceipt: (messageId: string) =>
+        logicalHost.workerSends.get(logicalHost.workerSendKey(agentId))?.has(messageId) === true,
+      runtimeIdle: () =>
+        agentManager
+          .getRuntimeCleanupCandidates()
+          .some((candidate) => candidate.agentId === agentId && candidate.isEligible()),
+      beforeResumeSession,
+      prompts,
+      async close() {
+        await agentMessages.close();
+        if (agentManager.getAgent(agentId)) await agentManager.closeAgent(agentId);
+        await agentManager.flush();
+        await agentStorage.flush();
+      },
+    };
+  }
+
+  const a = fixture("a");
+  const b = fixture("b");
+  const messages: unknown[] = [];
+  const first = a.connect(messages);
+  const second = a.connect(messages);
+  const refresh = (session: Session, requestId: string) =>
+    session.handleMessage({ type: "refresh_agent_request", requestId, agentId });
+  const scopedRefresh = (session: Session, requestId: string, cwd = "/workspace/a") =>
+    session.handleMessage({
+      type: "refresh_scoped_active_agent_request",
+      requestId,
+      agentId,
+      expected: { provider: "omp", workspaceId, cwd },
+    });
+  try {
+    const remote = await b.create();
+    await refresh(first, "foreign");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_rejected" }),
+    });
+    const original = await a.create();
+    await scopedRefresh(first, "moved", "/workspace/previous");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "moved",
+        code: "agent_refresh_scope_changed",
+      }),
+    });
+    expect(a.live()?.session).toBe(original.session);
+    const pending = a.send(second, {
+      type: "send_agent_message_request",
+      agentId,
+      requestId: "pending",
+      messageId: "pending-delivery",
+      text: "queue before the swap",
+      activeTurnBehavior: "queue",
+    });
+    await Promise.race([
+      receiptStarted.promise,
+      pending.then(() => {
+        throw new Error(`Send returned before queue admission: ${JSON.stringify(messages)}`);
+      }),
+    ]);
+    await refresh(first, "pending-refresh");
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "pending-refresh",
+        code: "agent_refresh_rejected",
+      }),
+    });
+    expect(a.live()?.session).toBe(original.session);
+    expect(a.beforeResumeSession).not.toHaveBeenCalled();
+    // Let the queued prompt finish before testing the opposite admission order.
+    releaseReceipt.resolve();
+    await pending;
+    await vi.waitFor(() => {
+      expect(a.prompts).toEqual([expect.stringContaining("queue before the swap")]);
+      expect(a.pendingDelivery()).toBe(false);
+      expect(a.pendingReceipt("pending-delivery")).toBe(false);
+      expect(a.runtimeIdle()).toBe(true);
+    });
+    const refreshing = scopedRefresh(first, "first");
+    await Promise.race([
+      closeStarted.promise,
+      refreshing.then(() => {
+        throw new Error(`Refresh returned before closing: ${JSON.stringify(messages)}`);
+      }),
+    ]);
+    const joining = scopedRefresh(second, "second");
+    observeSendAdmission = true;
+    const sending = a.send(second, {
+      type: "send_agent_message_request",
+      agentId,
+      requestId: "send",
+      text: "send after the swap",
+    });
+    await Promise.race([
+      sendWaiting.promise,
+      sending.then(() => {
+        throw new Error(
+          `Send returned while the old session was closing: ${JSON.stringify(messages)}`,
+        );
+      }),
+    ]);
+    releaseClose.resolve();
+    await Promise.all([refreshing, joining, sending]);
+
+    expect(a.beforeResumeSession).toHaveBeenCalledTimes(1);
+    expect(a.live()?.session).not.toBe(original.session);
+    expect(a.live()?.persistence?.sessionId).toBe(original.persistence?.sessionId);
+    expect(b.live()?.session).toBe(remote.session);
+    expect(b.beforeResumeSession).not.toHaveBeenCalled();
+    expect(a.prompts).toEqual([
+      expect.stringContaining("queue before the swap"),
+      expect.stringContaining("send after the swap"),
+    ]);
+    expect(messages).toEqual(
+      expect.arrayContaining(
+        ["first", "second"].map((requestId) => ({
+          type: "status",
+          payload: expect.objectContaining({ requestId, agentId, status: "agent_refreshed" }),
+        })),
+      ),
+    );
+    expect(messages).toContainEqual({
+      type: "send_agent_message_response",
+      payload: expect.objectContaining({ requestId: "send", accepted: true }),
+    });
+  } finally {
+    releaseClose.resolve();
+    releaseReceipt.resolve();
+    await Promise.all([first.cleanup(), second.cleanup()]);
+    await Promise.all([a.close(), b.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an admitted stock Desktop can register browser hosting on a Worker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
+  const logicalHost = new LogicalHost(
+    { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+    root,
+    pino({ level: "silent" }),
+    {
+      providers: ["omp"],
+      target: {
+        url: "wss://worker.test/v1/process",
+        podUid: "test-pod",
+        tlsServerName: "worker.test",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+    },
+  );
+  const broker = new BrowserToolsBroker({});
+  const ordinaryMessages: SessionOutboundMessage[] = [];
+  const workerMessages: SessionOutboundMessage[] = [];
+  const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+  const worker = createSessionForTest({ logicalHost, messages: workerMessages });
+  try {
+    const ordinarySocket = {};
+    const workerSocket = {};
+    const registration = {
+      hostKind: "desktop app",
+      label: "Test Desktop",
+      instanceId: "11111111-1111-4111-8111-111111111111",
+      supportedCommands: [...BROWSER_AUTOMATION_COMMAND_NAMES],
+    };
+    const capabilities = {
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+      [CLIENT_CAPS.browserHost]: registration,
+    };
+    ordinary.updateClientCapabilities(capabilities, ordinarySocket, "0.18.2");
+    worker.updateClientCapabilities(capabilities, workerSocket, "0.18.2");
+    const request = SessionInboundMessageSchema.parse({
+      type: "browser.host.register.request",
+      requestId: "stock-registration",
+      ...registration,
+    });
+
+    await ordinary.handleMessage(request, ordinarySocket);
+    expect(ordinaryMessages).toContainEqual({
+      type: "browser.host.register.response",
+      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+    });
+    expect(broker.getRegisteredClientCount()).toBe(1);
+
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+    await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
+    expect(workerMessages).toContainEqual({
+      type: "browser.host.register.response",
+      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+    });
+  } finally {
+    await Promise.all([ordinary.cleanup(), worker.cleanup()]);
+    await logicalHost.getWorkerRuntime()?.close();
+    logicalHost.stopAccepting();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("session provider refresh cwd routing", () => {

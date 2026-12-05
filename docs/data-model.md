@@ -320,6 +320,12 @@ Paseo tools; otherwise the provider policy applies. Provider and global policy a
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
 
+Worker sessions have a separate native catalog with `create_agent` and `get_agent_result`.
+They use the provider policy above and check it again on every call. The global MCP switch
+does not apply to Workers. OMP discovers tools when its runtime starts. Codex fixes the
+definitions at thread creation and retains them on resume, so start a new thread to pick
+up definitions it did not originally have.
+
 `agents.metadataGeneration.providers` selects the models for daemon-side metadata tasks: commit messages, PR text, branch names, and generated titles. An empty list is Automatic; a non-empty list is Manual and only those models are tried. `agents.metadataGeneration.instructions` adds host-wide guidance to every metadata generation prompt alongside the built-in or per-project style. See [public-docs/metadata-generation.md](../public-docs/metadata-generation.md#how-a-model-is-chosen).
 
 ### Git process limits

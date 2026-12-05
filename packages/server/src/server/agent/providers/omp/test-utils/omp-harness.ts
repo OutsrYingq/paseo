@@ -371,11 +371,11 @@ export class OmpHarness {
     return { completed: () => isCompleted, completion };
   }
 
-  async runPromptRejectedBeforeAgentRuns(
+  async startPromptRejectedBeforeAgentRuns(
     input: string,
     error: string,
     order: "result after ack" | "result before ack",
-  ): Promise<unknown> {
+  ): Promise<{ completion: Promise<unknown> }> {
     const session = this.requireSession();
     const runtime = this.omp.latestSession();
     runtime.promptAck = { requestId: "prompt-rejected" };
@@ -388,12 +388,12 @@ export class OmpHarness {
       error: { message: error, retryable: false },
     } as const;
     const promptStarted = runtime.nextPrompt();
-    const run = session.run(input);
-    if (order === "result before ack") runtime.emit(rejection);
+    const completion = session.run(input);
     await promptStarted;
+    if (order === "result before ack") runtime.emit(rejection);
     await waitForImmediate();
     if (order === "result after ack") runtime.emit(rejection);
-    return await run;
+    return { completion };
   }
 
   async runPromptAfterCorrelatedTrueResult(

@@ -11,10 +11,12 @@ type Clock = () => number;
 
 export class ApplicationSocketLease<TSocket extends object> {
   private readonly deadlines = new Map<TSocket, number>();
+  private readonly probes = new WeakSet<TSocket>();
 
   constructor(private readonly clock: Clock = Date.now) {}
 
   claim(socket: TSocket): void {
+    this.probes.delete(socket);
     this.deadlines.set(socket, this.clock() + APPLICATION_SOCKET_LEASE_MS);
   }
 
@@ -24,7 +26,18 @@ export class ApplicationSocketLease<TSocket extends object> {
     }
   }
 
+  beginProbe(socket: TSocket): boolean {
+    if (this.probes.has(socket)) return false;
+    this.probes.add(socket);
+    return true;
+  }
+
+  acknowledgeProbe(socket: TSocket): void {
+    if (this.probes.has(socket)) this.renew(socket);
+  }
+
   release(socket: TSocket): void {
+    this.probes.delete(socket);
     this.deadlines.delete(socket);
   }
 

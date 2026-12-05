@@ -15,6 +15,8 @@ class Runtime {
   closed = false;
   resumable = true;
   activity = 0;
+  scope?: object;
+  queued = false;
   parentAgentId: string | undefined;
   probe: (() => Promise<boolean>) | undefined;
   admitClose: (() => Promise<void>) | undefined;
@@ -24,11 +26,13 @@ class Runtime {
     const activity = this.activity;
     return {
       identity: this.identity,
+      scope: this.scope,
       agentId: this.id,
       parentAgentId: this.parentAgentId,
       provider: "test",
       sessionId: this.resumable ? this.id : null,
       lastActivityAt: activity,
+      isProtected: () => this.queued,
       isEligible: () => !this.closed && !this.busy && this.activity === activity,
       canStopRuntime: this.probe,
       closeIfEligible: async (eligible) => {
@@ -81,6 +85,25 @@ test("a runtime without a provider check is collected at exactly one hour", asyn
   expect((await s.sweep(60)).collected).toEqual([
     { agentId: "agent", provider: "test", sessionId: "agent" },
   ]);
+});
+
+test("equal agent and parent IDs in other Hosts do not share idle protection", async () => {
+  const s = scenario();
+  s.runtime.scope = {};
+  const otherHost = {};
+  const peer = new Runtime(s.runtime.id);
+  peer.scope = otherHost;
+  peer.queued = true;
+  const child = new Runtime("child");
+  child.scope = otherHost;
+  child.parentAgentId = peer.id;
+  child.busy = true;
+  s.runtimes.push(peer, child);
+
+  await s.sweep(60);
+  expect(s.runtime.closed).toBe(true);
+  expect(peer.closed).toBe(false);
+  expect(child.closed).toBe(false);
 });
 
 test("activity restarts the single one-hour idle period", async () => {

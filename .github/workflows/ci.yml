@@ -314,7 +314,8 @@ jobs:
 
       - name: Run server unit tests
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
-        run: npm run test:unit --workspace=@getpaseo/server
+        # Keep CPU available for Git and ConPTY subprocesses spawned by these tests.
+        run: npm run test:unit --workspace=@getpaseo/server -- --maxWorkers=2
         env: *server_test_env
 
       - *server_plugin_tests
@@ -326,6 +327,10 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false') }}
     runs-on: windows-latest
+    env:
+      # Suites spawn their own daemons, Git processes, and plugin or terminal children.
+      # Serialize files so those subprocesses do not compete across Vitest workers.
+      VITEST_MAX_WORKERS: "1"
     steps:
       - *server_capacity
       - *server_checkout

@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 
-import type { AgentProvider } from "./agent-sdk-types.js";
+import type { AgentProvider, AgentSessionConfig } from "./agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import type { AgentStorage } from "./agent-storage.js";
 import {
@@ -23,7 +23,10 @@ interface PendingAgentInitialization {
   options: { broadcastTimeline: boolean };
 }
 
-const pendingAgentInitializations = new Map<string, PendingAgentInitialization>();
+const pendingInitializationsByManager = new WeakMap<
+  AgentLoaderManager,
+  Map<string, PendingAgentInitialization>
+>();
 
 export type AgentLoaderManager = Pick<
   AgentManager,
@@ -33,7 +36,7 @@ export type AgentLoaderManager = Pick<
   | "hydrateTimelineFromProvider"
   | "resumeAgentFromPersistence"
 > &
-  Partial<Pick<AgentManager, "waitForAgentClose">>;
+  Partial<Pick<AgentManager, "waitForAgentClose" | "loadWorkerAgentSession">>;
 
 export interface EnsureAgentLoadedDeps {
   agentManager: AgentLoaderManager;
@@ -41,6 +44,8 @@ export interface EnsureAgentLoadedDeps {
   validProviders?: Iterable<AgentProvider>;
   broadcastTimeline?: boolean;
   purpose?: "history" | "interactive";
+  requirePersistence?: boolean;
+  resumeOverrides?: Pick<Partial<AgentSessionConfig>, "model" | "modeId" | "thinkingOptionId">;
   logger: Logger;
 }
 
@@ -50,6 +55,9 @@ export async function ensureUnarchivedAgentLoaded(
     agentManager: AgentLoaderManager & Pick<AgentManager, "closeAgent">;
   },
 ): Promise<ManagedAgent> {
+  if (deps.requirePersistence)
+    return ensureAgentLoaded(agentId, { ...deps, purpose: "interactive" });
+
   const record = await deps.agentStorage.get(agentId);
   if (record?.archivedAt) {
     throw new Error(`Agent is archived: ${agentId}`);
@@ -71,16 +79,31 @@ export async function ensureAgentLoaded(
   agentId: string,
   deps: EnsureAgentLoadedDeps,
 ): Promise<ManagedAgent> {
+  if (deps.requirePersistence) {
+    if (!deps.agentManager.loadWorkerAgentSession) throw new AgentNotFoundError(agentId);
+    return deps.agentManager.loadWorkerAgentSession(agentId, deps);
+  }
+  let pendingAgentInitializations = pendingInitializationsByManager.get(deps.agentManager);
+  if (!pendingAgentInitializations) {
+    pendingAgentInitializations = new Map();
+    pendingInitializationsByManager.set(deps.agentManager, pendingAgentInitializations);
+  }
+  if (deps.resumeOverrides && pendingAgentInitializations.has(agentId)) {
+    throw new Error("Cannot apply resume overrides while the agent is opening");
+  }
   await deps.agentManager.waitForAgentClose?.(agentId);
 
   const inflight = pendingAgentInitializations.get(agentId);
   if (inflight) {
+    if (deps.resumeOverrides)
+      throw new Error("Cannot apply resume overrides while the agent is opening");
     inflight.options.broadcastTimeline ||= deps.broadcastTimeline === true;
     return inflight.promise;
   }
 
   const existing = deps.agentManager.getAgent(agentId);
   if (existing) {
+    if (deps.resumeOverrides) throw new Error("Cannot apply resume overrides to an open agent");
     return existing;
   }
 
@@ -91,8 +114,13 @@ export async function ensureAgentLoaded(
 
   const laterInflight = pendingAgentInitializations.get(agentId);
   if (laterInflight) {
+    if (deps.resumeOverrides)
+      throw new Error("Cannot apply resume overrides while the agent is opening");
     laterInflight.options.broadcastTimeline ||= deps.broadcastTimeline === true;
     return laterInflight.promise;
+  }
+  if (deps.resumeOverrides && deps.agentManager.getAgent(agentId)) {
+    throw new Error("Cannot apply resume overrides to an open agent");
   }
 
   const pendingOptions = {
@@ -115,12 +143,16 @@ export async function ensureAgentLoaded(
     if (handle) {
       snapshot = await deps.agentManager.resumeAgentFromPersistence(
         handle,
-        buildConfigOverrides(record),
+        { ...buildConfigOverrides(record), ...deps.resumeOverrides },
         agentId,
         { ...extractTimestamps(record), attention: extractAttention(record) },
-        deps.purpose ? { purpose: deps.purpose } : undefined,
+        deps.purpose || deps.resumeOverrides
+          ? { purpose: deps.purpose, workerOverrides: deps.resumeOverrides }
+          : undefined,
       );
       deps.logger.info({ agentId, provider: record.provider }, "Agent resumed from persistence");
+    } else if (deps.resumeOverrides) {
+      throw new Error(`Agent ${agentId} has no saved native session`);
     } else {
       // No provider handle to resume: this starts the agent's first session rather than
       // bringing one back, so it stamps activity and carries no stored attention. Records

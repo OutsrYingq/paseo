@@ -508,3 +508,25 @@ Agent and terminal environments are unchanged. System proxy settings and SOCKS-o
 1. **Local daemon** (default): `paseo daemon start` on `127.0.0.1:6767`
 2. **Managed desktop**: Electron uses the server package’s local-instance lifecycle capability for sanitized launch, published readiness, and captured-PID stop. Only Desktop's own launch writes `desktopManaged: true` to `paseo.pid`. The CLI launch path removes the flag. While Desktop manages the built-in daemon, an app update or a version mismatch replaces any `desktopManaged` daemon, including one that an earlier Desktop session left running. Bundled CLIs before v0.9.0 exported the flag, so a daemon that one of them started also carries it and is replaced. Quit, Settings, and host removal stop only a daemon that the current session launched, matched by `{pid, startedAt}`. A daemon that the user started through the CLI is attach-only. Explicit attached Stop requires a confirmation naming the captured home/PID. Ordinary Restart uses the worker RPC on every app platform.
 3. **Remote + relay**: Daemon behind firewall, relay bridges with E2E encryption
+
+### Central logical Hosts
+
+Set `PASEO_CP_URL` to the private AP Control Plane HTTPS origin to enable Central mode. Mount the Central client certificate, key, and CP CA at `/etc/paseo-admission/{tls.crt,tls.key,ca.crt}` and the Worker bridge identity at `/etc/paseo-central/bridge/{worker-ca.pem,client.pem,client.key}`. Central uses the same private control-plane listener for admission and the Worker status stream. Restart Central after rotating its admission TLS files.
+
+Ingress and WorkerOps verify the Central server certificate and forward the Worker Host and stock WebSocket credential. CP validates each new connection and returns the current Pod UID-bound target. Central closes existing sockets after AP reports Release, execution target loss, or Pod replacement. The Desktop handles the close through its ordinary offline and reconnect flow. Central resumes the status stream with a fresh snapshot after a control-plane outage. Existing admitted connections can continue while the stream reconnects. Confirmed permanent deletion removes the Central Host directory and held queue after outstanding writes settle.
+
+Central stores each Worker's config, Workspace/Agent records, and request receipts under `$PASEO_HOME/logical-hosts/host-<workerId>/`, using the AP `ctr-…` ID. `serverId` and owned subscriptions retain the Worker's logical identity, not the Pod identity. During standalone migration, stop the old writer and materialize the reviewed state directly into that directory; keep native sessions on their original Worker mounts. There is no secondary scope lookup or projected target file.
+
+Central exposes `/ws` and process-only `/api/health`. On a Worker Host, provider discovery can use the `/workspace` root before registration; Agent and file requests still require the owning registered Workspace. Network Tunnel, relay, routed Hosts, plugins, and native Schedule RPCs are not available in Central mode. With `PASEO_CP_URL` unset and no legacy static configuration, the ordinary single-Host daemon applies.
+
+Desktop defaults a manual browser tab to its local profile when the connected Worker explicitly advertises that Network Tunnel is unavailable. Explicit Local or Host choices take precedence.
+
+#### Worker Browser tools
+
+On the Worker Host in Desktop, enable **Browser tools** under **Settings → Host → Tools & prompts**. Open a Browser tab in the Agent's workspace and choose **Browse locally** when prompted. Start the Agent turn from that Desktop connection and use `browser_list_tabs` to find the tab ID. Use the ID with `browser_snapshot` or the other supported interactions.
+
+Only the Desktop connection that starts the turn receives browser commands for that workspace. Browser tools can use the signed-in state of those tabs. Disabling the Host setting prevents subsequent commands. The Worker tool catalog supports existing tabs, and browser networking follows the local Desktop.
+
+**Release qualification:** The unmodified Windows Desktop installer has reported `No browser automation host is connected.` on a Worker Host. Source-level Desktop tests do not establish compatibility with that installer. Before claiming support, record the installer version and paired Central/Worker digests, then use that installer to open a local browser tab, list it and read a snapshot from a turn started on the same connection.
+
+Worker browser registrations are bound to the connection. Multiple connections from the same Desktop instance can register independently. When the turn's connection has no browser handler, tools return `browser_no_host`.

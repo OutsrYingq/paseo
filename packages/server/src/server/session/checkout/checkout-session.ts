@@ -125,6 +125,12 @@ export interface CheckoutSessionOptions {
   host: CheckoutSessionHost;
   gitMutation: Pick<GitMutationService, "checkoutExistingBranch" | "notifyGitMutation">;
   workspaceGitService: WorkspaceGitService;
+  workerWorkspaceGit?: Pick<
+    WorkspaceGitService,
+    "getSnapshot" | "validateBranchRef" | "suggestBranchesForCwd"
+  > & {
+    listExistingWorktrees(cwd: string): Promise<Awaited<ReturnType<typeof listGitWorktrees>>>;
+  };
   github: ForgeService;
   checkoutDiffManager: CheckoutDiffSubscriber;
   gitMetadataGenerator: GitMetadataGenerator;
@@ -152,6 +158,7 @@ export class CheckoutSession {
     "checkoutExistingBranch" | "notifyGitMutation"
   >;
   private readonly workspaceGitService: WorkspaceGitService;
+  private readonly workerWorkspaceGit: CheckoutSessionOptions["workerWorkspaceGit"];
   private readonly github: ForgeService;
   private readonly checkoutDiffManager: CheckoutDiffSubscriber;
   private readonly gitMetadataGenerator: GitMetadataGenerator;
@@ -164,6 +171,7 @@ export class CheckoutSession {
     this.host = options.host;
     this.gitMutation = options.gitMutation;
     this.workspaceGitService = options.workspaceGitService;
+    this.workerWorkspaceGit = options.workerWorkspaceGit;
     this.github = options.github;
     this.checkoutDiffManager = options.checkoutDiffManager;
     this.gitMetadataGenerator = options.gitMetadataGenerator;
@@ -237,10 +245,12 @@ export class CheckoutSession {
 
   async handleStatusRequest(msg: CheckoutStatusRequest): Promise<void> {
     const { cwd, requestId } = msg;
-    const resolvedCwd = expandTilde(cwd);
+    const resolvedCwd = this.workerWorkspaceGit ? cwd : expandTilde(cwd);
 
     try {
-      const snapshot = await this.workspaceGitService.getSnapshot(resolvedCwd);
+      const snapshot = await (this.workerWorkspaceGit ?? this.workspaceGitService).getSnapshot(
+        resolvedCwd,
+      );
       this.host.emit({
         type: "checkout_status_response",
         payload: buildCheckoutStatusPayloadFromSnapshot({
@@ -296,7 +306,9 @@ export class CheckoutSession {
     const { cwd, requestId } = msg;
 
     try {
-      const worktrees = await listGitWorktrees({ cwd: expandTilde(cwd) });
+      const worktrees = this.workerWorkspaceGit
+        ? await this.workerWorkspaceGit.listExistingWorktrees(cwd)
+        : await listGitWorktrees({ cwd: expandTilde(cwd) });
       this.host.emit({
         type: "checkout.worktrees.list.response",
         payload: { cwd, worktrees, error: null, requestId },
@@ -342,10 +354,12 @@ export class CheckoutSession {
     const { cwd, branchName, requestId } = msg;
 
     try {
-      const resolvedCwd = expandTilde(cwd);
+      const resolvedCwd = this.workerWorkspaceGit ? cwd : expandTilde(cwd);
       assertSafeGitRef(branchName, "branch");
 
-      const resolution = await this.workspaceGitService.validateBranchRef(resolvedCwd, branchName);
+      const resolution = await (
+        this.workerWorkspaceGit ?? this.workspaceGitService
+      ).validateBranchRef(resolvedCwd, branchName);
       switch (resolution.kind) {
         case "local":
           this.host.emit({
@@ -406,8 +420,10 @@ export class CheckoutSession {
     const { cwd, query, limit, refMode, requestId } = msg;
 
     try {
-      const resolvedCwd = expandTilde(cwd);
-      const branchDetails = await this.workspaceGitService.suggestBranchesForCwd(resolvedCwd, {
+      const resolvedCwd = this.workerWorkspaceGit ? cwd : expandTilde(cwd);
+      const branchDetails = await (
+        this.workerWorkspaceGit ?? this.workspaceGitService
+      ).suggestBranchesForCwd(resolvedCwd, {
         query,
         limit,
         refMode,
@@ -509,16 +525,21 @@ export class CheckoutSession {
 
   async handleRefreshRequest(msg: CheckoutRefreshRequest): Promise<void> {
     const { cwd, requestId } = msg;
-    const resolvedCwd = expandTilde(cwd);
+    const resolvedCwd = this.workerWorkspaceGit ? cwd : expandTilde(cwd);
 
     try {
-      (await this.resolveForgeService(resolvedCwd))?.service.invalidate({ cwd: resolvedCwd });
-      await this.workspaceGitService.getSnapshot(resolvedCwd, {
-        force: true,
-        includeForge: true,
-        reason: "manual-refresh",
-      });
-      await this.checkoutDiffManager.scheduleRefreshForCwd(resolvedCwd);
+      if (this.workerWorkspaceGit) {
+        const snapshot = await this.workerWorkspaceGit.getSnapshot(resolvedCwd);
+        this.emitStatusUpdate(cwd, snapshot, { force: true });
+      } else {
+        (await this.resolveForgeService(resolvedCwd))?.service.invalidate({ cwd: resolvedCwd });
+        await this.workspaceGitService.getSnapshot(resolvedCwd, {
+          force: true,
+          includeForge: true,
+          reason: "manual-refresh",
+        });
+        await this.checkoutDiffManager.scheduleRefreshForCwd(resolvedCwd);
+      }
       this.host.emit({
         type: "checkout.refresh.response",
         payload: {

@@ -1,4 +1,5 @@
 import type { Server as HttpServer } from "node:http";
+import type { Server as HttpsServer } from "node:https";
 import { createServer, isIPv4, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 
@@ -224,7 +225,7 @@ function mainTailscaleEndpoint(main: ListenTarget | null, addresses: readonly st
 }
 
 export function createDaemonListeners(options: {
-  http: HttpServer;
+  http: HttpServer | HttpsServer;
   listen: string;
   overridden: boolean;
   retryMs?: number;

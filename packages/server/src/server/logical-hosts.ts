@@ -1,0 +1,776 @@
+import { setMaxListeners } from "node:events";
+import { readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Logger } from "pino";
+import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
+import {
+  createApTerminalManager,
+  type ApTerminalManager,
+} from "../terminal/ap-terminal-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
+import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
+import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
+import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
+import { DaemonConfigStore } from "./daemon-config-store.js";
+import { DirectorySyncService } from "./directory-sync/index.js";
+import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
+import { loadPersistedConfig } from "./persisted-config.js";
+import {
+  comparePaseoObservations,
+  sameWorkerTarget,
+  workerAdmission,
+  type PaseoAdmissionClient,
+  type PaseoAdmission,
+  type PaseoObservationVersion,
+  type PaseoWorkerSnapshot,
+} from "./paseo-admission.js";
+import { applyRecordPatch } from "./record-patch.js";
+import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
+import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
+import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
+import { WorkerWorkspaceGit } from "./workspace-worker-git.js";
+
+const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
+
+type QueuedPrompt = Pick<
+  Parameters<AgentMessageDelivery["enqueue"]>[0],
+  "recipientId" | "prompt" | "uploadedImages" | "sessionMode"
+> & { messageId: string };
+
+export interface WorkerSendBinding {
+  workspaceId: string;
+  cwd: string;
+  workspaceCreatedAt: string;
+  agentCreatedAt: string;
+}
+
+export interface WorkerQueuedSend {
+  binding: WorkerSendBinding;
+  prompt: QueuedPrompt;
+  fingerprint?: string;
+  bytes: number;
+  state: "live" | "held" | "attempted";
+}
+
+// Reserve capacity before acknowledging a queue entry, since any live entry may be held by Stop.
+// This store contains data only and outlives individual Host generations.
+class WorkerSendQueue {
+  private readonly queues = new Map<string, Map<string, WorkerQueuedSend>>();
+  private count = 0;
+  private bytes = 0;
+
+  get(key: string): ReadonlyMap<string, WorkerQueuedSend> | undefined {
+    return this.queues.get(key);
+  }
+
+  reserve(
+    key: string,
+    binding: WorkerSendBinding,
+    prompt: QueuedPrompt,
+    fingerprint?: string,
+  ): WorkerQueuedSend {
+    const bytes = Buffer.byteLength(JSON.stringify({ key, binding, prompt, fingerprint }));
+    if (this.count >= 1024 || this.bytes + bytes > 32 * 1024 * 1024) {
+      throw new Error("Central Worker message queue is full");
+    }
+    let queue = this.queues.get(key);
+    if (!queue) this.queues.set(key, (queue = new Map()));
+    const entry: WorkerQueuedSend = { binding, prompt, fingerprint, bytes, state: "live" };
+    queue.set(prompt.messageId, entry);
+    this.count++;
+    this.bytes += bytes;
+    return entry;
+  }
+
+  remove(key: string, entry: WorkerQueuedSend): void {
+    const queue = this.queues.get(key);
+    if (queue?.get(entry.prompt.messageId) !== entry) return;
+    queue.delete(entry.prompt.messageId);
+    if (!queue.size) this.queues.delete(key);
+    this.count--;
+    this.bytes -= entry.bytes;
+  }
+
+  heldWorkerIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const [key, queue] of this.queues) {
+      for (const entry of queue.values()) {
+        if (entry.state !== "held") continue;
+        ids.add(key.slice(0, key.indexOf("/")));
+        break;
+      }
+    }
+    return ids;
+  }
+
+  purgeHeld(workerIds: ReadonlySet<string>): void {
+    for (const [key, queue] of this.queues) {
+      if (!workerIds.has(key.slice(0, key.indexOf("/")))) continue;
+      for (const entry of queue.values()) {
+        if (entry.state === "held") this.remove(key, entry);
+      }
+    }
+  }
+}
+
+export class LogicalHost {
+  readonly home: string;
+  readonly configStore: DaemonConfigStore;
+  readonly agents: AgentStorage;
+  readonly projects: FileBackedProjectRegistry;
+  readonly workspaces: FileBackedWorkspaceRegistry;
+  readonly directorySync = new DirectorySyncService();
+  readonly workspaceOrganization?: WorkerWorkspaceOrganization;
+  readonly workspaceGit?: WorkerWorkspaceGit;
+  readonly terminals?: ApTerminalManager;
+  terminalAvailable = false;
+  skillsAvailable = false;
+  private readonly agentListeners = new Set<(record: StoredAgentRecord) => void>();
+  private readonly workerRuntime?: WorkerHostRuntime;
+  private readonly retiring = new AbortController();
+  readonly signal = this.retiring.signal;
+  private readonly operations = new Set<Promise<unknown>>();
+  private readonly sendAdmissions = new Map<string, Promise<unknown>>();
+  private codexActivityOperation: Promise<unknown> = Promise.resolve();
+  private hasCodexActivitySelection: boolean;
+  private sessionCount = 0;
+
+  private idleTimer?: NodeJS.Timeout;
+
+  constructor(
+    readonly identity: LogicalHostConfig,
+    home: string,
+    private readonly logger: Logger,
+    private readonly worker?: {
+      target: WorkerBridgeTarget;
+      providers: PaseoAdmission["workerProviders"];
+      terminalUrl?: string;
+      workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
+    },
+    private readonly onIdle?: () => void,
+    readonly workerSends = new WorkerSendQueue(),
+  ) {
+    this.home = join(home, "logical-hosts", `host-${identity.scope}`);
+    const persisted = loadPersistedConfig(this.home, logger);
+    const daemon = persisted.daemon ?? {};
+    this.hasCodexActivitySelection = daemon.enableTerminalAgentHooks !== undefined;
+    const providers = Object.fromEntries(
+      Object.entries(persisted.agents?.providers ?? {}).map(([id, provider]) => [
+        id,
+        LogicalProviderSchema.parse(provider),
+      ]),
+    );
+    this.configStore = new DaemonConfigStore(
+      this.home,
+      {
+        relay: { enabled: false },
+        mcp: {
+          enabled: false,
+          injectIntoAgents: worker ? (daemon.mcp?.injectIntoAgents ?? true) : false,
+        },
+        usage: { enabled: false },
+        browserTools: { enabled: !!worker && daemon.browserTools?.enabled === true },
+        metadataGeneration: { providers: [] },
+        autoArchiveAfterMerge: false,
+        enableTerminalAgentHooks:
+          worker?.providers.includes("codex") === true && daemon.enableTerminalAgentHooks === true,
+        terminalProfiles: daemon.terminalProfiles,
+        appendSystemPrompt: worker ? (daemon.appendSystemPrompt ?? "") : "",
+        providers,
+        agentProfiles: daemon.agentProfiles ?? [],
+        skills: persisted.agents?.skills,
+      },
+      logger,
+      {
+        startupPersisted: persisted,
+        relayEnabledMutable: false,
+        installedWorkerProviders: worker?.providers,
+      },
+    );
+    this.agents = new AgentStorage(join(this.home, "agents"), logger);
+    this.projects = new FileBackedProjectRegistry(
+      join(this.home, "projects", "projects.json"),
+      logger,
+    );
+    this.workspaces = new FileBackedWorkspaceRegistry(
+      join(this.home, "projects", "workspaces.json"),
+      logger,
+    );
+    if (worker) {
+      setMaxListeners(0, this.signal);
+      this.terminalAvailable = worker.terminalUrl !== undefined;
+      this.skillsAvailable = worker.workerSkillsVersion === "1";
+      this.terminals = createApTerminalManager({
+        url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
+        workerId: identity.scope,
+        target: worker.target,
+        signal: this.signal,
+        codexActivitySelection: async () => {
+          await this.codexActivityOperation;
+          return this.configStore.get().enableTerminalAgentHooks;
+        },
+      });
+      this.workerRuntime = createWorkerHostRuntime(
+        this,
+        worker.target,
+        worker.providers,
+        this.logger,
+      );
+      this.workspaceGit = new WorkerWorkspaceGit(this);
+      this.workspaceOrganization = new WorkerWorkspaceOrganization({
+        projects: this.projects,
+        workspaces: this.workspaces,
+        agentStorage: this.agents,
+        agentManager: this.workerRuntime.agentManager,
+        sessionLogger: this.logger,
+      });
+      this.restoreCodexActivity();
+    }
+  }
+
+  getWorkerRuntime(): WorkerHostRuntime | undefined {
+    return this.workerRuntime;
+  }
+
+  stopAccepting(reason?: string): void {
+    clearTimeout(this.idleTimer);
+    this.retiring.abort(reason);
+  }
+
+  abandonNativeProcesses(): void {
+    workerAdmission.exit(() => this.workerRuntime?.abandonNativeProcesses());
+  }
+
+  retainSession(): () => void {
+    clearTimeout(this.idleTimer);
+    this.sessionCount++;
+    return () => {
+      this.sessionCount--;
+      this.checkIdle();
+    };
+  }
+
+  track<T>(operation: Promise<T>): Promise<T> {
+    this.operations.add(operation);
+    const release = () => {
+      this.operations.delete(operation);
+      this.checkIdle();
+    };
+    void operation.then(release, release);
+    return operation;
+  }
+
+  workerSendKey(agentId: string): string {
+    return `${this.identity.scope}/${JSON.stringify([this.identity.serverId, agentId])}`;
+  }
+
+  admitSend<T>(agentId: string, admit: () => Promise<T>): Promise<T> {
+    const previous = this.sendAdmissions.get(agentId);
+    const operation = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(admit);
+    this.sendAdmissions.set(agentId, operation);
+    const release = () => {
+      if (this.sendAdmissions.get(agentId) === operation) this.sendAdmissions.delete(agentId);
+    };
+    void operation.then(release, release);
+    return this.track(operation);
+  }
+
+  private checkIdle(): void {
+    if (this.sessionCount || this.operations.size || this.signal.aborted) return;
+    if (!this.terminals?.listDirectories().length) {
+      this.onIdle?.();
+      return;
+    }
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.onIdle?.(), 10 * 60_000);
+    this.idleTimer.unref();
+  }
+
+  getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
+    const runtime = this.workerRuntime;
+    if (!runtime) return [];
+    const candidates = runtime.agentManager.getRuntimeCleanupCandidates();
+    for (const candidate of candidates) {
+      Object.assign(candidate, {
+        scope: this,
+        isProtected: () => runtime.agentMessages.hasPending(candidate.agentId),
+      });
+    }
+    return candidates;
+  }
+
+  async close(): Promise<void> {
+    await this.terminals?.closeTerminals().catch((err: unknown) => {
+      this.logger.warn({ err }, "Could not close retired Worker terminals");
+    });
+    await this.workerRuntime?.close();
+    // A response may have detached while its native or durable work was still settling.
+    while (this.operations.size) await Promise.allSettled(this.operations);
+    await this.agents.flush();
+  }
+
+  private serializeCodexActivity<T>(run: () => Promise<T>): Promise<T> {
+    const operation = this.codexActivityOperation.then(() => {
+      this.signal.throwIfAborted();
+      return run();
+    });
+    this.codexActivityOperation = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return this.track(operation);
+  }
+
+  restoreCodexActivity(): void {
+    const terminals = this.terminals;
+    if (
+      !this.hasCodexActivitySelection ||
+      !this.terminalAvailable ||
+      !terminals ||
+      !this.worker?.providers.includes("codex")
+    )
+      return;
+    void this.serializeCodexActivity(() =>
+      terminals.applyCodexActivity(this.configStore.get().enableTerminalAgentHooks),
+    ).catch(() => {
+      if (!this.signal.aborted) this.logger.warn("Could not restore isolated Codex terminal hooks");
+    });
+  }
+
+  patchConfig(patch: MutableDaemonConfigPatch) {
+    const {
+      agentProfiles,
+      providers,
+      removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
+      terminalProfiles,
+      enableTerminalAgentHooks,
+      ...unsupported
+    } = patch;
+    if (
+      Object.keys(unsupported).length > 0 ||
+      (!this.worker &&
+        (mcp !== undefined || browserTools !== undefined || appendSystemPrompt !== undefined)) ||
+      (terminalProfiles !== undefined && !this.terminalAvailable) ||
+      (mcp && Object.keys(mcp).some((key) => key !== "injectIntoAgents")) ||
+      (browserTools && Object.keys(browserTools).some((key) => key !== "enabled"))
+    ) {
+      throw new Error("Unsupported daemon configuration for this logical Host");
+    }
+    const supportedPatch: MutableDaemonConfigPatch = {
+      agentProfiles,
+      removeProviders,
+      mcp,
+      browserTools,
+      appendSystemPrompt,
+      terminalProfiles,
+      providers:
+        providers &&
+        Object.fromEntries(
+          Object.entries(providers).map(([id, provider]) => {
+            if (this.worker && !this.worker.providers.some((installed) => installed === id)) {
+              throw new Error(`Provider '${id}' is not installed on this Worker`);
+            }
+            return [id, LogicalProviderSchema.strict().parse(provider)];
+          }),
+        ),
+    };
+    if (enableTerminalAgentHooks === undefined) return this.configStore.patch(supportedPatch);
+    const terminals = this.terminals;
+    if (
+      !terminals ||
+      !this.worker?.providers.includes("codex") ||
+      (enableTerminalAgentHooks && !this.terminalAvailable)
+    ) {
+      throw new Error("Isolated Codex terminal activity is unavailable on this logical Host");
+    }
+    return this.serializeCodexActivity(async () => {
+      if (!enableTerminalAgentHooks) {
+        // Persist the disabled selection before remote removal can fail.
+        terminals.suspendCodexActivity();
+        const updated = await this.configStore.patch({
+          ...supportedPatch,
+          enableTerminalAgentHooks,
+        });
+        this.hasCodexActivitySelection = true;
+        if (this.terminalAvailable) await terminals.applyCodexActivity(false);
+        return updated;
+      }
+      const previouslyEnabled = this.configStore.get().enableTerminalAgentHooks;
+      await terminals.applyCodexActivity(true);
+      try {
+        this.signal.throwIfAborted();
+        const updated = await this.configStore.patch({
+          ...supportedPatch,
+          enableTerminalAgentHooks,
+        });
+        this.hasCodexActivitySelection = true;
+        return updated;
+      } catch (error) {
+        if (!previouslyEnabled) {
+          await terminals.applyCodexActivity(false).catch(() => undefined);
+        }
+        throw error;
+      }
+    });
+  }
+
+  onAgentChange(listener: (record: StoredAgentRecord) => void): () => void {
+    this.agentListeners.add(listener);
+    return () => {
+      this.agentListeners.delete(listener);
+    };
+  }
+
+  async updateAgent(
+    id: string,
+    name?: string,
+    labels?: Record<string, string>,
+  ): Promise<UpdateAgentResult> {
+    const title = name?.trim();
+    const labelPatch = labels && Object.keys(labels).length > 0 ? labels : undefined;
+    if (!title && !labelPatch) {
+      return { accepted: false, error: "Nothing to update (provide name and/or labels)" };
+    }
+    const record = await this.agents.update(id, (current) => ({
+      ...current,
+      ...(title ? { title } : {}),
+      ...(labelPatch ? { labels: applyRecordPatch(current.labels, labelPatch) } : {}),
+      updatedAt: new Date(
+        Math.max(Date.now(), (Date.parse(resolveStoredAgentUpdatedAt(current)) || 0) + 1),
+      ).toISOString(),
+    }));
+    if (!record) return { accepted: false, error: "Agent not found" };
+    for (const listener of this.agentListeners) listener(record);
+    return { accepted: true, error: null };
+  }
+}
+
+interface WorkerGeneration {
+  host: LogicalHost;
+  version: PaseoObservationVersion;
+  revision: number;
+  target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
+  closing?: Promise<void>;
+}
+
+export class CentralWorkerHosts {
+  private readonly active = new Map<string, WorkerGeneration>();
+  private readonly workerSends = new WorkerSendQueue();
+  private readonly shutdown = new AbortController();
+  private snapshot?: PaseoWorkerSnapshot;
+  private observedEpoch = 0;
+  private readonly latestAdmissions = new Map<string, PaseoObservationVersion>();
+  // A confirmed deletion fences in-flight admissions until a complete snapshot
+  // at least as new can enforce the same absence.
+  private readonly purged = new Map<
+    string,
+    { version: PaseoObservationVersion; cleaned: boolean }
+  >();
+  private readonly purging = new Map<string, Promise<void>>();
+  private purgeDiscovery?: Promise<void>;
+  private retryPurgeOnHeartbeat = false;
+
+  constructor(
+    private readonly client: Pick<
+      PaseoAdmissionClient,
+      "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates"
+    >,
+    private readonly home: string,
+    private readonly logger: Logger,
+  ) {
+    this.stateWatch = this.watchWorkerStates();
+  }
+
+  private readonly stateWatch: Promise<void>;
+
+  private async watchWorkerStates(): Promise<void> {
+    const signal = this.shutdown.signal;
+    let backoff = 1_000;
+    while (!signal.aborted) {
+      try {
+        for await (const snapshot of this.client.watchWorkerStates(signal)) {
+          signal.throwIfAborted();
+          if (snapshot) this.applyWorkerSnapshot(snapshot);
+          else if (this.retryPurgeOnHeartbeat) this.schedulePurgeDiscovery();
+          backoff = 1_000;
+        }
+      } catch (err) {
+        if (!signal.aborted) this.logger.debug({ err }, "Worker state stream interrupted");
+      }
+      if (signal.aborted) return;
+      await delay(backoff, undefined, { signal, ref: false }).catch(() => {});
+      backoff = Math.min(backoff * 2, 30_000);
+    }
+  }
+
+  private applyWorkerSnapshot(snapshot: PaseoWorkerSnapshot): void {
+    const { version, workers } = snapshot;
+    if (
+      version.epoch < this.observedEpoch ||
+      (this.snapshot && comparePaseoObservations(version, this.snapshot.version) <= 0)
+    ) {
+      return;
+    }
+    this.observedEpoch = version.epoch;
+    this.snapshot = snapshot;
+    for (const [id, fence] of this.purged) {
+      if (
+        fence.cleaned &&
+        comparePaseoObservations(version, fence.version) >= 0 &&
+        !Object.hasOwn(workers, id)
+      ) {
+        this.purged.delete(id);
+      }
+    }
+    for (const [id, generation] of this.active) {
+      if (comparePaseoObservations(version, generation.version) <= 0) continue;
+      const state = workers[id];
+      if (!state) {
+        this.retire(id, generation, "Worker is no longer present.");
+      } else if (state.state === "released") {
+        this.retire(id, generation, "Worker is released. Wake it in AgentPlatform.");
+      } else {
+        const replaced = "podUid" in state && state.podUid !== generation.target.target.podUid;
+        if (state.revision !== generation.revision || replaced) {
+          this.retire(id, generation, "Worker connection changed. Reconnecting.");
+          if (replaced) generation.host.abandonNativeProcesses();
+        }
+      }
+    }
+    this.schedulePurgeDiscovery();
+  }
+
+  private schedulePurgeDiscovery(): void {
+    if (!this.purgeDiscovery) {
+      this.retryPurgeOnHeartbeat = false;
+      this.purgeDiscovery = this.discoverPurgedWorkers()
+        .catch((err: unknown) => {
+          this.retryPurgeOnHeartbeat = true;
+          if (!this.shutdown.signal.aborted)
+            this.logger.warn({ err }, "Could not discover purged Workers");
+        })
+        .finally(() => {
+          this.purgeDiscovery = undefined;
+        });
+    }
+  }
+
+  private async discoverPurgedWorkers(): Promise<void> {
+    const signal = this.shutdown.signal;
+    const directory = join(this.home, "logical-hosts");
+    let inspected: PaseoWorkerSnapshot | undefined;
+    while (this.snapshot && this.snapshot !== inspected && !signal.aborted) {
+      const entries = await readdir(directory, { withFileTypes: true }).catch(
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return [];
+          throw err;
+        },
+      );
+      inspected = this.snapshot;
+      const known = this.workerSends.heldWorkerIds();
+      for (const id of this.latestAdmissions.keys()) known.add(id);
+      for (const entry of entries) {
+        if (entry.isDirectory() && /^host-ctr-[a-f0-9]{12}$/.test(entry.name)) {
+          known.add(entry.name.slice("host-".length));
+        }
+      }
+      const snapshotAtDiscovery = inspected;
+      const missing = [...known].filter(
+        (id) => !Object.hasOwn(snapshotAtDiscovery.workers, id) && !this.purging.has(id),
+      );
+      for (let i = 0; i < missing.length; i += 1024) {
+        const result = await this.client.purgedWorkers(new Set(missing.slice(i, i + 1024)), signal);
+        signal.throwIfAborted();
+        if (result.version.epoch < this.observedEpoch) continue;
+        this.observedEpoch = result.version.epoch;
+        for (const id of result.workerIds) {
+          const admission = this.latestAdmissions.get(id);
+          const snapshot = this.snapshot;
+          if (
+            (admission && comparePaseoObservations(result.version, admission) <= 0) ||
+            (snapshot &&
+              Object.hasOwn(snapshot.workers, id) &&
+              comparePaseoObservations(result.version, snapshot.version) <= 0)
+          ) {
+            continue;
+          }
+          this.purge(id, directory, result.version);
+        }
+      }
+    }
+  }
+
+  private purge(id: string, directory: string, version: PaseoObservationVersion): void {
+    if (this.purging.has(id)) return;
+    const fence = { version, cleaned: false };
+    this.purged.set(id, fence);
+    const clean = async () => {
+      const generation = this.active.get(id);
+      if (generation) await this.retire(id, generation, "Worker was permanently deleted.");
+      await rm(join(directory, `host-${id}`), { recursive: true, force: true });
+      this.workerSends.purgeHeld(new Set([id]));
+      this.latestAdmissions.delete(id);
+      fence.cleaned = true;
+      const snapshot = this.snapshot;
+      if (
+        snapshot &&
+        comparePaseoObservations(snapshot.version, fence.version) >= 0 &&
+        !Object.hasOwn(snapshot.workers, id)
+      ) {
+        this.purged.delete(id);
+      }
+    };
+    const task = clean()
+      .catch((err: unknown) => {
+        this.retryPurgeOnHeartbeat = true;
+        this.logger.error({ id, err }, "Could not purge Worker Host");
+      })
+      .finally(() => {
+        this.purging.delete(id);
+      });
+    this.purging.set(id, task);
+  }
+
+  private assertCurrentAdmission(admission: PaseoAdmission): void {
+    const { workerId, version, revision, target } = admission;
+    const latest = this.latestAdmissions.get(workerId);
+    if (this.purged.has(workerId) || version.epoch < this.observedEpoch) {
+      throw new Error("Stale Worker admission");
+    }
+    if (latest && comparePaseoObservations(version, latest) < 0) {
+      const active = this.active.get(workerId);
+      if (
+        !active ||
+        active.closing ||
+        active.revision !== revision ||
+        !sameWorkerTarget(active.target, admission)
+      ) {
+        throw new Error("Stale Worker admission");
+      }
+    }
+    const snapshot = this.snapshot;
+    if (!snapshot || comparePaseoObservations(version, snapshot.version) > 0) return;
+    const state = snapshot.workers[workerId];
+    if (
+      !state ||
+      state.revision !== revision ||
+      state.state === "released" ||
+      state.state === "unknown" ||
+      ("podUid" in state && state.podUid !== target.podUid)
+    ) {
+      throw new Error("Stale Worker admission");
+    }
+  }
+
+  async admit(authority: string, password: string, disconnected: AbortSignal) {
+    const signal = AbortSignal.any([this.shutdown.signal, disconnected]);
+    const admission = await this.client.admit(authority, password, signal);
+    const scope = admission.workerId;
+    signal.throwIfAborted();
+    this.assertCurrentAdmission(admission);
+    this.observedEpoch = admission.version.epoch;
+    const latest = this.latestAdmissions.get(scope);
+    if (!latest || comparePaseoObservations(admission.version, latest) > 0) {
+      this.latestAdmissions.set(scope, admission.version);
+    }
+    for (;;) {
+      signal.throwIfAborted();
+      this.assertCurrentAdmission(admission);
+      const prior = this.active.get(scope);
+      if (prior) {
+        const sameTarget =
+          prior.revision === admission.revision && sameWorkerTarget(prior.target, admission);
+        if (!sameTarget || prior.closing) {
+          const closing = this.retire(scope, prior);
+          if (prior.target.target.podUid !== admission.target.podUid) {
+            prior.host.abandonNativeProcesses();
+          }
+          await closing;
+          continue;
+        }
+        if (comparePaseoObservations(admission.version, prior.version) >= 0) {
+          prior.version = admission.version;
+          if (!prior.host.terminalAvailable && admission.terminalUrl !== undefined) {
+            prior.host.terminalAvailable = true;
+            prior.host.restoreCodexActivity();
+          }
+          prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
+        }
+        return {
+          host: prior.host,
+          permissions: admission.permissions,
+          release: prior.host.retainSession(),
+        };
+      }
+      // Keep the scope tied to the AP Worker ID, never to its Pod or the supplied authority.
+      const generation: WorkerGeneration = {
+        version: admission.version,
+        revision: admission.revision,
+        target: {
+          workerId: scope,
+          serverId: admission.serverId,
+          target: admission.target,
+          workerProviders: admission.workerProviders,
+        },
+        host: new LogicalHost(
+          { scope, serverId: admission.serverId, hostname: authority },
+          this.home,
+          this.logger,
+          {
+            target: this.client.bridgeTarget(admission),
+            providers: admission.workerProviders,
+            terminalUrl: admission.terminalUrl,
+            workerSkillsVersion: admission.workerSkillsVersion,
+          },
+          () => this.retire(scope, generation),
+          this.workerSends,
+        ),
+      };
+      this.active.set(scope, generation);
+      return {
+        host: generation.host,
+        permissions: admission.permissions,
+        release: generation.host.retainSession(),
+      };
+    }
+  }
+
+  getRuntimeCleanupCandidates(): RuntimeCleanupCandidate[] {
+    return [...this.active.values()].flatMap(({ host, closing }) =>
+      closing ? [] : host.getRuntimeCleanupCandidates(),
+    );
+  }
+
+  private retire(scope: string, generation: WorkerGeneration, reason?: string): Promise<void> {
+    if (generation.closing) return generation.closing;
+    generation.closing = workerAdmission.exit(async () => {
+      // Publish the fence before aborting sockets or asking the old runtime to close.
+      await Promise.resolve();
+      await generation.host.close();
+      if (this.active.get(scope) === generation) this.active.delete(scope);
+    });
+    generation.host.stopAccepting(reason);
+    void generation.closing.catch(() => {
+      this.logger.error({ scope }, "Could not retire Worker Host runtime");
+    });
+    return generation.closing;
+  }
+
+  async close(): Promise<void> {
+    this.shutdown.abort();
+    await Promise.allSettled(
+      [...this.active.values()].map((generation) =>
+        this.retire(generation.host.identity.scope, generation),
+      ),
+    );
+    await this.stateWatch;
+    await this.purgeDiscovery;
+    await Promise.all(this.purging.values());
+  }
+}

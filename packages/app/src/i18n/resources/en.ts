@@ -700,6 +700,7 @@ export const en = {
     },
     terminal: {
       hostDisconnected: "Host is not connected",
+      workspaceTerminalsUnavailable: "Workspace terminals are unavailable on this host.",
       updateHost: "Update the host to use the native terminal renderer.",
       restoreRequiresUpdate: "Update the host to view terminals.",
       unableToSubscribe: "Unable to subscribe to terminal",
@@ -3231,10 +3232,16 @@ export const en = {
           update: "Update skill",
           delete: "Delete skill",
         },
+        workerManaged:
+          "Inject the paseo-worker-orchestration Skill in the Agent Platform environment’s Skills panel. New sessions discover it at startup. Check installed Skills in Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instructions",
         toolsTitle: "Agent tools",
+        workerCreate: "Create Worker child",
+        workerResult: "Read Worker child result",
+        workerHint:
+          "Disabling applies immediately. Start a new session to pick up tools it never had. Codex retains its original tool definitions on resume.",
       },
       orchestration: {
         title: "Orchestration",

@@ -1,0 +1,74 @@
+name: Central and Worker candidate acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      central_image:
+        description: Central image by digest from the Central candidate artifact
+        required: true
+        type: string
+      worker_image:
+        description: AP resident-worker RepoDigest from the verified release-retag run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  pair:
+    if: github.repository == 'OutsrYingq/paseo' && github.ref == 'refs/heads/main'
+    environment: central-worker-pair
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PASEO_TEST_CENTRAL_IMAGE: ${{ inputs.central_image }}
+      PASEO_TEST_WORKER_BRIDGE_IMAGE: ${{ inputs.worker_image }}
+      ONNXRUNTIME_NODE_INSTALL: skip
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+    steps:
+      - name: Validate the candidate pair
+        run: |
+          [[ "$PASEO_TEST_CENTRAL_IMAGE" =~ ^ghcr\.io/outsryingq/paseo-central@sha256:[0-9a-f]{64}$ ]]
+          [[ "$PASEO_TEST_WORKER_BRIDGE_IMAGE" =~ ^ghcr\.io/lorelum/agent-platform/resident-worker@sha256:[0-9a-f]{64}$ ]]
+          {
+            printf 'Central `%s`\n\nWorker `%s`\n\n' "$PASEO_TEST_CENTRAL_IMAGE" "$PASEO_TEST_WORKER_BRIDGE_IMAGE"
+            printf 'CP admission/state and Codex provider use fixtures. Central and Worker Bridge execute from the listed digests.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Pull exact candidate images
+        env:
+          CENTRAL_GHCR_TOKEN: ${{ github.token }}
+          AP_GHCR_USERNAME: ${{ vars.AP_GHCR_READ_USERNAME }}
+          AP_GHCR_READ_TOKEN: ${{ secrets.AP_GHCR_READ_TOKEN }}
+        run: |
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$CENTRAL_GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$PASEO_TEST_CENTRAL_IMAGE"
+          if [[ -n "$AP_GHCR_READ_TOKEN" ]]; then
+            : "${AP_GHCR_USERNAME:?Set AP_GHCR_READ_USERNAME to the read-only GHCR credential owner}"
+            printf '%s' "$AP_GHCR_READ_TOKEN" | docker login ghcr.io --username "$AP_GHCR_USERNAME" --password-stdin
+          fi
+          docker pull --platform linux/amd64 "$PASEO_TEST_WORKER_BRIDGE_IMAGE"
+
+      - name: Install and build test-client dependencies
+        run: |
+          node scripts/npm-retry.mjs ci
+          npm run build:server-deps
+
+      - name: Exercise Central and Worker with CP admission fixture
+        run: |
+          npm exec --workspace=@getpaseo/server -- vitest run src/server/worker-host-runtime.local.e2e.test.ts --bail=1

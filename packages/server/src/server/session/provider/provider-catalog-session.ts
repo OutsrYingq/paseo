@@ -60,6 +60,7 @@ export interface ProviderCatalogSessionHost {
 export interface ProviderCatalogSessionOptions {
   host: ProviderCatalogSessionHost;
   providerSnapshotManager: ProviderSnapshotManager;
+  resolveWorkerCwd?: (cwd: string) => Promise<string>;
   logger: pino.Logger;
 }
 
@@ -74,11 +75,13 @@ export class ProviderCatalogSession {
   private readonly host: ProviderCatalogSessionHost;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
   private readonly logger: pino.Logger;
+  private readonly resolveWorkerCwd?: (cwd: string) => Promise<string>;
   private unsubscribeSnapshotEvents: (() => void) | null = null;
 
   constructor(options: ProviderCatalogSessionOptions) {
     this.host = options.host;
     this.providerSnapshotManager = options.providerSnapshotManager;
+    this.resolveWorkerCwd = options.resolveWorkerCwd;
     this.logger = options.logger;
   }
 
@@ -209,7 +212,10 @@ export class ProviderCatalogSession {
   async handleListProviderModelsRequest(
     msg: Extract<SessionInboundMessage, { type: "list_provider_models_request" }>,
   ): Promise<void> {
-    const cwd = resolveCatalogRequestCwd(msg.cwd);
+    const cwd =
+      this.resolveWorkerCwd && msg.cwd?.trim()
+        ? await this.resolveWorkerCwd(msg.cwd)
+        : resolveCatalogRequestCwd(msg.cwd);
     const fetchedAt = new Date().toISOString();
 
     const entry = await this.getProviderSnapshotEntryForRead(cwd, msg.provider);
@@ -266,7 +272,10 @@ export class ProviderCatalogSession {
     msg: Extract<SessionInboundMessage, { type: "list_provider_modes_request" }>,
   ): Promise<void> {
     const fetchedAt = new Date().toISOString();
-    const cwd = resolveCatalogRequestCwd(msg.cwd);
+    const cwd =
+      this.resolveWorkerCwd && msg.cwd?.trim()
+        ? await this.resolveWorkerCwd(msg.cwd)
+        : resolveCatalogRequestCwd(msg.cwd);
     const entry = await this.getProviderSnapshotEntryForRead(cwd, msg.provider);
 
     if (!entry) {
@@ -338,7 +347,7 @@ export class ProviderCatalogSession {
     return entry;
   }
 
-  private buildDraftAgentSessionConfig(draftConfig: {
+  private async buildDraftAgentSessionConfig(draftConfig: {
     provider: AgentProvider;
     cwd: string;
     modeId?: string;
@@ -346,12 +355,14 @@ export class ProviderCatalogSession {
     thinkingOptionId?: string;
     featureValues?: Record<string, unknown>;
     providerOptions?: ProviderOptions;
-  }): AgentSessionConfig {
+  }): Promise<AgentSessionConfig> {
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
     const { providerOptions } = foldFeatureValues(draftConfig);
     return {
       provider: draftConfig.provider,
-      cwd: expandTilde(draftConfig.cwd),
+      cwd: this.resolveWorkerCwd
+        ? await this.resolveWorkerCwd(draftConfig.cwd)
+        : expandTilde(draftConfig.cwd),
       ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
       ...(draftConfig.model ? { model: draftConfig.model } : {}),
       ...(draftConfig.thinkingOptionId ? { thinkingOptionId: draftConfig.thinkingOptionId } : {}),
@@ -366,7 +377,7 @@ export class ProviderCatalogSession {
     const provider = msg.draftConfig.provider;
     try {
       const { controls, options } = await this.host.listDraftControls(
-        this.buildDraftAgentSessionConfig(msg.draftConfig),
+        await this.buildDraftAgentSessionConfig(msg.draftConfig),
       );
       this.host.emit({
         type: "provider.controls.list.response",
@@ -391,7 +402,7 @@ export class ProviderCatalogSession {
     const fetchedAt = new Date().toISOString();
     try {
       const { controls, options } = await this.host.listDraftControls(
-        this.buildDraftAgentSessionConfig(msg.draftConfig),
+        await this.buildDraftAgentSessionConfig(msg.draftConfig),
       );
       this.host.emit({
         type: "list_provider_features_response",
@@ -454,8 +465,17 @@ export class ProviderCatalogSession {
   async handleGetProvidersSnapshotRequest(
     msg: Extract<SessionInboundMessage, { type: "get_providers_snapshot_request" }>,
   ): Promise<void> {
-    const cwd = msg.cwd?.trim() ? resolveSnapshotCwd(expandTilde(msg.cwd)) : undefined;
-    const snapshot = this.visibleSnapshot(this.providerSnapshotManager.getSnapshot(cwd));
+    let cwd: string | undefined;
+    if (msg.cwd?.trim()) {
+      cwd = this.resolveWorkerCwd
+        ? await this.resolveWorkerCwd(msg.cwd)
+        : resolveSnapshotCwd(expandTilde(msg.cwd));
+    }
+    const snapshot = this.visibleSnapshot(
+      this.resolveWorkerCwd && cwd === undefined
+        ? await this.providerSnapshotManager.getWorkerSettingsSnapshot()
+        : this.providerSnapshotManager.getSnapshot(cwd),
+    );
     this.host.emit({
       type: "get_providers_snapshot_response",
       payload: {
@@ -470,7 +490,7 @@ export class ProviderCatalogSession {
   ): Promise<void> {
     if (msg.cwd) {
       await this.providerSnapshotManager.refreshSnapshotForCwd({
-        cwd: expandTilde(msg.cwd),
+        cwd: this.resolveWorkerCwd ? await this.resolveWorkerCwd(msg.cwd) : expandTilde(msg.cwd),
         providers: msg.providers,
       });
     } else {

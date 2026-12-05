@@ -1,3 +1,12 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import pino from "pino";
+import type { LogicalHost } from "../logical-hosts.js";
+import { WorkerAuthority } from "../paseo-admission.js";
+import { createStub } from "../test-utils/class-mocks.js";
+import { FileBackedWorkspaceRegistry } from "../workspace-registry.js";
+import { WorkerBrowserGrants } from "./worker-grants.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type {
   BrowserAutomationCommand,
@@ -10,6 +19,205 @@ import { BrowserToolsBroker, type BrowserHostClient } from "./broker.js";
 
 const BROWSER_ID = "11111111-1111-4111-8111-111111111111";
 const SECOND_BROWSER_ID = "22222222-2222-4222-8222-222222222222";
+const BROWSER_NOT_CONNECTED = {
+  ok: false,
+  error: { code: "browser_no_host", retryable: true },
+} as const;
+
+test("Worker fixture receipts require the admitted Host, exact source, workspace and tab", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-browser-"));
+  const pod = new AbortController();
+  try {
+    const workspaces = new FileBackedWorkspaceRegistry(
+      join(root, "workspaces.json"),
+      pino({ level: "silent" }),
+    );
+    for (const workspaceId of ["one", "two"]) {
+      await workspaces.upsert({
+        workspaceId,
+        projectId: "project",
+        cwd: `/workspace/${workspaceId}`,
+        kind: "directory",
+        displayName: workspaceId,
+        title: null,
+        branch: null,
+        worktreeRoot: null,
+        baseBranch: null,
+        isPaseoOwnedWorktree: false,
+        mainRepoRoot: null,
+        autoArchivedChangeRequestUrl: null,
+        pinnedAt: null,
+        metadata: {},
+        background: false,
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+        archivedAt: null,
+      });
+    }
+    const host = createStub<LogicalHost>({ workspaces, signal: pod.signal });
+    const otherHost = createStub<LogicalHost>({ workspaces, signal: pod.signal });
+    const owner = new WorkerAuthority(host, ["workspace.write"]);
+    const sibling = new WorkerAuthority(host, ["workspace.write"]);
+    const readonly = new WorkerAuthority(host, ["workspace.read"]);
+    const grants = new WorkerBrowserGrants(host);
+    const selected = new FakeBrowserHostClient("selected");
+    const other = new FakeBrowserHostClient("other");
+    const disconnect = new AbortController();
+    await grants.register(
+      owner,
+      { workspaceId: "one", browserId: BROWSER_ID },
+      selected,
+      disconnect.signal,
+    );
+    const input = {
+      workspaceId: "one",
+      cwd: "/workspace/one",
+      command: { command: "list_tabs", args: {} },
+    } as const;
+    const execute = (
+      authority: WorkerAuthority,
+      request: Parameters<WorkerBrowserGrants["execute"]>[1] = input,
+    ) => grants.execute(authority, request, () => {});
+    await expect(execute(new WorkerAuthority(otherHost, ["workspace.write"]))).rejects.toThrow(
+      "admitted Host",
+    );
+    await expect(execute(readonly)).rejects.toThrow("workspace.write");
+    await expect(execute(sibling)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
+    await expect(
+      execute(owner, { ...input, workspaceId: "two", cwd: "/workspace/two" }),
+    ).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
+    await expect(
+      execute(owner, {
+        ...input,
+        command: { command: "snapshot", args: { browserId: SECOND_BROWSER_ID } },
+      }),
+    ).rejects.toThrow("outside");
+    const revokeOther = await grants.register(
+      sibling,
+      { workspaceId: "one", browserId: SECOND_BROWSER_ID },
+      other,
+      pod.signal,
+    );
+    await expect(execute(owner)).rejects.toThrow("Multiple Desktop clients");
+    expect(selected.receivedRequests).toEqual([]);
+    expect(other.receivedRequests).toEqual([]);
+    revokeOther();
+
+    const pending = execute(owner);
+    await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(1));
+    const requestId = selected.receivedRequests[0]!.requestId;
+    const reply: BrowserAutomationExecuteResponse = {
+      type: "browser.automation.execute.response",
+      payload: { requestId, ok: true, result: { command: "list_tabs", tabs: [] } },
+    };
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: {
+          requestId,
+          ok: false,
+          error: {
+            code: "browser_unknown_error",
+            message: "Unowned reply",
+            retryable: false,
+          },
+        },
+      },
+      [other.id],
+    );
+    grants.receiveResponse(reply, [selected.id]);
+    await expect(pending).resolves.toMatchObject({ ok: true, result: { command: "list_tabs" } });
+
+    const interrupted = execute(owner);
+    const rejection = expect(interrupted).rejects.toThrow("grant changed");
+    await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(2));
+    disconnect.abort();
+    await rejection;
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
+
+    await grants.register(
+      owner,
+      { workspaceId: "one", browserId: BROWSER_ID },
+      selected,
+      pod.signal,
+    );
+    await workspaces.update("one", (workspace) => ({
+      ...workspace,
+      untrustedSource: {
+        kind: "change_request",
+        forge: "github",
+        number: 1,
+        headRepository: "fixture",
+      },
+    }));
+    await expect(execute(owner)).rejects.toThrow("Scripts are blocked");
+    await workspaces.update("one", (workspace) => ({ ...workspace, untrustedSource: undefined }));
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
+
+    const instanceId = "same-desktop-instance";
+    const desktop = new FakeBrowserHostClient("stock-desktop", { instanceId });
+    const secondDesktop = new FakeBrowserHostClient("stock-desktop-reconnect", { instanceId });
+    const revokeDesktop = grants.registerDesktop(owner, desktop, pod.signal);
+    const revokeSecondDesktop = grants.registerDesktop(sibling, secondDesktop, pod.signal);
+    await expect(
+      execute(owner, { ...input, command: { command: "new_tab", args: {} } }),
+    ).rejects.toThrow("unavailable to Worker agents");
+    const existing = execute(owner);
+    await vi.waitFor(() => expect(desktop.receivedRequests).toHaveLength(1));
+    expect(desktop.receivedRequests[0]).toMatchObject({
+      workspaceId: "one",
+      command: { command: "list_tabs" },
+    });
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: desktop.receivedRequests[0]!.requestId },
+      },
+      [desktop.id],
+    );
+    await expect(existing).resolves.toMatchObject({ ok: true, result: { command: "list_tabs" } });
+    const secondRequest = execute(sibling);
+    await vi.waitFor(() => expect(secondDesktop.receivedRequests).toHaveLength(1));
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: secondDesktop.receivedRequests[0]!.requestId },
+      },
+      [secondDesktop.id],
+    );
+    await expect(secondRequest).resolves.toMatchObject({
+      ok: true,
+      result: { command: "list_tabs" },
+    });
+    expect(desktop.receivedRequests).toHaveLength(1);
+    revokeSecondDesktop();
+    revokeDesktop();
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
+
+    await grants.register(
+      owner,
+      { workspaceId: "one", browserId: BROWSER_ID },
+      selected,
+      pod.signal,
+    );
+    const retiring = execute(owner);
+    const retired = expect(retiring).rejects.toThrow("admitted Host");
+    await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(3));
+    pod.abort();
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: selected.receivedRequests[2]!.requestId },
+      },
+      [selected.id],
+    );
+    await retired;
+    await expect(execute(owner)).rejects.toThrow("admitted Host");
+  } finally {
+    pod.abort();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 class FakeBrowserHostClient implements BrowserHostClient {
   public readonly receivedRequests: BrowserAutomationExecuteRequest[] = [];

@@ -708,6 +708,8 @@ export const es: TranslationResources = {
     terminal: {
       hostDisconnected: "Hostno está conectado",
       updateHost: "Actualiza el host para usar el renderizador de terminal nativo.",
+      workspaceTerminalsUnavailable:
+        "Las terminales del espacio de trabajo no están disponibles en este host.",
       restoreRequiresUpdate: "Actualiza el host para ver las terminales.",
       unableToSubscribe: "No se puede suscribir al terminal",
       fileUploaded: "Archivo subido",
@@ -3164,10 +3166,16 @@ export const es: TranslationResources = {
           update: "Actualizar habilidad",
           delete: "Eliminar habilidad",
         },
+        workerManaged:
+          "Inyecte la habilidad paseo-worker-orchestration en el panel Skills del entorno de Agent Platform. Las sesiones nuevas la detectan al iniciar. Consulte las habilidades instaladas en Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instrucciones",
         toolsTitle: "Herramientas de agentes",
+        workerCreate: "Crear agente secundario del Worker",
+        workerResult: "Leer el resultado del agente secundario",
+        workerHint:
+          "La desactivación es inmediata. Inicie una sesión nueva para obtener herramientas que antes no tenía. Codex conserva las definiciones originales al reanudar.",
       },
       orchestration: {
         title: "Orquestación",

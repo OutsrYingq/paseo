@@ -2,7 +2,13 @@ import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:chi
 import type { Logger } from "pino";
 
 import { spawnProcess } from "../../../utils/spawn.js";
-import { terminateWithTreeKill } from "../../../utils/tree-kill.js";
+import type { WorkerBridgeProcess } from "../../worker-bridge-process.js";
+import {
+  terminateNativeRpc,
+  writeNativeRpc,
+  type NativeRpcProcess,
+  type NativeExitSignal,
+} from "./native-rpc-process.js";
 import { JsonlFrameDecoder, ProviderStreamLimitError } from "./jsonl-frame-decoder.js";
 export { supportsJsonlRpcProtocolV2 } from "./jsonl-frame-decoder.js";
 
@@ -44,17 +50,20 @@ interface PendingRequest {
 
 export interface JsonlRpcExit {
   code: number | null;
-  signal: NodeJS.Signals | null;
+  signal: NativeExitSignal;
   error: Error;
+  intentional?: boolean;
 }
 
-export interface JsonlRpcProcessOptions {
-  launch: JsonlRpcLaunch;
+export type JsonlRpcProcessOptions = {
   logger: Logger;
   diagnosticName?: string;
   defaultRequestTimeoutMs?: number;
-  spawn?: (launch: JsonlRpcLaunch) => ChildProcessWithoutNullStreams;
-}
+  requireConfirmedExit?: boolean;
+} & (
+  | { launch: JsonlRpcLaunch; spawn?: (launch: JsonlRpcLaunch) => ChildProcessWithoutNullStreams }
+  | { worker: WorkerBridgeProcess }
+);
 
 function assertChildWithPipes(
   child: ChildProcess,
@@ -76,7 +85,7 @@ function spawnJsonlRpcProcess(launch: JsonlRpcLaunch): ChildProcessWithoutNullSt
 }
 
 export class JsonlRpcProcess {
-  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly child: NativeRpcProcess;
   private readonly diagnosticName: string;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly messageSubscribers = new Set<(message: Record<string, unknown>) => void>();
@@ -108,7 +117,10 @@ export class JsonlRpcProcess {
         );
       },
     });
-    this.child = (options.spawn ?? spawnJsonlRpcProcess)(options.launch);
+    this.child =
+      "worker" in options
+        ? options.worker
+        : (options.spawn ?? spawnJsonlRpcProcess)(options.launch);
     this.child.stdout.on("data", (chunk) => {
       this.handleStdoutChunk(chunk);
     });
@@ -119,10 +131,11 @@ export class JsonlRpcProcess {
       }
     });
     this.child.stdin.on("error", (error) => {
-      this.handleStdinError(error);
+      void this.handleStdinError(error);
     });
     this.child.on("error", (error) => {
-      this.failAll(error instanceof Error ? error : new Error(String(error)));
+      if ("worker" in options) this.reportEnd({ code: null, signal: null, error });
+      else this.failAll(error);
     });
     this.child.on("exit", (code, signal) => {
       this.exited = true;
@@ -131,11 +144,12 @@ export class JsonlRpcProcess {
         new Error(
           `${this.diagnosticName} process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderrBuffer}`.trim(),
         );
-      const exit = { code, signal, error };
-      for (const subscriber of this.exitSubscribers) {
-        subscriber(exit);
-      }
-      this.failAll(error);
+      this.reportEnd({
+        code,
+        signal,
+        error,
+        intentional: "worker" in options && options.worker.intentionallyTerminated,
+      });
     });
   }
 
@@ -157,7 +171,7 @@ export class JsonlRpcProcess {
     command: { type: string; [key: string]: unknown },
     timeoutMs?: number | null,
   ): { id: string; promise: Promise<unknown> } {
-    if (this.disposed) {
+    if (this.disposed || this.closing) {
       return {
         id: "",
         promise: Promise.reject(new Error(`${this.diagnosticName} process is closed`)),
@@ -223,25 +237,40 @@ export class JsonlRpcProcess {
   }
 
   send(message: Record<string, unknown>): void {
-    if (this.disposed) {
+    if (this.disposed || this.closing) {
       return;
     }
     if (this.child.stdin.destroyed || !this.child.stdin.writable) {
-      this.handleStdinError(new Error(`${this.diagnosticName} stdin is not writable`));
+      void this.handleStdinError(new Error(`${this.diagnosticName} stdin is not writable`));
       return;
     }
     try {
-      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+      writeNativeRpc(this.child, `${JSON.stringify(message)}\n`);
     } catch (error) {
-      this.handleStdinError(error);
+      void this.handleStdinError(error);
     }
   }
 
   async close(error = new Error(`${this.diagnosticName} process is closed`)): Promise<void> {
-    if (this.disposed) return;
-    this.failAll(error);
-    this.closing = this.terminate();
+    if (this.closing) return this.closing;
+    if ("worker" in this.options) {
+      this.closing = this.closeWorker(error);
+    } else {
+      if (this.exited || (this.disposed && !this.options.requireConfirmedExit)) return;
+      this.failAll(error);
+      this.closing = this.terminate();
+    }
     await this.closing;
+  }
+
+  private async closeWorker(error: Error): Promise<void> {
+    try {
+      await this.terminate();
+    } catch (failure) {
+      this.failAll(failure instanceof Error ? failure : new Error(String(failure)));
+      throw failure;
+    }
+    this.failAll(error);
   }
 
   private async terminate(): Promise<void> {
@@ -250,7 +279,7 @@ export class JsonlRpcProcess {
     } catch {
       // Ignore cleanup races.
     }
-    const result = await terminateWithTreeKill(this.child, {
+    const result = await terminateNativeRpc(this.child, {
       gracefulTimeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
       forceTimeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS,
       onForceSignal: () => {
@@ -261,11 +290,19 @@ export class JsonlRpcProcess {
       },
     });
     if (result === "kill-timeout") {
+      if (this.options.requireConfirmedExit) {
+        throw new Error(`${this.diagnosticName} process did not report exit after SIGKILL`);
+      }
       this.options.logger.warn(
         { timeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS },
         `${this.diagnosticName} process did not report exit after SIGKILL`,
       );
     }
+  }
+
+  private reportEnd(exit: JsonlRpcExit): void {
+    for (const subscriber of this.exitSubscribers) subscriber(exit);
+    this.failAll(exit.error);
   }
 
   private handleStdoutChunk(chunk: Buffer | string): void {
@@ -308,13 +345,17 @@ export class JsonlRpcProcess {
     pending.resolve(response.data);
   }
 
-  private handleStdinError(error: unknown): void {
+  private async handleStdinError(error: unknown): Promise<void> {
     if (this.disposed) {
       return;
     }
     const err = error instanceof Error ? error : new Error(String(error));
     this.options.logger.warn({ err }, `${this.diagnosticName} stdin write failed`);
-    void this.close(err);
+    try {
+      await this.close(err);
+    } catch (failure) {
+      this.options.logger.warn({ err: failure }, `Failed to close ${this.diagnosticName}`);
+    }
   }
 
   private failAll(error: Error): void {

@@ -708,6 +708,7 @@ export const ja: TranslationResources = {
     terminal: {
       hostDisconnected: "ホストが接続されていません",
       updateHost: "ネイティブターミナルを使用するにはホストを更新してください。",
+      workspaceTerminalsUnavailable: "このホストではワークスペースのターミナルを使用できません。",
       restoreRequiresUpdate: "ターミナルを表示するにはホストを更新してください。",
       unableToSubscribe: "ターミナルに接続できません",
       fileUploaded: "ファイルをアップロードしました",
@@ -3126,10 +3127,16 @@ export const ja: TranslationResources = {
           update: "スキルを更新",
           delete: "スキルを削除",
         },
+        workerManaged:
+          "Agent Platform の環境にある Skills パネルから paseo-worker-orchestration スキルを注入します。新しいセッションは起動時にこのスキルを検出します。インストール済みのスキルは Agent Platform で確認できます。",
       },
       tools: {
         instructionsTitle: "指示",
         toolsTitle: "エージェントツール",
+        workerCreate: "Worker の子エージェントを作成",
+        workerResult: "子エージェントの結果を取得",
+        workerHint:
+          "無効化はすぐに反映されます。これまで使えなかったツールを使うには、新しいセッションを起動してください。Codex は再開時に元のツール定義を保持します。",
       },
       orchestration: {
         title: "オーケストレーション",

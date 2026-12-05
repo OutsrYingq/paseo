@@ -20,6 +20,52 @@ import type { TerminalManager, TerminalsChangedEvent } from "./terminal-manager.
 import { isSameOrDescendantPath } from "../server/path-utils.js";
 import { PluginSessionSocket } from "../server/plugins/session-socket.js";
 import { TerminalWorkerIncompatibleError } from "./terminal-worker-pool.js";
+import { createApTerminalManager } from "./ap-terminal-manager.js";
+
+test("rejects a registered Worker workspace ID paired with another workspace directory", async () => {
+  const sent: SessionOutboundMessage[] = [];
+  const controller = createController({
+    terminalManager: createApTerminalManager({
+      url: "https://localhost:4602/v1/terminal",
+      workerId: "ctr-000000000000",
+      target: {
+        url: "wss://localhost:4601/v1/process",
+        tlsServerName: "localhost",
+        podUid: "fixture",
+        workerCaFile: "",
+        clientCertFile: "",
+        clientKeyFile: "",
+      },
+      signal: AbortSignal.abort(),
+    }),
+    emit: (message) => sent.push(message),
+    emitBinary: vi.fn(),
+    hasBinaryChannel: () => true,
+    isPathWithinRoot: isSameOrDescendantPath,
+    sessionLogger: createLogger(),
+    requireRegisteredWorkspace: true,
+    listTerminalWorkspaceRefs: async () => [
+      { workspaceId: "ws-a", cwd: "/workspace/a" },
+      { workspaceId: "ws-b", cwd: "/workspace/b" },
+    ],
+  });
+  await controller.dispatch({
+    type: "create_terminal_request",
+    cwd: "/workspace/b",
+    workspaceId: "ws-a",
+    requestId: "cross-workspace",
+  });
+  expect(sent).toEqual([
+    {
+      type: "create_terminal_response",
+      payload: {
+        terminal: null,
+        error: "Worker terminal requires a matching active workspace ID and directory",
+        requestId: "cross-workspace",
+      },
+    },
+  ]);
+});
 
 interface ReplayFixture {
   data: Uint8Array;

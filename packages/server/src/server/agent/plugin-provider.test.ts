@@ -1992,6 +1992,30 @@ describe("PluginAgentClientRegistry", () => {
     await registry.shutdown();
   });
 
+  test("resumes with the complete encoded handle when stored metadata lost empty objects", async () => {
+    const harness = createProviderHarness({ capabilities: ["session.persistence"] });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const client = registry.clients()[harness.registration.id]!;
+    const { id: provider } = harness.registration;
+    const persistence = { version: 2, data: { token: "root", assets: {} } };
+    try {
+      await client.resumeSession(
+        {
+          provider,
+          sessionId: `plugin:${JSON.stringify(persistence)}`,
+          metadata: { pluginProviderPersistence: { version: 2, data: { token: "root" } } },
+        },
+        { provider, cwd: "/workspace" },
+      );
+      expect(harness.inputs).toContainEqual(
+        expect.objectContaining({ type: "session.open", persistence }),
+      );
+    } finally {
+      await registry.shutdown();
+    }
+  });
+
   test("terminalizes an active turn exactly once when its plugin provider is removed", async () => {
     const harness = createProviderHarness({ completeTurn: false });
     const registry = new PluginAgentClientRegistry(createTestLogger());

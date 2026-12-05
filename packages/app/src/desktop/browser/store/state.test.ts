@@ -208,4 +208,18 @@ describe("normalizeBrowserIndexState", () => {
     const rehydrated = normalizeBrowserIndexState(persisted);
     expect(rehydrated.browsersById.b1?.routingMode).toBe("local");
   });
+
+  it("defaults confirmed tunnel-less Worker tabs to local without persisting or overriding a choice", () => {
+    const tab = createBrowserRecord({
+      browserId: "worker-tab",
+      initialUrl: "http://localhost:3000",
+      now: 0,
+    });
+    expect(resolveBrowserRoutingMode(tab, true, false)).toBe("local");
+    expect(resolveBrowserRoutingMode(tab, true, true)).toBe("host");
+    expect(resolveBrowserRoutingMode(tab, true, null)).toBe("host");
+    expect(resolveBrowserRoutingMode({ routingMode: "host" }, true, false)).toBe("host");
+    expect(resolveBrowserRoutingMode({ routingMode: "local" }, true, true)).toBe("local");
+    expect(tab.routingMode).toBeUndefined();
+  });
 });

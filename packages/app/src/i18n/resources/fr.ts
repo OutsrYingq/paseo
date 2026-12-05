@@ -708,6 +708,8 @@ export const fr: TranslationResources = {
     terminal: {
       hostDisconnected: "L’hôte n’est pas connecté",
       updateHost: "Mettez à jour l’hôte pour utiliser le rendu natif du terminal.",
+      workspaceTerminalsUnavailable:
+        "Les terminaux de l’espace de travail ne sont pas disponibles sur cet hôte.",
       restoreRequiresUpdate: "Mettez à jour l’hôte pour afficher les terminaux.",
       unableToSubscribe: "Impossible de s’abonner au terminal",
       fileUploaded: "Fichier envoyé",
@@ -3166,10 +3168,16 @@ export const fr: TranslationResources = {
           update: "Mettre à jour le skill",
           delete: "Supprimer le skill",
         },
+        workerManaged:
+          "Injectez le skill paseo-worker-orchestration depuis le panneau Skills de l’environnement Agent Platform. Les nouvelles sessions le détectent au démarrage. Consultez les skills installés dans Agent Platform.",
       },
       tools: {
         instructionsTitle: "Instructions",
         toolsTitle: "Outils des agents",
+        workerCreate: "Créer un agent enfant du Worker",
+        workerResult: "Lire le résultat de l’agent enfant",
+        workerHint:
+          "La désactivation est immédiate. Démarrez une nouvelle session pour obtenir les outils qu’elle n’avait pas. Codex conserve ses définitions d’outils initiales à la reprise.",
       },
       orchestration: {
         title: "Orchestration",

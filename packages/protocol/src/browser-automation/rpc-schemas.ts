@@ -492,6 +492,20 @@ export const BrowserAutomationDialogEventSchema = z.object({
   promptText: z.string().optional(),
   timestamp: z.number(),
 });
+// Worker automation runs in a user-approved, isolated local fixture tab.
+export const WORKER_BROWSER_COMMANDS = [
+  "list_tabs",
+  "snapshot",
+  "click",
+  "fill",
+  "wait",
+  "type",
+  "keypress",
+  "select",
+  "hover",
+  "drag",
+  "scroll",
+] as const satisfies readonly z.infer<typeof BrowserAutomationCommandNameSchema>[];
 
 export const BrowserAutomationExecuteRequestSchema = z
   .object({

@@ -26,7 +26,7 @@ interface DiscoverableAgent {
 export class AgentDirectory {
   constructor(
     private readonly deps: {
-      manager: Pick<AgentManager, "listAgents">;
+      manager?: Pick<AgentManager, "listAgents">;
       storage: Pick<
         AgentStorage,
         "get" | "listActive" | "listByWorkspaces" | "lastUserMessageAtByWorkspace"
@@ -44,7 +44,7 @@ export class AgentDirectory {
     workspaceIds?: Iterable<string>,
   ): Promise<Map<string, string>> {
     const requested = workspaceIds ? new Set(workspaceIds) : undefined;
-    const live = this.deps.manager.listAgents();
+    const live = this.deps.manager?.listAgents() ?? [];
     const times = new Map(
       await this.deps.storage.lastUserMessageAtByWorkspace(requested, {
         excludeAgentIds: live.map((agent) => agent.id),
@@ -104,7 +104,7 @@ export class AgentDirectory {
     includeUnavailablePersisted?: boolean;
   }): Promise<AgentSnapshotPayload[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
-    const live = this.deps.manager.listAgents();
+    const live = this.deps.manager?.listAgents() ?? [];
     const liveIds = new Set(live.map((agent) => agent.id));
     const labels = Object.entries(filter?.labels ?? {});
     const visibility = filter?.includeBackground ?? false;

@@ -566,7 +566,15 @@ export const OmpRuntimeEventSchema = z.discriminatedUnion("type", [
       error: z.object({ message: z.string() }).passthrough().optional(),
     })
     .passthrough(),
-  z.object({ type: z.literal("process_exit"), error: z.string() }).passthrough(),
+  z
+    .object({
+      type: z.literal("process_exit"),
+      error: z.string(),
+      exited: z.boolean().optional(),
+      clean: z.boolean().optional(),
+      intentional: z.boolean().optional(),
+    })
+    .passthrough(),
   OmpSubagentLifecycleEventSchema,
   OmpSubagentProgressEventSchema,
   OmpSubagentEventSchema,

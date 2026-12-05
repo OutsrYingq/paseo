@@ -7,6 +7,7 @@ import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./pr
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
+import { sameWorkerOmpFile } from "./providers/omp/runtime.js";
 import { AgentTurnChangedError } from "./agent-prompt.js";
 import {
   continuesAssistantMessage,
@@ -138,7 +139,13 @@ import {
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
-import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
+import {
+  buildConfigOverrides,
+  buildSessionConfig,
+  extractAttention,
+  extractTimestamps,
+} from "../persistence-hooks.js";
+import { workerAdmission } from "../paseo-admission.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 15_000;
@@ -174,6 +181,41 @@ export class AgentManagerShuttingDownError extends Error {
     this.name = "AgentManagerShuttingDownError";
   }
 }
+
+/** A Worker refresh refused before touching the native session. */
+export class WorkerRefreshRejectedError extends Error {}
+
+export class WorkerRefreshScopeChangedError extends WorkerRefreshRejectedError {}
+
+export interface WorkerRefreshScope {
+  provider: "codex" | "omp";
+  workspaceId: string;
+  cwd: string;
+}
+
+function assertWorkerRefreshScope(
+  agentId: string,
+  actual: {
+    provider: string;
+    workspaceId?: string | null;
+    cwd: string;
+    labels: Readonly<Record<string, string>>;
+  },
+  expected: WorkerRefreshScope | undefined,
+): void {
+  if (
+    expected &&
+    (actual.provider !== expected.provider ||
+      actual.workspaceId !== expected.workspaceId ||
+      actual.cwd !== expected.cwd ||
+      Object.hasOwn(actual.labels, PARENT_AGENT_ID_LABEL))
+  ) {
+    throw new WorkerRefreshScopeChangedError(`Worker refresh target changed: ${agentId}`);
+  }
+}
+
+/** A persisted Worker session is stopped and will load configuration when reopened. */
+export class WorkerRefreshNextStartError extends Error {}
 
 type RunCancellationCause = "reload" | "replace" | "rewind" | "stop";
 
@@ -223,6 +265,48 @@ interface ResumeAgentOptions {
   owner?: AgentOwner;
   background?: boolean;
   attention?: AttentionState;
+}
+
+type WorkerResumeOverrides = Pick<
+  Partial<AgentSessionConfig>,
+  "model" | "modeId" | "thinkingOptionId"
+>;
+
+interface WorkerLoadOptions {
+  purpose?: AgentResumePurpose;
+  broadcastTimeline?: boolean;
+  resumeOverrides?: WorkerResumeOverrides;
+}
+
+interface WorkerRestoreOptions {
+  expectedHandle?: AgentPersistenceHandle;
+  resumeOverrides?: WorkerResumeOverrides;
+}
+
+function getWorkerResumeHandle(
+  provider: AgentProvider,
+  handle: AgentPersistenceHandle | null | undefined,
+): AgentPersistenceHandle | undefined {
+  if (
+    !handle?.sessionId ||
+    handle.provider !== provider ||
+    (provider !== "codex" && provider !== "omp") ||
+    (provider === "omp" && !handle.nativeHandle)
+  ) {
+    return undefined;
+  }
+  return handle;
+}
+
+function matchesWorkerHandle(
+  expected: AgentPersistenceHandle,
+  actual: AgentPersistenceHandle | null | undefined,
+): boolean {
+  return (
+    actual?.provider === expected.provider &&
+    actual.sessionId === expected.sessionId &&
+    (expected.provider !== "omp" || sameWorkerOmpFile(actual.nativeHandle, expected.nativeHandle))
+  );
 }
 
 interface PluginToolCall {
@@ -427,6 +511,11 @@ export interface AgentManagerOptions {
   providerDefinitions?: ProviderEnabledMap;
   idFactory?: () => string;
   registry?: AgentStorage;
+  /** Resolve current placement inside the lifecycle lane before starting a Worker process. */
+  resolveWorkerWorkspaceCwd?: (
+    workspaceId: string | null | undefined,
+    purpose?: AgentResumePurpose,
+  ) => Promise<string>;
   onAgentAttention?: AgentAttentionCallback;
   onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   timelineStore?: InMemoryAgentTimelineStore;
@@ -992,6 +1081,7 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly collectingRuntimes = new Set<string>();
+  private readonly refreshingWorkerRuntimes = new Set<string>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -1011,9 +1101,11 @@ export class AgentManager {
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
+  private readonly resolveWorkerWorkspaceCwd?: AgentManagerOptions["resolveWorkerWorkspaceCwd"];
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
+    this.resolveWorkerWorkspaceCwd = options.resolveWorkerWorkspaceCwd;
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -1508,6 +1600,7 @@ export class AgentManager {
     if (client.listCommands) {
       return await client.listCommands(normalizedConfig);
     }
+    if (this.resolveWorkerWorkspaceCwd) return [];
 
     const session = await client.createSession(normalizedConfig);
     try {
@@ -1549,6 +1642,7 @@ export class AgentManager {
     if (client.listControls) {
       return await client.listControls(normalizedConfig);
     }
+    if (this.resolveWorkerWorkspaceCwd) return { controls: [], options };
 
     const session = await client.createSession(normalizedConfig);
     try {
@@ -1761,6 +1855,9 @@ export class AgentManager {
     options: CreateAgentOptions,
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
+    if (this.resolveWorkerWorkspaceCwd) {
+      config = { ...config, cwd: await this.resolveWorkerWorkspaceCwd(options.workspaceId) };
+    }
     config = this.withConvertedOptions(config);
     if (this.pluginLifecycle && !config.internal) {
       const sent = exposeFeatureValuesToHook(config);
@@ -1883,28 +1980,45 @@ export class AgentManager {
     agentId: string,
     options?: ResumeAgentOptions,
     resumeOptions?: AgentResumeSessionOptions,
+    restoringWorkerArchive = false,
   ): Promise<ManagedAgent> {
     return this.launchAgent(agentId, () =>
-      this.resumeAgentSession(handle, overrides, agentId, options, resumeOptions),
+      this.resumeAgentSession(
+        handle,
+        overrides,
+        agentId,
+        options,
+        resumeOptions,
+        restoringWorkerArchive,
+      ),
     );
+  }
+
+  private async prepareResumeOptions(
+    config: AgentSessionConfig,
+    workspaceId: string | undefined,
+    record: StoredAgentRecord | null,
+    options: AgentResumeSessionOptions | undefined,
+    restoringWorkerArchive: boolean,
+  ): Promise<AgentResumeSessionOptions & { purpose: AgentResumePurpose }> {
+    if (!this.resolveWorkerWorkspaceCwd) {
+      return { purpose: await resolveResumePurpose(record, options?.purpose, config.cwd) };
+    }
+    const purpose =
+      record?.archivedAt && !restoringWorkerArchive
+        ? "history"
+        : (options?.purpose ?? "interactive");
+    config.cwd = await this.resolveWorkerWorkspaceCwd(workspaceId, purpose);
+    return { ...options, purpose };
   }
 
   private async resumeAgentSession(
     handle: AgentPersistenceHandle,
-    overrides?: Partial<AgentSessionConfig>,
-    agentId?: string,
-    options?: {
-      createdAt?: Date;
-      updatedAt?: Date;
-      lastUserMessageAt?: Date | null;
-      labels?: Record<string, string>;
-      metadata?: AgentMetadata;
-      workspaceId?: string;
-      owner?: AgentOwner;
-      background?: boolean;
-      attention?: AttentionState;
-    },
-    resumeOptions?: AgentResumeSessionOptions,
+    overrides: Partial<AgentSessionConfig> | undefined,
+    agentId: string,
+    options: ResumeAgentOptions | undefined,
+    resumeOptions: AgentResumeSessionOptions | undefined,
+    restoringWorkerArchive: boolean,
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(
@@ -1922,11 +2036,17 @@ export class AgentManager {
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
-    const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
-    const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
+    const workspaceId = resolveResumeWorkspaceId({ options, record });
+    const currentResumeOptions = await this.prepareResumeOptions(
+      mergedConfig,
+      workspaceId,
+      record,
+      resumeOptions,
+      restoringWorkerArchive,
+    );
+    const { purpose } = currentResumeOptions;
 
     const launchEnv = record?.launchEnv;
-    const workspaceId = resolveResumeWorkspaceId({ options, record });
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       mergedConfig,
       resolvedAgentId,
@@ -1963,6 +2083,12 @@ export class AgentManager {
       launchContext,
       currentResumeOptions,
     );
+    try {
+      this.assertResumedWorkerHandle(session, handle);
+    } catch (error) {
+      await this.closeUnregisteredSession(session);
+      throw error;
+    }
     if (purpose === "history") this.historySessions.add(session);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     return this.registerSession(session, storedConfig, resolvedAgentId, {
@@ -1976,6 +2102,7 @@ export class AgentManager {
             attention: extractAttention(record),
             // Shown until the reopened session reports its own.
             sessionMetrics: record.sessionMetrics,
+            lastUsage: record.lastUsage,
           }
         : {}),
       workspaceId,
@@ -2107,10 +2234,283 @@ export class AgentManager {
     );
   }
 
+  loadWorkerAgentSession(agentId: string, options?: WorkerLoadOptions): Promise<ManagedAgent> {
+    return this.trackAgentRegistrationOperation(
+      this.runLifecycleMutation(agentId, async () => {
+        const record = await this.readWorkerAgentRecord(agentId);
+        return this.loadWorkerSessionUnlocked(record, options);
+      }),
+    );
+  }
+
+  restoreWorkerAgentSession(
+    agentId: string,
+    options?: WorkerRestoreOptions,
+  ): Promise<ManagedAgent> {
+    return this.trackAgentRegistrationOperation(
+      this.runLifecycleMutation(agentId, async () => {
+        const record = await this.readWorkerAgentRecord(agentId);
+        if (
+          options?.expectedHandle &&
+          !matchesWorkerHandle(this.requireWorkerResumeHandle(record), options.expectedHandle)
+        ) {
+          throw new Error(`Saved native session no longer matches agent: ${agentId}`);
+        }
+        return this.restoreWorkerAgentSessionUnlocked(record, options?.resumeOverrides);
+      }),
+    );
+  }
+
+  private async restoreWorkerAgentSessionUnlocked(
+    record: StoredAgentRecord,
+    resumeOverrides?: WorkerResumeOverrides,
+  ): Promise<ManagedAgent> {
+    const options: WorkerLoadOptions = { broadcastTimeline: true, resumeOverrides };
+    if (!record.archivedAt) return this.loadWorkerSessionUnlocked(record, options);
+
+    const agentId = record.id;
+    this.requireWorkerResumeHandle(record);
+    // Keep the record archived until the original session opens and history is readable.
+    await this.resolveWorkerWorkspaceCwd!(record.workspaceId);
+    if (this.agents.has(agentId)) {
+      await this.closeAgentRuntime(agentId, undefined, { emitState: false });
+    }
+    const registry = this.requireRegistry();
+    try {
+      await this.syncNativeArchiveState(record, "restore");
+      const snapshot = await this.loadWorkerSessionUnlocked(record, options, true);
+      const updatedAt = new Date();
+      const openedRecord = await registry.update(agentId, (current) => ({
+        ...current,
+        archivedAt: null,
+        updatedAt: updatedAt.toISOString(),
+      }));
+      if (!openedRecord) throw new AgentNotFoundError(agentId);
+      this.requireAgent(agentId).updatedAt = updatedAt;
+      this.notifyAgentState(agentId);
+      return { ...snapshot, updatedAt };
+    } catch (error) {
+      const provisional = this.agents.get(agentId);
+      if (provisional) {
+        try {
+          await this.closeAgentRuntime(agentId, undefined, { emitState: false });
+          await registry.upsert(record);
+        } catch (cleanupError) {
+          this.historySessions.add(provisional.session);
+          const failure = new AggregateError(
+            [error, cleanupError],
+            `Failed to clean up after restoring agent: ${agentId}`,
+            { cause: cleanupError },
+          );
+          throw failure;
+        }
+      }
+      await this.syncNativeArchiveState(record, "archive");
+      throw error;
+    }
+  }
+
+  private async readWorkerAgentRecord(agentId: string): Promise<StoredAgentRecord> {
+    if (!this.resolveWorkerWorkspaceCwd) throw new Error("Worker runtime is unavailable");
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !record ||
+      record.internal ||
+      !record.workspaceId ||
+      (record.provider !== "codex" && record.provider !== "omp")
+    ) {
+      throw new AgentNotFoundError(agentId);
+    }
+    this.requireClient(record.provider);
+    return record;
+  }
+
+  private requireWorkerResumeHandle(record: StoredAgentRecord): AgentPersistenceHandle {
+    const handle = getWorkerResumeHandle(record.provider, record.persistence);
+    if (!handle) throw new Error(`Agent ${record.id} has no saved native session`);
+    return handle;
+  }
+
+  private async loadWorkerSessionUnlocked(
+    record: StoredAgentRecord,
+    options?: WorkerLoadOptions,
+    restoringArchive = false,
+  ): Promise<ManagedAgent> {
+    const agentId = record.id;
+    const purpose = options?.purpose ?? "interactive";
+    if (purpose === "interactive" && record.archivedAt && !restoringArchive) {
+      throw new Error(`Agent is archived: ${agentId}`);
+    }
+    const existing = this.agents.get(agentId);
+    if (existing) {
+      if (options?.resumeOverrides)
+        throw new Error("Cannot apply resume overrides to an open agent");
+      if (
+        existing.internal ||
+        existing.workspaceId !== record.workspaceId ||
+        existing.provider !== record.provider ||
+        (record.persistence
+          ? !matchesWorkerHandle(this.requireWorkerResumeHandle(record), existing.persistence)
+          : existing.persistence != null)
+      ) {
+        throw new Error(`Live agent no longer matches its saved native session: ${agentId}`);
+      }
+      await this.resolveWorkerWorkspaceCwd!(record.workspaceId, purpose);
+      if (purpose === "interactive") await this.upgradeHistorySessionUnlocked(existing);
+    } else {
+      const handle = this.requireWorkerResumeHandle(record);
+      await this.resumeAgentFromPersistenceInternal(
+        handle,
+        { ...buildConfigOverrides(record), ...options?.resumeOverrides },
+        agentId,
+        { ...extractTimestamps(record), attention: extractAttention(record) },
+        { purpose, workerOverrides: options?.resumeOverrides },
+        restoringArchive,
+      );
+    }
+    await this.hydrateTimelineFromProvider(agentId, { broadcast: options?.broadcastTimeline });
+    return { ...this.requireAgent(agentId) };
+  }
+
+  private assertResumedWorkerHandle(
+    session: AgentSession,
+    handle: AgentPersistenceHandle | null | undefined,
+  ): void {
+    if (
+      this.resolveWorkerWorkspaceCwd &&
+      handle &&
+      !matchesWorkerHandle(handle, session.describePersistence())
+    ) {
+      throw new Error(`Worker provider resumed a different native session: ${handle.sessionId}`);
+    }
+  }
+
+  /** Reload only eligible idle runtimes, unless the caller explicitly opts into archived restore. */
+  refreshWorkerAgentSession(
+    agentId: string,
+    hasPendingDelivery: () => boolean,
+    restoreArchived = false,
+    expected?: WorkerRefreshScope,
+  ): Promise<ManagedAgent> {
+    const requestedSession = this.agents.get(agentId)?.session;
+    const ineligible = () =>
+      new WorkerRefreshRejectedError(
+        `Agent is not an eligible persisted Codex or OMP agent on this Worker Host: ${agentId}`,
+      );
+    return this.trackAgentRegistrationOperation(
+      this.runLifecycleMutation(agentId, async () => {
+        if (!this.resolveWorkerWorkspaceCwd) throw ineligible();
+        if (restoreArchived) {
+          const record = await this.readWorkerAgentRecord(agentId).catch((error: unknown) => {
+            if (error instanceof AgentNotFoundError) throw ineligible();
+            throw error;
+          });
+          if (record.archivedAt) return this.restoreWorkerAgentSessionUnlocked(record);
+        }
+        const existing = this.agents.get(agentId);
+        if (!existing && !requestedSession) {
+          await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery, expected);
+        }
+        const handle = existing && getWorkerResumeHandle(existing.provider, existing.persistence);
+        if (
+          !existing?.workspaceId ||
+          existing.session !== requestedSession ||
+          existing.internal ||
+          !handle ||
+          this.historySessions.has(existing.session)
+        ) {
+          throw ineligible();
+        }
+        assertWorkerRefreshScope(agentId, existing, expected);
+
+        const assertIdle = () => {
+          if (
+            !this.runtimeHasNoPendingWork(existing) ||
+            existing.activeTurnId !== null ||
+            existing.session.hasPendingWakeup?.() ||
+            existing.session.getPendingPermissions().length > 0 ||
+            hasPendingDelivery()
+          ) {
+            throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
+          }
+        };
+        assertIdle();
+        await this.requireRegisteredWorkerAgent(agentId, existing.workspaceId, handle, expected);
+
+        assertIdle();
+        this.refreshingWorkerRuntimes.add(agentId);
+        try {
+          // Uses the existing connection only. An idle manager snapshot cannot rule out
+          // an exited process, an unobserved native turn, or detached Codex terminals.
+          if (!(await existing.session.canStopRuntime?.())) {
+            throw new WorkerRefreshRejectedError(
+              `Worker ${existing.provider} runtime is not confirmed idle: ${agentId}`,
+            );
+          }
+          const snapshot = await this.reloadAgentSessionInternal(agentId, undefined, {
+            // Keep the confirmed timeline until the replacement has read its history.
+            assertIdleBeforeClose: assertIdle,
+          });
+          await this.hydrateTimelineFromProvider(agentId, { broadcast: true, force: true });
+          return snapshot;
+        } finally {
+          this.refreshingWorkerRuntimes.delete(agentId);
+        }
+      }),
+    );
+  }
+
+  private async checkStoppedWorkerRefresh(
+    agentId: string,
+    hasPendingDelivery: () => boolean,
+    expected: WorkerRefreshScope | undefined,
+  ): Promise<void> {
+    const record = await this.requireRegistry().get(agentId);
+    const saved = record && getWorkerResumeHandle(record.provider, record.persistence);
+    if (
+      !record ||
+      record.archivedAt ||
+      record.internal ||
+      !record.workspaceId ||
+      (record.lastStatus !== "idle" && record.lastStatus !== "closed") ||
+      !saved
+    ) {
+      return;
+    }
+    if (hasPendingDelivery())
+      throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
+    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved, expected);
+    throw new WorkerRefreshNextStartError(
+      `Agent is stopped and will load configuration on next start: ${agentId}`,
+    );
+  }
+
+  private async requireRegisteredWorkerAgent(
+    agentId: string,
+    workspaceId: string,
+    handle: AgentPersistenceHandle,
+    expected: WorkerRefreshScope | undefined,
+  ): Promise<void> {
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !record ||
+      record.archivedAt ||
+      record.internal ||
+      record.workspaceId !== workspaceId ||
+      record.provider !== handle.provider ||
+      !matchesWorkerHandle(handle, record.persistence)
+    ) {
+      throw new WorkerRefreshRejectedError(
+        `Agent is not registered and unarchived on this Worker Host: ${agentId}`,
+      );
+    }
+    assertWorkerRefreshScope(agentId, record, expected);
+  }
+
   private reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
-    options?: { rehydrateFromDisk?: boolean },
+    options?: { rehydrateFromDisk?: boolean; assertIdleBeforeClose?: () => void },
   ): Promise<ManagedAgent> {
     return this.launchAgent(agentId, () => this.reopenAgentSession(agentId, overrides, options));
   }
@@ -2129,18 +2529,33 @@ export class AgentManager {
     }
   }
 
-  private async reopenAgentSession(
+  private async resolveAgentBeforeReload(
     agentId: string,
-    overrides?: Partial<AgentSessionConfig>,
-    options?: { rehydrateFromDisk?: boolean },
-  ): Promise<ManagedAgent> {
-    this.assertAcceptingAgentRegistrations();
+    assertIdleBeforeClose?: () => void,
+  ): Promise<ActiveManagedAgent> {
     let existing = this.requireSessionAgent(agentId);
-    if (this.hasInFlightRun(agentId)) {
+    if (!assertIdleBeforeClose && this.hasInFlightRun(agentId)) {
       await this.cancelAgentRunBefore(agentId, "reload");
       existing = this.requireSessionAgent(agentId);
     }
-    const rehydrateFromDisk = options?.rehydrateFromDisk ?? false;
+    if (
+      this.resolveWorkerWorkspaceCwd &&
+      this.historySessions.has(existing.session) &&
+      (await this.registry?.get(agentId))?.archivedAt
+    ) {
+      throw new Error(`Agent is archived: ${agentId}`);
+    }
+    return existing;
+  }
+
+  private async reopenAgentSession(
+    agentId: string,
+    overrides?: Partial<AgentSessionConfig>,
+    options?: { rehydrateFromDisk?: boolean; assertIdleBeforeClose?: () => void },
+  ): Promise<ManagedAgent> {
+    this.assertAcceptingAgentRegistrations();
+    const { rehydrateFromDisk, assertIdleBeforeClose } = options ?? {};
+    const existing = await this.resolveAgentBeforeReload(agentId, assertIdleBeforeClose);
     const preservedHistoryPrimed = existing.historyPrimed;
     const preservedLastUsage = existing.lastUsage;
     const preservedSessionMetrics = existing.sessionMetrics;
@@ -2154,6 +2569,9 @@ export class AgentManager {
       ...overrides,
       provider,
     } as AgentSessionConfig;
+    if (this.resolveWorkerWorkspaceCwd) {
+      refreshConfig.cwd = await this.resolveWorkerWorkspaceCwd(existing.workspaceId);
+    }
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       refreshConfig,
       agentId,
@@ -2182,6 +2600,7 @@ export class AgentManager {
       launchConfig,
       launchContext,
     );
+    assertIdleBeforeClose?.();
 
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
@@ -2201,6 +2620,7 @@ export class AgentManager {
       session = handle
         ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
         : await client.createSession(providerLaunchConfig, launchContext);
+      this.assertResumedWorkerHandle(session, handle);
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertAcceptingAgentRegistrations();
 
@@ -2379,6 +2799,7 @@ export class AgentManager {
       const isEligible = () =>
         this.agents.get(agent.id) === agent &&
         agent.updatedAt === updatedAt &&
+        (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
         this.runtimeHasNoPendingWork(agent);
       candidates.push({
         identity,
@@ -2418,7 +2839,6 @@ export class AgentManager {
       !agent.pendingReplacement &&
       agent.pendingPermissions.size === 0 &&
       agent.inFlightPermissionResponses.size === 0 &&
-      (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
       !this.foregroundMutationTails.has(agent.id) &&
       !this.replacementMutationTails.has(agent.id) &&
       !this.sessionEventTails.has(agent.id) &&
@@ -2516,7 +2936,16 @@ export class AgentManager {
   }
 
   async archiveAgent(agentId: string, archivedAt?: string): Promise<{ archivedAt: string }> {
-    return this.runLifecycleMutation(agentId, () => this.archiveAgentUnlocked(agentId, archivedAt));
+    return this.runLifecycleMutation(agentId, async () => {
+      if (this.resolveWorkerWorkspaceCwd && !this.agents.has(agentId)) {
+        const record = await this.archiveSnapshotUnlocked(
+          agentId,
+          archivedAt ?? new Date().toISOString(),
+        );
+        return { archivedAt: record.archivedAt! };
+      }
+      return this.archiveAgentUnlocked(agentId, archivedAt);
+    });
   }
 
   private async archiveAgentUnlocked(
@@ -2544,6 +2973,15 @@ export class AgentManager {
     if (!this.registry) {
       throw new Error("Agent storage is not configured");
     }
+    if (this.resolveWorkerWorkspaceCwd) {
+      // Publish the archived record only after the Worker confirms its writer stopped.
+      await this.closeAgentRuntime(agentId);
+      const record = await this.archiveSnapshotUnlocked(
+        agentId,
+        requestedArchivedAt ?? new Date().toISOString(),
+      );
+      return { archivedAt: record.archivedAt! };
+    }
 
     await this.registry.applySnapshot(agent, {
       internal: agent.internal,
@@ -2557,7 +2995,7 @@ export class AgentManager {
     const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
     await this.closeAgentRuntime(agentId);
-    await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
+    await this.syncNativeArchiveState(stored, "archive");
     this.discardRetainedAgentState(agentId);
 
     await this.cascadeArchiveChildren(archivedRecord);
@@ -2712,7 +3150,7 @@ export class AgentManager {
         persistence: record.persistence ?? null,
         historyPrimed: true,
         lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
-        lastUsage: undefined,
+        lastUsage: record.lastUsage,
         sessionMetrics: record.sessionMetrics,
         lastError: record.lastError ?? undefined,
         attention,
@@ -2741,6 +3179,7 @@ export class AgentManager {
         if (agent.runtimeInfo) {
           agent.runtimeInfo = { ...agent.runtimeInfo, modeId: currentMode };
         }
+        this.refreshSessionPersistence(agent);
         this.touchUpdatedAt(agent);
         this.emitState(agent);
         return notice;
@@ -2802,6 +3241,7 @@ export class AgentManager {
             thinkingOptionId: effectiveThinkingOptionId,
           };
         }
+        this.refreshSessionPersistence(agent);
         this.touchUpdatedAt(agent);
         this.emitState(agent);
         return notice;
@@ -3081,27 +3521,47 @@ export class AgentManager {
   }
 
   async clearAgentAttention(agentId: string): Promise<void> {
-    return this.runLifecycleMutation(agentId, () => this.clearAgentAttentionUnlocked(agentId));
+    await this.runLifecycleMutation(agentId, () =>
+      this.clearAgentAttentionUnlocked(agentId, false),
+    );
   }
 
-  private async clearAgentAttentionUnlocked(agentId: string): Promise<void> {
+  async clearAgentAttentionIfUnblocked(agentId: string): Promise<boolean> {
+    return this.runLifecycleMutation(agentId, () =>
+      this.clearAgentAttentionUnlocked(agentId, true),
+    );
+  }
+
+  private async clearAgentAttentionUnlocked(
+    agentId: string,
+    preservePermission: boolean,
+  ): Promise<boolean> {
     const agent = this.agents.get(agentId);
     if (agent) {
-      if (agent.attention.requiresAttention) {
-        if ((await this.registry?.get(agentId))?.archivedAt) {
-          return;
-        }
-        agent.attention = { requiresAttention: false };
-        await this.persistSnapshot(agent);
-        this.emitState(agent, { persist: false });
+      if ((await this.registry?.get(agentId))?.archivedAt) return false;
+      if (!agent.attention.requiresAttention) return false;
+      if (
+        preservePermission &&
+        (agent.pendingPermissions.size > 0 || agent.attention.attentionReason === "permission")
+      ) {
+        return false;
       }
-      return;
+      agent.attention = { requiresAttention: false };
+      await this.persistSnapshot(agent);
+      this.emitState(agent, { persist: false });
+      return true;
     }
 
     const registry = this.requireRegistry();
     const record = await registry.get(agentId);
-    if (!record || record.internal || record.archivedAt || record.requiresAttention !== true) {
-      return;
+    if (
+      !record ||
+      record.internal ||
+      record.archivedAt ||
+      record.requiresAttention !== true ||
+      (preservePermission && record.attentionReason === "permission")
+    ) {
+      return false;
     }
     const nextRecord: StoredAgentRecord = {
       ...record,
@@ -3112,6 +3572,7 @@ export class AgentManager {
     };
     await registry.upsert(nextRecord);
     this.dispatchStoredAgentState(nextRecord);
+    return true;
   }
 
   async markAgentUnread(agentId: string): Promise<void> {
@@ -3178,6 +3639,7 @@ export class AgentManager {
     if (!record) {
       throw new Error(`Agent not found: ${agentId}`);
     }
+    if (this.resolveWorkerWorkspaceCwd && record.archivedAt) return record;
 
     // Archiving is the agent's latest change, as markRecordArchived records it for a loaded agent.
     const nextRecord = await this.persistArchivedRecord(record, {
@@ -3185,7 +3647,7 @@ export class AgentManager {
       updatedAt: archivedAt,
     });
 
-    await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
+    await this.syncNativeArchiveState(record, "archive");
 
     this.discardRetainedAgentState(agentId);
     if (!nextRecord.internal) this.dispatchStoredAgentState(nextRecord);
@@ -3198,7 +3660,7 @@ export class AgentManager {
 
   async unarchiveSnapshot(
     agentId: string,
-    updates?: { workspaceId?: string; labels?: AgentLabelPatch },
+    updates?: { workspaceId?: string; labels?: AgentLabelPatch; expectedArchivedAt?: string },
   ): Promise<boolean> {
     return this.runLifecycleMutation(agentId, () =>
       this.unarchiveSnapshotUnlocked(agentId, updates),
@@ -3207,11 +3669,17 @@ export class AgentManager {
 
   private async unarchiveSnapshotUnlocked(
     agentId: string,
-    updates?: { workspaceId?: string; labels?: AgentLabelPatch },
+    updates?: { workspaceId?: string; labels?: AgentLabelPatch; expectedArchivedAt?: string },
   ): Promise<boolean> {
     const registry = this.requireRegistry();
     const record = await registry.get(agentId);
     if (!record || !record.archivedAt) {
+      return false;
+    }
+    if (
+      updates?.expectedArchivedAt !== undefined &&
+      record.archivedAt !== updates.expectedArchivedAt
+    ) {
       return false;
     }
 
@@ -3225,7 +3693,7 @@ export class AgentManager {
 
     let nextRecord: StoredAgentRecord;
     try {
-      await this.syncNativeArchiveState(record.provider, record.persistence, "restore");
+      await this.syncNativeArchiveState(record, "restore");
 
       nextRecord = {
         ...record,
@@ -3297,7 +3765,8 @@ export class AgentManager {
       return;
     }
 
-    await this.writeStoredMetadata(agentId, updates);
+    const record = await this.writeStoredMetadata(agentId, updates);
+    if (this.resolveWorkerWorkspaceCwd && !record.internal) this.dispatchStoredAgentState(record);
   }
 
   private async runLifecycleMutation<T>(agentId: string, mutation: () => Promise<T>): Promise<T> {
@@ -3392,6 +3861,13 @@ export class AgentManager {
   ): Promise<boolean> {
     const agent = await this.findOutOfBandRecipient(agentId);
     if (!agent) return false;
+    if (
+      this.refreshingWorkerRuntimes.has(agentId) ||
+      (this.resolveWorkerWorkspaceCwd && this.agents.get(agentId) !== agent)
+    ) {
+      await this.waitForAgentClose(agentId);
+      return this.tryRunOutOfBand(agentId, prompt, options, onAccepted);
+    }
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
@@ -3401,6 +3877,8 @@ export class AgentManager {
     if (!handler) {
       return false;
     }
+    const lease = workerAdmission.getStore();
+    lease?.assertAllowed();
     onAccepted?.();
     this.touchUpdatedAt(agent);
     if (options?.clientMessageId) {
@@ -3424,9 +3902,22 @@ export class AgentManager {
       }
       this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
     };
-    void this.runForegroundMutation(agentId, async () => {
+    const operation = this.runForegroundMutation(agentId, async () => {
       try {
-        await handler.run({ emit: dispatch });
+        lease?.assertAllowed();
+        await handler.run({
+          emit: dispatch,
+          persist: async () => {
+            const previousPersistence = agent.persistence;
+            this.refreshSessionPersistence(agent);
+            try {
+              await this.persistSnapshot(agent);
+            } catch (error) {
+              agent.persistence = previousPersistence;
+              throw error;
+            }
+          },
+        });
       } catch (error) {
         const text = error instanceof Error ? error.message : "Out-of-band command failed";
         dispatch({
@@ -3436,6 +3927,7 @@ export class AgentManager {
         });
       }
     });
+    lease?.track(operation);
     return true;
   }
 
@@ -3513,6 +4005,22 @@ export class AgentManager {
       return null;
     }
     try {
+      const lease = workerAdmission.getStore();
+      if (lease) {
+        lease.assertAllowed();
+        lease.track(pendingRun.settledPromise, () => {
+          const stillOwnsRun = () =>
+            this.agents.get(agentId) === agent && this.runs.getRun(agentId) === pendingRun;
+          // The lifecycle lane and predicate prevent this callback from closing a later turn or session.
+          void workerAdmission
+            .exit(() =>
+              this.runLifecycleMutation(agentId, async () => {
+                if (stillOwnsRun()) await this.closeAgentRuntime(agentId, stillOwnsRun);
+              }),
+            )
+            .catch(() => this.logger.warn({ agentId }, "Could not close revoked Worker run"));
+        });
+      }
       const result = await agent.session.startTurn(prompt, toProviderRunOptions(options));
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
@@ -3665,7 +4173,11 @@ export class AgentManager {
     options?: AgentPromptSubmissionOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    if (
+      this.collectingRuntimes.has(agentId) ||
+      this.refreshingWorkerRuntimes.has(agentId) ||
+      (!this.agents.has(agentId) && this.registry)
+    )
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
@@ -3939,6 +4451,9 @@ export class AgentManager {
 
     const result = agent.session.steerActiveTurn
       ? await this.runSteerAdmission(agent, expectedTurnId, async () => {
+          if (workerAdmission.getStore() && promptStart?.admit?.() === false) {
+            throw new Error("Queued agent message was withdrawn");
+          }
           const admission = await agent.session.steerActiveTurn!(prompt, {
             ...toProviderSteerOptions(options),
             expectedTurnId,
@@ -4537,6 +5052,34 @@ export class AgentManager {
       return (await this.durableTimelineStore?.getLastAssistantMessage(agentId)) ?? null;
     }
     return await this.getLastAssistantMessageFromStores(agentId);
+  }
+
+  readWorkerAssistantResult(
+    record: StoredAgentRecord,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    return this.runLifecycleMutation(record.id, async () => {
+      const current = await this.readWorkerAgentRecord(record.id);
+      if (
+        current.archivedAt ||
+        current.workspaceId !== record.workspaceId ||
+        current.cwd !== record.cwd ||
+        current.provider !== record.provider ||
+        getParentAgentIdFromLabels(current.labels) !== getParentAgentIdFromLabels(record.labels)
+      ) {
+        throw new Error("Worker child changed before its result could be read");
+      }
+      if (this.agents.has(record.id)) return this.getLastAssistantMessage(record.id);
+      if (!current.persistence) return null;
+      const handle = this.requireWorkerResumeHandle(current);
+      const cwd = await this.resolveWorkerWorkspaceCwd!(current.workspaceId);
+      if (cwd !== record.cwd) throw new Error("Worker child workspace changed");
+      signal?.throwIfAborted();
+      const client = this.requireClient(current.provider);
+      if (!client.readWorkerAssistantResult)
+        throw new Error("Worker result reading is unavailable");
+      return client.readWorkerAssistantResult(handle, { agentId: current.id, cwd, signal });
+    });
   }
 
   private getLastAssistantMessageFromTimeline(
@@ -6658,7 +7201,7 @@ export class AgentManager {
     const normalized: AgentSessionConfig = { ...this.withConvertedOptions(config) };
 
     // Always resolve cwd to absolute path for consistent history file lookup
-    if (normalized.cwd) {
+    if (normalized.cwd && !this.resolveWorkerWorkspaceCwd) {
       normalized.cwd = resolve(normalized.cwd);
       // Only a session that will run in the directory needs it to still be there. Reading
       // an archived agent's history runs nothing, and must survive the worktree it ran in
@@ -6674,7 +7217,7 @@ export class AgentManager {
     }
 
     const shouldResolveDefaultModel = options.resolveDefaultModel ?? true;
-    if (shouldResolveDefaultModel && !normalized.model) {
+    if (shouldResolveDefaultModel && !normalized.model && !this.resolveWorkerWorkspaceCwd) {
       const defaultModelId = await this.resolveDefaultModelId(normalized);
       if (defaultModelId) {
         normalized.model = defaultModelId;
@@ -6859,6 +7402,7 @@ export class AgentManager {
     const useNativeTools =
       this.paseoToolsEnabled &&
       isPaseoToolPolicyEnabled(paseoToolPolicy) &&
+      this.allowsNativeToolsForOpening(opening) &&
       client.capabilities.supportsNativePaseoTools;
     if (
       this.paseoToolCatalogFactory &&
@@ -6872,6 +7416,19 @@ export class AgentManager {
       if (useNativeTools) context.paseoTools = catalog;
     }
     return context;
+  }
+
+  private allowsNativeToolsForOpening(opening?: {
+    purpose: PluginSessionOpenRequest["purpose"];
+    workspaceId?: string | null;
+    labels?: Record<string, string>;
+  }): boolean {
+    if (!this.resolveWorkerWorkspaceCwd) return true;
+    return Boolean(
+      opening?.purpose === "interactive" &&
+      opening.workspaceId &&
+      !getParentAgentIdFromLabels(opening.labels),
+    );
   }
 
   private resolveProviderLaunchConfig(
@@ -6951,21 +7508,30 @@ export class AgentManager {
   }
 
   private async syncNativeArchiveState(
-    provider: AgentProvider,
-    persistence: AgentPersistenceHandle | null | undefined,
+    record: StoredAgentRecord,
     state: "archive" | "restore",
   ): Promise<void> {
+    const { provider, persistence } = record;
     if (!persistence) return;
     const client = this.clients.get(provider);
     const sync =
       state === "archive" ? client?.archiveNativeSession : client?.unarchiveNativeSession;
     if (!sync) return;
+    const apply = async () => {
+      if (this.resolveWorkerWorkspaceCwd) {
+        const cwd = await this.resolveWorkerWorkspaceCwd(record.workspaceId);
+        const handle = { ...persistence, metadata: { ...persistence.metadata, cwd } };
+        await sync.call(client, handle, record.id);
+      } else {
+        await sync.call(client, persistence);
+      }
+    };
     if (state === "restore") {
-      await sync.call(client, persistence);
+      await apply();
       return;
     }
     try {
-      await sync.call(client, persistence);
+      await apply();
     } catch (error) {
       this.logger.warn(
         { error, provider, sessionId: persistence.sessionId },

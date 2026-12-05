@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import pino from "pino";
 import {
   decodeFileTransferFrame,
@@ -23,6 +23,11 @@ import {
 } from "./workspace-files-session.js";
 import { DownloadTokenStore } from "../../file-download/token-store.js";
 import type { SessionOutboundMessage } from "../../messages.js";
+import * as workerWorkspaceReader from "../../worker-workspace-reader.js";
+import {
+  createPersistedWorkspaceRecord,
+  FileBackedWorkspaceRegistry,
+} from "../../workspace-registry.js";
 
 const tempDirs: string[] = [];
 
@@ -45,10 +50,14 @@ function makeSubsystem(
   } = {},
 ) {
   const emitted: SessionOutboundMessage[] = [];
+  const sources: (object | undefined)[] = [];
   const binary: Uint8Array[] = [];
   let hasBinary = options.hasBinaryChannel ?? false;
   const host: WorkspaceFilesSessionHost = {
-    emit: (msg) => emitted.push(msg),
+    emit: (msg, source) => {
+      emitted.push(msg);
+      sources.push(source);
+    },
     emitBinary: async (frame) => {
       binary.push(frame);
       await options.emitBinary?.(frame);
@@ -65,6 +74,7 @@ function makeSubsystem(
   return {
     subsystem,
     emitted,
+    sources,
     binary,
     paseoHome,
     setHasBinary: (value: boolean) => {
@@ -487,6 +497,98 @@ describe("WorkspaceFilesSession", () => {
         }),
       },
     ]);
+  });
+
+  test("only reads from the current Worker target for an exact active Host workspace", async () => {
+    const { subsystem, emitted, sources, paseoHome } = makeSubsystem();
+    const logger = pino({ level: "silent" });
+    const workspaces = new FileBackedWorkspaceRegistry(join(paseoHome, "workspaces.json"), logger);
+    const otherWorkspaces = new FileBackedWorkspaceRegistry(join(paseoHome, "other.json"), logger);
+    const cwd = "/worker/workspace";
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "wks_shared",
+      projectId: "prj_shared",
+      cwd,
+      kind: "directory",
+      displayName: "workspace",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    await workspaces.upsert(workspace);
+    await otherWorkspaces.upsert({ ...workspace, archivedAt: timestamp });
+
+    const read = vi
+      .spyOn(workerWorkspaceReader, "readWorkerWorkspaceFile")
+      .mockImplementation(async (target, location) => ({
+        path: location.path,
+        kind: "text",
+        mimeType: "text/plain",
+        encoding: "utf-8",
+        bytes: Buffer.from(target.podUid),
+        size: target.podUid.length,
+        modifiedAt: timestamp,
+      }));
+    const target = {
+      url: "wss://worker.test/v1/process",
+      podUid: "worker-a",
+      tlsServerName: "worker.test",
+      workerCaFile: "unused",
+      clientCertFile: "unused",
+      clientKeyFile: "unused",
+    };
+    const source = {};
+    const signal = new AbortController().signal;
+    const request = {
+      type: "file_explorer_request",
+      cwd,
+      path: "notes.txt",
+      mode: "file",
+    } as const;
+    try {
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "a" },
+        { target, workspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "replacement" },
+        { target: { ...target, podUid: "worker-next" }, workspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "archived" },
+        { target, workspaces: otherWorkspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, cwd: `${cwd}/.`, requestId: "alias" },
+        { target, workspaces, signal },
+        source,
+      );
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(sources).toEqual([source, source, source, source]);
+      expect(emitted).toMatchObject([
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "a", file: { content: "worker-a" }, error: null },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "replacement", file: { content: "worker-next" }, error: null },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "archived", file: null, error: "Worker workspace not found" },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "alias", file: null, error: "Worker workspace not found" },
+        },
+      ]);
+    } finally {
+      read.mockRestore();
+    }
   });
 
   test("issues a download token for a real file", async () => {

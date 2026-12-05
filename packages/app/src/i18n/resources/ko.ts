@@ -703,6 +703,7 @@ export const ko: TranslationResources = {
     terminal: {
       hostDisconnected: "호스트가 연결되어 있지 않습니다",
       updateHost: "기본 터미널 렌더러를 사용하도록 호스트를 업데이트합니다.",
+      workspaceTerminalsUnavailable: "이 호스트에서는 작업 공간 터미널을 사용할 수 없습니다.",
       restoreRequiresUpdate: "터미널을 보려면 호스트를 업데이트하세요.",
       unableToSubscribe: "터미널을 구독할 수 없습니다",
       fileUploaded: "파일을 업로드했습니다",
@@ -3110,10 +3111,16 @@ export const ko: TranslationResources = {
           update: "스킬 업데이트",
           delete: "스킬 삭제",
         },
+        workerManaged:
+          "Agent Platform 환경의 Skills 패널에서 paseo-worker-orchestration 스킬을 주입하세요. 새 세션은 시작할 때 이 스킬을 발견합니다. 설치된 스킬은 Agent Platform에서 확인할 수 있습니다.",
       },
       tools: {
         instructionsTitle: "지침",
         toolsTitle: "에이전트 도구",
+        workerCreate: "Worker 하위 에이전트 생성",
+        workerResult: "하위 에이전트 결과 읽기",
+        workerHint:
+          "비활성화는 즉시 적용됩니다. 이전에 없던 도구를 사용하려면 새 세션을 시작하세요. Codex는 세션 재개 시 기존 도구 정의를 유지합니다.",
       },
       orchestration: {
         title: "오케스트레이션",

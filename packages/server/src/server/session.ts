@@ -20,7 +20,7 @@ import type {
   ProviderUsage,
 } from "@getpaseo/protocol/messages";
 import { relative } from "node:path";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix } from "node:path";
 import { CreationService, type CreatedAgent } from "./creation/index.js";
 import type {
   AgentActiveTurnBehavior,
@@ -64,7 +64,10 @@ import type {
   TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import type { TerminalSession } from "../terminal/terminal.js";
-import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import {
+  isTerminalMessage,
+  TerminalSessionController,
+} from "../terminal/terminal-session-controller.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { BinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import {
@@ -108,6 +111,10 @@ import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-uti
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
+import type { LogicalHost } from "./logical-hosts.js";
+import type { OrchestrationSkills, SkillsSnapshot } from "./orchestration-skills/index.js";
+import { WorkerSkillsError } from "./orchestration-skills/worker.js";
+import { sendWorkerMessage } from "./worker-message-send.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import {
@@ -115,11 +122,13 @@ import {
   normalizeClientRestartRpcReason,
 } from "./lifecycle-reasons.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
+import { workerAdmission } from "./paseo-admission.js";
 import {
   assertWorkspaceAutomationAllowedForWorkspace,
   clearWorkspaceAutomationBlock,
   formatWorkspaceAutomationBlockedMessage,
   isCheckoutUntrusted,
+  requireWorkerWorkspacePath,
 } from "./workspace-automation-gate.js";
 import {
   WorkspaceLabelError,
@@ -127,7 +136,14 @@ import {
   type WorkspaceLabelService,
 } from "./workspace-labels/index.js";
 
-import { AgentManager, AgentRunCancellationError } from "./agent/agent-manager.js";
+import {
+  AgentManager,
+  AgentRunCancellationError,
+  WorkerRefreshRejectedError,
+  WorkerRefreshNextStartError,
+  WorkerRefreshScopeChangedError,
+  type WorkerRefreshScope,
+} from "./agent/agent-manager.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
@@ -161,6 +177,10 @@ import {
 import { parsePluginClientId } from "./plugins/plugin-session-identity.js";
 import { buildAgentForkContextAttachment } from "./agent/activity-curator.js";
 import { buildAgentPrompt, resolveAgentPrompt } from "./agent/prompt-attachments.js";
+import {
+  validateWorkerCodexImage,
+  validateWorkerCodexImageCount,
+} from "./agent/providers/codex/inline-images.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
   getAgentStreamEventTurnId,
@@ -289,7 +309,7 @@ import {
   type CreatePaseoWorktreeInput,
   type CreatePaseoWorktreeResult,
 } from "./paseo-worktree-service.js";
-import { WorkspaceAutoName } from "./workspace-auto-name.js";
+import { autoNameWorkerWorkspace, WorkspaceAutoName } from "./workspace-auto-name.js";
 import {
   createPaseoWorktreeWorkflow as createWorktreeWorkflow,
   type CreatePaseoWorktreeWorkflowResult,
@@ -326,7 +346,10 @@ import { WorktreeRequestError, toWorktreeWireError } from "./worktree-errors.js"
 import { parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
 import {
   createProjectDirectory,
+  createWorkerProjectDirectoryBackend,
   ProjectDirectoryRequestError,
+  resolveWorkerProjectDirectory,
+  type ProjectDirectoryBackend,
 } from "./project-directory-service.js";
 import { runGitCommand } from "../utils/run-git-command.js";
 import { CreateAgentLifecycleDispatch } from "./agent/create-agent-lifecycle-dispatch.js";
@@ -506,7 +529,88 @@ const nodeSessionFileSystem: SessionFileSystem = {
 // Stub types for features under development (modules not yet available)
 type AgentMcpTransportFactory = () => Promise<unknown>;
 
+const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  get_daemon_config_request: true,
+  set_daemon_config_request: true,
+  fetch_agents_request: true,
+  fetch_agent_request: true,
+  fetch_agent_history_request: true,
+  fetch_workspaces_request: true,
+  update_agent_request: true,
+  "workspace.title.set.request": true,
+  "session.events.set_subscription.request": true,
+  "subscription.release.request": true,
+};
+
+const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  "browser.host.register.request": true,
+  "browser.automation.execute.response": true,
+  "agent.create.request": true,
+  "agent.skills.get_status.request": true,
+  "agent.skills.reconcile.request": true,
+  "agent.skills.save_selection.request": true,
+  "agent.skills.uninstall.request": true,
+  "creation.subscribe.request": true,
+  "project.add.request": true,
+  "project.create_directory.request": true,
+  "project.list.request": true,
+  "project.rename.request": true,
+  "project.remove.request": true,
+  "workspace.pin.set.request": true,
+  "workspace.clear_attention.request": true,
+  "workspace.mark_unread.request": true,
+  archive_workspace_request: true,
+  "workspace.archive.undo.request": true,
+  "workspace.recovery.inspect.request": true,
+  "workspace.recovery.restore.request": true,
+  "workspace.create.request": true,
+  checkout_status_request: true,
+  "checkout.worktrees.list.request": true,
+  "workspace.base_branch.set.request": true,
+  validate_branch_request: true,
+  branch_suggestions_request: true,
+  "checkout.refresh.request": true,
+  "workspace.metadata.update.request": true,
+  "agent.metadata.update.request": true,
+  create_agent_request: true,
+  send_agent_message_request: true,
+  wait_for_finish_request: true,
+  cancel_agent_request: true,
+  agent_permission_response: true,
+  clear_agent_attention: true,
+  resume_agent_request: true,
+  refresh_agent_request: true,
+  refresh_active_agent_request: true,
+  refresh_scoped_active_agent_request: true,
+  directory_suggestions_request: true,
+  archive_agent_request: true,
+  set_agent_model_request: true,
+  set_agent_mode_request: true,
+  set_agent_thinking_request: true,
+  "agent.config.apply.request": true,
+  "provider.controls.list.request": true,
+  fetch_agent_timeline_request: true,
+  "agent.timeline.search.request": true,
+  "agent.timeline.list_prompts.request": true,
+  "agent.timeline.set_subscription.request": true,
+  list_commands_request: true,
+  list_provider_models_request: true,
+  list_provider_modes_request: true,
+  get_providers_snapshot_request: true,
+  refresh_providers_snapshot_request: true,
+  file_explorer_request: true,
+};
+
+const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
+  "agent_permission_request",
+  "agent_permission_resolved",
+  "checkout_status_update",
+  "providers_snapshot_update",
+  "project.update",
+]);
+
 export interface SessionOptions {
+  logicalHost?: LogicalHost;
   connectedHosts?: ConnectedHosts;
   tunnelManager?: TunnelManager;
   sourceId?: string;
@@ -616,7 +720,8 @@ export interface SessionOptions {
     }): Promise<UsageReportEntry[]>;
     listLegacyUsage(): Promise<{ fetchedAt: string; providers: ProviderUsage[] }>;
   };
-  orchestrationSkills?: import("./orchestration-skills/index.js").OrchestrationSkills;
+  orchestrationSkills?: Omit<OrchestrationSkills, "autoUpdate" | "importLegacySelectionIfUnset"> &
+    Partial<Pick<OrchestrationSkills, "importLegacySelectionIfUnset">>;
   mcpBaseUrl?: string | null;
   stt: Resolvable<SpeechToTextProvider | null>;
   sttLanguage?: string;
@@ -744,6 +849,12 @@ function resolveWorkspaceLabelService(
   return service ?? null;
 }
 
+function agentRefreshErrorCode(error: unknown): string {
+  if (error instanceof WorkerRefreshScopeChangedError) return "agent_refresh_scope_changed";
+  if (error instanceof WorkerRefreshRejectedError) return "agent_refresh_rejected";
+  return error instanceof WorktreeRequestError ? error.code : "agent_refresh_failed";
+}
+
 function hasInitialCreationPrompt(
   request?: Pick<AgentCreateRequest, "initialPrompt" | "images" | "attachments">,
 ): boolean {
@@ -786,6 +897,8 @@ function resolveAgentSubscriptionSnapshotIds(
 
 // Connections on one daemon share refreshes; independent managers own independent agents.
 const pendingAgentRefreshes = new WeakMap<AgentManager, Map<string, Promise<ManagedAgent>>>();
+// Worker sends can be preparing or committing receipts outside delivery.hasPending().
+const pendingWorkerSends = new WeakMap<AgentManager, Map<string, number>>();
 
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
@@ -851,6 +964,7 @@ export class Session {
   private readonly sessionLogger: pino.Logger;
   private readonly paseoHome: string;
   private readonly projectIcons: ProjectIconReader;
+  private readonly projectDirectories: ProjectDirectoryBackend;
   private readonly worktreesRoot: string | undefined;
   private readonly rewindInitiators = new Map<string, object | undefined>();
 
@@ -879,6 +993,7 @@ export class Session {
   }
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
   private unsubscribeAgentEvents: (() => void) | null = null;
+  private readonly unsubscribeLogicalAgentRecords?: () => void;
   private unsubscribeProjectMutations: (() => void) | null = null;
   private unsubscribePluginChanges: (() => void) | null = null;
   private unsubscribeUsageReports: (() => void) | null = null;
@@ -946,8 +1061,14 @@ export class Session {
   private readonly agentMessages: AgentMessageDelivery;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
+  readonly logicalHost: LogicalHost | undefined;
+
+  private get workerWorkspaceGit() {
+    return this.logicalHost?.workspaceGit;
+  }
 
   constructor(options: SessionOptions) {
+    this.logicalHost = options.logicalHost;
     const {
       clientId,
       permissions,
@@ -1062,6 +1183,7 @@ export class Session {
     this.directorySync = resolveDirectorySync(directorySync);
     this.workspaceLabelService = resolveWorkspaceLabelService(workspaceLabelService);
     this.filesystem = filesystem ?? nodeSessionFileSystem;
+    this.projectDirectories = this.createProjectDirectoryBackend();
     this.github = github ?? createGitHubService();
     this.renameCurrentBranch = renameCurrentBranch ?? renameCurrentBranchDefault;
     this.workspaceGitService = workspaceGitService;
@@ -1094,43 +1216,11 @@ export class Session {
       workspaceRegistry: this.workspaceRegistry,
       projectRegistry: this.projectRegistry,
       workspaceGitService: this.workspaceGitService,
+      workerDirectories: this.workerHost,
       isDirectory: (path) => this.filesystem.isDirectory(path),
       logger: this.sessionLogger,
     });
-    this.workspaceRecovery = createWorkspaceRecoveryService({
-      paseoHome: this.paseoHome,
-      worktreesRoot: this.worktreesRoot,
-      worktreeManagers: this.pluginRuntime,
-      getWorkspace: (workspaceId) => this.workspaceRegistry.get(workspaceId),
-      getProject: (projectId) => this.projectRegistry.get(projectId),
-      isDirectory: (path) => this.filesystem.isDirectory(path),
-      unarchiveWorkspace: async (workspace) => {
-        await this.workspaceProvisioning.ensureWorkspaceRecordUnarchived(workspace);
-      },
-      waitForDeferredPublication: (workspaceId) =>
-        this.workspaceRegistry.waitForDeferredPublication?.(workspaceId) ?? Promise.resolve(false),
-      isCheckoutUntrusted: (checkoutPath) =>
-        isCheckoutUntrusted(this.workspaceRegistry, checkoutPath),
-      syncCheckoutWorktreeManager: async ({
-        worktreeRoot,
-        worktreeManagerPluginId,
-        excludeWorkspaceId,
-      }) => {
-        const matchesCheckout = createRealpathAwarePathMatcher(worktreeRoot);
-        const workspaces = await this.workspaceRegistry.listAll();
-        const timestamp = new Date().toISOString();
-        for (const candidate of workspaces) {
-          if (candidate.workspaceId === excludeWorkspaceId) continue;
-          if (!matchesCheckout(candidate.worktreeRoot ?? candidate.cwd)) continue;
-          if ((candidate.worktreeManagerPluginId ?? null) === worktreeManagerPluginId) continue;
-          const { worktreeManagerPluginId: _previous, ...withoutManager } = candidate;
-          const updated: PersistedWorkspaceRecord = worktreeManagerPluginId
-            ? { ...withoutManager, worktreeManagerPluginId, updatedAt: timestamp }
-            : { ...withoutManager, updatedAt: timestamp };
-          await this.workspaceRegistry.upsert(updated);
-        }
-      },
-    });
+    this.workspaceRecovery = this.createWorkspaceRecovery();
     this.diffSession = new DiffSession(checkoutDiffManager.streams, this.sessionLogger);
     this.checkoutSession = new CheckoutSession({
       host: {
@@ -1142,6 +1232,7 @@ export class Session {
       },
       gitMutation: this.gitMutation,
       workspaceGitService: this.workspaceGitService,
+      workerWorkspaceGit: this.workerWorkspaceGit,
       github: this.github,
       checkoutDiffManager,
       gitMetadataGenerator: createGitMetadataGenerator({
@@ -1205,6 +1296,7 @@ export class Session {
         listDraftControls: (config) => this.agentManager.listDraftControls(config),
       },
       providerSnapshotManager,
+      resolveWorkerCwd: this.workerCatalogCwdResolver(),
       logger: this.sessionLogger,
     });
     this.usageSession = new UsageSession({
@@ -1226,6 +1318,7 @@ export class Session {
           await ensureUnarchivedAgentLoaded(agentId, {
             agentManager,
             agentStorage,
+            ...(this.workerHost && { purpose: "interactive", requirePersistence: true }),
             logger: this.sessionLogger,
           });
         },
@@ -1302,6 +1395,7 @@ export class Session {
         this.supportsForSource(CLIENT_CAPS.terminalChunkedReplay, source),
       isPathWithinRoot: (rootPath, candidatePath) => this.isPathWithinRoot(rootPath, candidatePath),
       sessionLogger: this.sessionLogger,
+      requireRegisteredWorkspace: this.logicalHost !== undefined,
       listTerminalWorkspaceRefs: () => this.listActiveWorkspaceRefs(),
       isScriptTerminal: (terminal) =>
         this.scriptRuntimeStore
@@ -1311,19 +1405,7 @@ export class Session {
         this.scriptRuntimeStore?.subscribe(listener) ?? (() => {}),
       getClientBufferedAmount: (source) => this.getTransportBufferedAmount(source),
     });
-    this.agentDirectory = new AgentDirectory({
-      manager: this.agentManager,
-      storage: this.agentStorage,
-      workspaces: this.workspaceRegistry,
-      projectLive: (agent) => this.buildAgentPayload(agent),
-      projectStored: (record) => this.buildStoredAgentPayload(record),
-      isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
-      isStoredProviderAvailable: (record) =>
-        isStoredAgentProviderAvailable(
-          record,
-          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
-        ),
-    });
+    this.agentDirectory = this.createAgentDirectory();
     this.agentUpdates = createAgentUpdatesService({
       includesWorkspace: (agent, backgroundVisibility) =>
         this.agentDirectory.includes(agent, backgroundVisibility),
@@ -1345,7 +1427,10 @@ export class Session {
         ),
       logger: this.sessionLogger,
     });
-    this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
+    this.unsubscribeLogicalAgentRecords = this.subscribeToLogicalAgentRecords();
+    this.workspaceArchiveOperations = this.resolveWorkspaceArchiveOperations(
+      workspaceArchiveOperations,
+    );
     this.createAgentLifecycleDispatch = new CreateAgentLifecycleDispatch({
       lifecycle: this.commandLifecycle,
       paseoHome: this.paseoHome,
@@ -1429,7 +1514,8 @@ export class Session {
         this.listAgentPayloads({ workspaceIds, includeBackground: true, includeAncestors: true }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
-      listProviderSubagentActivity: async () => this.agentManager.listProviderSubagentActivity(),
+      listProviderSubagentActivity: async () =>
+        this.logicalHost ? [] : this.agentManager.listProviderSubagentActivity(),
       listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
@@ -1477,6 +1563,141 @@ export class Session {
     );
 
     this.sessionLogger.trace({}, "agent.session.lifecycle.created");
+  }
+
+  private resolveWorkspaceArchiveOperations(
+    fallback: SessionOptions["workspaceArchiveOperations"],
+  ): WorkspaceArchiveOperations {
+    return (
+      this.logicalHost?.workspaceOrganization?.archiveOperations ??
+      resolveWorkspaceArchiveOperations(fallback)
+    );
+  }
+
+  private createWorkspaceRecovery(): WorkspaceRecoveryService {
+    const workerOrganization = this.logicalHost?.workspaceOrganization;
+    const workerGit = this.logicalHost?.workspaceGit;
+    return createWorkspaceRecoveryService({
+      paseoHome: this.paseoHome,
+      worktreesRoot: this.worktreesRoot,
+      worktreeManagers: this.pluginRuntime,
+      getWorkspace: (workspaceId) => this.workspaceRegistry.get(workspaceId),
+      workerDirectories: workerOrganization !== undefined,
+      getProject: async (projectId) => {
+        const project = await this.projectRegistry.get(projectId);
+        return workerOrganization && project?.archivedAt ? null : project;
+      },
+      isDirectory: (path) =>
+        workerOrganization
+          ? this.projectDirectories.isDirectory(path)
+          : this.filesystem.isDirectory(path),
+      validateWorktree: workerGit
+        ? (workspace) => workerGit.isRegisteredCheckoutPresent(workspace)
+        : undefined,
+      unarchiveWorkspace: async (workspace) => {
+        if (workerOrganization) {
+          await workerOrganization.restore(workspace);
+          return;
+        }
+        await this.workspaceProvisioning.ensureWorkspaceRecordUnarchived(workspace);
+      },
+      waitForDeferredPublication: (workspaceId) =>
+        this.workspaceRegistry.waitForDeferredPublication?.(workspaceId) ?? Promise.resolve(false),
+      isCheckoutUntrusted: (checkoutPath) =>
+        isCheckoutUntrusted(this.workspaceRegistry, checkoutPath),
+      syncCheckoutWorktreeManager: async ({
+        worktreeRoot,
+        worktreeManagerPluginId,
+        excludeWorkspaceId,
+      }) => {
+        const matchesCheckout = createRealpathAwarePathMatcher(worktreeRoot);
+        const workspaces = await this.workspaceRegistry.listAll();
+        const timestamp = new Date().toISOString();
+        for (const candidate of workspaces) {
+          if (candidate.workspaceId === excludeWorkspaceId) continue;
+          if (!matchesCheckout(candidate.worktreeRoot ?? candidate.cwd)) continue;
+          if ((candidate.worktreeManagerPluginId ?? null) === worktreeManagerPluginId) continue;
+          const { worktreeManagerPluginId: _previous, ...withoutManager } = candidate;
+          const updated: PersistedWorkspaceRecord = worktreeManagerPluginId
+            ? { ...withoutManager, worktreeManagerPluginId, updatedAt: timestamp }
+            : { ...withoutManager, updatedAt: timestamp };
+          await this.workspaceRegistry.upsert(updated);
+        }
+      },
+    });
+  }
+
+  private createProjectDirectoryBackend(): ProjectDirectoryBackend {
+    const host = this.logicalHost;
+    const worker = host?.getWorkerRuntime();
+    if (host && worker) {
+      return createWorkerProjectDirectoryBackend(
+        () => worker.resolveTarget(),
+        () => workerAdmission.getStore()?.signal ?? host.signal,
+      );
+    }
+    return {
+      resolvePath: expandTilde,
+      isDirectory: (path) => this.filesystem.isDirectory(path).catch(() => false),
+      createDirectory: createProjectDirectory,
+    };
+  }
+
+  private get workerHost(): boolean {
+    return this.logicalHost?.getWorkerRuntime() !== undefined;
+  }
+
+  private get recordOnlyHost(): boolean {
+    return this.logicalHost !== undefined && !this.workerHost;
+  }
+
+  private workerCatalogCwdResolver() {
+    if (!this.workerHost) return undefined;
+    return async (cwd: string) => {
+      const normalized = resolveWorkerProjectDirectory(cwd);
+      if (normalized === "/workspace") return normalized;
+      const workspace = (await this.workspaceRegistry.listActive()).find(
+        (record) => !record.archivedAt && posix.resolve(record.cwd) === normalized,
+      );
+      if (workspace) return requireWorkerWorkspacePath(workspace);
+      if (
+        (await this.projectRegistry.list()).some(
+          (project) => !project.archivedAt && project.rootPath === normalized,
+        )
+      ) {
+        return normalized;
+      }
+      throw new Error("Worker catalog requires a registered project or workspace directory");
+    };
+  }
+
+  private createAgentDirectory(): AgentDirectory {
+    return new AgentDirectory({
+      manager: this.recordOnlyHost ? undefined : this.agentManager,
+      storage: this.agentStorage,
+      workspaces: this.workspaceRegistry,
+      projectLive: (agent) => this.buildAgentPayload(agent),
+      projectStored: (record) => this.buildStoredAgentPayload(record),
+      isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
+      isStoredProviderAvailable: (record) =>
+        this.recordOnlyHost ||
+        isStoredAgentProviderAvailable(
+          record,
+          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+        ),
+    });
+  }
+
+  private subscribeToLogicalAgentRecords(): (() => void) | undefined {
+    if (!this.recordOnlyHost) return undefined;
+    return this.logicalHost?.onAgentChange((record) => {
+      void this.agentUpdates.forwardStoredAgent(record).catch((err) => {
+        this.sessionLogger.error(
+          { err, agentId: record.id },
+          "Failed to publish logical agent record",
+        );
+      });
+    });
   }
 
   updateAppVersion(appVersion: string | null): void {
@@ -1710,6 +1931,7 @@ export class Session {
   }
 
   async syncWorkspaceGitObserverForWorkspace(workspace: PersistedWorkspaceRecord): Promise<void> {
+    if (this.logicalHost) return;
     if (this.workspaceUpdatesSubscriptions.size === 0 && !this.wantsEvent("checkout_status_update"))
       return;
     const descriptor = await this.describeWorkspaceRecord(workspace);
@@ -1786,10 +2008,17 @@ export class Session {
       if (workspace.kind !== "directory" && this.wantsEvent("checkout_status_update")) {
         // Recovery can refresh Git before this session starts observing again.
         // Publish the current status to replace any read made while archived.
-        const snapshot = await this.workspaceGitService.getSnapshot(workspace.cwd, {
-          includeForge: false,
-        });
-        this.checkoutSession.emitStatusUpdate(workspace.cwd, snapshot, { force: true });
+        const workerGit = this.workerWorkspaceGit;
+        let snapshot;
+        if (workerGit) {
+          snapshot = await workerGit.getFreshSnapshot(workspace.workspaceId);
+        } else if (!this.logicalHost) {
+          snapshot = await this.workspaceGitService.getSnapshot(workspace.cwd, {
+            includeForge: false,
+          });
+        }
+        if (snapshot)
+          this.checkoutSession.emitStatusUpdate(workspace.cwd, snapshot, { force: true });
       }
       await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
     } catch (error) {
@@ -1971,21 +2200,31 @@ export class Session {
       this.wantsEvent("agent_permission_resolved") ||
       this.wantsEvent("agent.provider_subagents.update") ||
       this.wantsEvent("agent.background_work.update");
-    if (agents && !this.unsubscribeAgentEvents) this.subscribeToAgentEvents();
+    if (agents && !this.recordOnlyHost && !this.unsubscribeAgentEvents)
+      this.subscribeToAgentEvents();
     if (!agents) {
       this.unsubscribeAgentEvents?.();
       this.unsubscribeAgentEvents = null;
     }
     this.refreshWorkspaceProducers(workspaces);
-    this.refreshCatalogProducers(legacy);
+    if (!this.recordOnlyHost) this.refreshCatalogProducers(legacy);
   }
 
-  private refreshWorkspaceProducers(observing: boolean): void {
-    if (observing) {
+  private refreshProjectMutationProducer(observingWorkspaces: boolean): void {
+    if (observingWorkspaces || (this.workerHost && this.wantsEvent("project.update"))) {
       this.unsubscribeProjectMutations ??=
         this.projectRegistry.subscribeToMutations?.((mutation) =>
           this.enqueueRegistryMutation(() => this.handleProjectMutation(mutation)),
         ) ?? null;
+    } else {
+      this.unsubscribeProjectMutations?.();
+      this.unsubscribeProjectMutations = null;
+    }
+  }
+
+  private refreshWorkspaceProducers(observing: boolean): void {
+    this.refreshProjectMutationProducer(observing);
+    if (observing) {
       this.unsubscribeWorkspaceMutations ??=
         this.workspaceRegistry.subscribeToMutations?.((mutation) =>
           this.enqueueRegistryMutation(() => this.handleWorkspaceMutation(mutation)),
@@ -2004,8 +2243,6 @@ export class Session {
           );
         }) ?? null;
     } else {
-      this.unsubscribeProjectMutations?.();
-      this.unsubscribeProjectMutations = null;
       this.unsubscribeWorkspaceMutations?.();
       this.unsubscribeWorkspaceMutations = null;
       this.unsubscribeBeforeWorkspacePublish?.();
@@ -2081,6 +2318,7 @@ export class Session {
   }
 
   private async syncWorkspaceMutationObserver(mutation: WorkspaceMutation): Promise<void> {
+    if (this.logicalHost) return;
     if (
       !mutation.workspace ||
       (this.workspaceUpdatesSubscriptions.size === 0 && !this.wantsEvent("checkout_status_update"))
@@ -2113,6 +2351,14 @@ export class Session {
   }
 
   private async handleProjectMutation(mutation: ProjectMutation): Promise<void> {
+    if (this.workerHost && !this.isCleanedUp) {
+      const project = mutation.project;
+      await this.emitProjectUpdate(
+        mutation.kind === "upsert" && project && !project.archivedAt
+          ? { kind: "upsert", project }
+          : { kind: "remove", projectId: mutation.projectId },
+      ).catch((err) => this.sessionLogger.warn({ err }, "Failed to publish Worker project update"));
+    }
     for (const subscription of this.workspaceUpdatesSubscriptions.values()) {
       await this.handleProjectMutationForSubscription(mutation, subscription);
     }
@@ -2134,7 +2380,7 @@ export class Session {
         )
         .map((workspace) => workspace.workspaceId);
 
-      if (mutation.kind === "remove") {
+      if (mutation.kind === "remove" || (this.workerHost && mutation.kind === "archive")) {
         // Archived workspaces can still represent an empty project in this subscription.
         for (const [workspaceId, update] of subscription.lastEmittedByWorkspaceId) {
           const projectId =
@@ -2478,11 +2724,17 @@ export class Session {
 
   private buildStoredAgentPayload(
     record: StoredAgentRecord,
-    registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+    registeredProviderIds?: ReadonlySet<string>,
   ): AgentSnapshotPayload {
+    if (this.recordOnlyHost) {
+      const payload = buildStoredAgentPayload(record, [], (_provider, options) => options ?? {});
+      // A persisted status from a Worker does not establish liveness on this connection.
+      payload.status = record.lastStatus === "error" ? "error" : "closed";
+      return payload;
+    }
     return buildStoredAgentPayload(
       record,
-      registeredProviderIds,
+      registeredProviderIds ?? new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
       (provider, own) => this.agentManager.effectiveOptionsFor(provider, own),
       this.agentManager.getAgentBackgroundWorkSummary(record.id),
     );
@@ -2510,7 +2762,7 @@ export class Session {
     if (!project) {
       throw new Error(`Project not found for workspace ${workspace.workspaceId}`);
     }
-    const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
+    const snapshot = this.logicalHost ? undefined : this.workspaceRuntimeStore.get(workspace.cwd);
     const checkout = checkoutFromPersistedWorkspacePlacement({
       workspace,
       // COMPAT(workspacePlacementBackfill): added in v0.1.107, remove after 2027-01-15.
@@ -2545,6 +2797,19 @@ export class Session {
     return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
   }
 
+  private allowsHostRequest(msg: SessionInboundMessage): boolean {
+    return (
+      !this.logicalHost ||
+      Object.hasOwn(LOGICAL_HOST_REQUESTS, msg.type) ||
+      (this.workerHost && Object.hasOwn(WORKER_HOST_REQUESTS, msg.type)) ||
+      Boolean(
+        this.logicalHost.terminalAvailable &&
+        isTerminalMessage(msg) &&
+        workerAdmission.getStore()?.hasPermission("workspace.write"),
+      )
+    );
+  }
+
   private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
@@ -2575,43 +2840,67 @@ export class Session {
         }
         return;
       }
+      if (!this.allowsHostRequest(msg)) {
+        const requestId = sessionRequestId(msg);
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              error: this.recordOnlyHost
+                ? `${msg.type} is unavailable on a logical Host without an attached Worker`
+                : `${msg.type} is unavailable on this logical Host`,
+              code: "unavailable",
+            },
+          });
+        }
+        return;
+      }
       try {
+        workerAdmission.getStore()?.assertAllowed();
         await this.dispatchInboundMessage(msg, source);
       } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        this.sessionLogger.error({ err }, "Error handling message");
-
-        const requestId =
-          "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
-        if (typeof requestId === "string") {
-          try {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: `Request failed: ${err.message}`,
-                code: "handler_error",
-              },
-            });
-          } catch (emitError) {
-            this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
-          }
-        }
-
-        this.emit({
-          type: "activity_log",
-          payload: {
-            id: uuidv4(),
-            timestamp: new Date(),
-            type: "error",
-            content: `Error: ${err.message}`,
-          },
-        });
+        this.handleDispatchError(msg, error);
       }
     } finally {
       this.inflightRequests--;
     }
+  }
+
+  private handleDispatchError(msg: SessionInboundMessage, error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const workerSkillsError = err instanceof WorkerSkillsError ? err : null;
+    if (!workerSkillsError) this.sessionLogger.error({ err }, "Error handling message");
+
+    const requestId =
+      "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
+    if (requestId !== undefined) {
+      try {
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId,
+            requestType: msg.type,
+            error: workerSkillsError?.message ?? `Request failed: ${err.message}`,
+            code: workerSkillsError?.code ?? "handler_error",
+          },
+        });
+      } catch (emitError) {
+        this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
+      }
+    }
+    if (workerSkillsError) return;
+
+    this.emit({
+      type: "activity_log",
+      payload: {
+        id: uuidv4(),
+        timestamp: new Date(),
+        type: "error",
+        content: `Error: ${err.message}`,
+      },
+    });
   }
 
   public setPermissions(permissions: readonly DaemonPermission[]): void {
@@ -2694,6 +2983,43 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "browser.host.register.request" }>,
     respond = true,
   ): Promise<void> {
+    if (this.workerHost) {
+      const authority = workerAdmission.getStore();
+      const grants = this.logicalHost?.getWorkerRuntime()?.browserGrants;
+      if (
+        !grants ||
+        !authority ||
+        request.hostKind !== "desktop app" ||
+        !this.delivery.isModern(this.delivery.currentSource)
+      ) {
+        throw new Error("Worker browser hosting requires an admitted Desktop connection");
+      }
+      let unregister: (() => void) | undefined;
+      const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
+      try {
+        const desktop = {
+          id: owner.id,
+          hostKind: request.hostKind,
+          label: request.label,
+          instanceId: request.instanceId,
+          supportedCommands: request.supportedCommands,
+          sendBrowserAutomationRequest: (message: Parameters<typeof owner.emitAndWait>[0]) =>
+            owner.emitAndWait(message),
+        };
+        unregister = request.workerGrant
+          ? await grants.register(authority, request.workerGrant, desktop, owner.signal)
+          : grants.registerDesktop(authority, desktop, owner.signal);
+        this.emit({
+          type: "browser.host.register.response",
+          payload: { requestId: request.requestId, subscriptionId: owner.id },
+        });
+      } catch (error) {
+        await owner.release();
+        throw error;
+      }
+      return;
+    }
+    if (request.workerGrant) throw new Error("Worker browser grant requires a Worker Host");
     if (!this.browserToolsBroker) throw new Error("Browser hosting is unavailable");
     let unregister: (() => void) | undefined;
     const owner = this.delivery.begin("browser-host", undefined, () => unregister?.());
@@ -2790,11 +3116,14 @@ export class Session {
     if (msg.type === "provider.installation.update.subscribe.request")
       return this.subscribeProviderUpdates(msg);
     if (msg.type === "browser.automation.execute.response") {
-      if (source)
-        this.browserToolsBroker?.receiveResponse(
-          msg,
-          this.delivery.subscriptionIds(source, "browser-host"),
-        );
+      if (source) {
+        const ids = this.delivery.subscriptionIds(source, "browser-host");
+        if (this.workerHost) {
+          this.logicalHost?.getWorkerRuntime()?.browserGrants.receiveResponse(msg, ids);
+        } else {
+          this.browserToolsBroker?.receiveResponse(msg, ids);
+        }
+      }
       return Promise.resolve();
     }
     if (msg.type === "subscription.release.request") {
@@ -2886,7 +3215,7 @@ export class Session {
         | "agent.skills.reconcile.response"
         | "agent.skills.uninstall.response",
       requestId: string,
-      operation: Promise<import("./orchestration-skills/index.js").SkillsSnapshot>,
+      operation: Promise<SkillsSnapshot>,
     ) =>
       operation.then((status) => {
         this.emit({ type, payload: { requestId, ...status } });
@@ -2923,7 +3252,7 @@ export class Session {
           });
       case "agent.skills.import_legacy_selection.request":
         return this.orchestrationSkills
-          .importLegacySelectionIfUnset(msg.selection)
+          .importLegacySelectionIfUnset?.(msg.selection)
           .then((result) => {
             this.emit({
               type: "agent.skills.import_legacy_selection.response",
@@ -3311,15 +3640,23 @@ export class Session {
       case "agent.provider_subagents.timeline.get.request":
         return this.handleProviderSubagentTimelineRequest(msg, source);
       case "session.events.set_subscription.request": {
+        const events = this.logicalHost
+          ? msg.events.filter(
+              (event) =>
+                event === "status.server_info" ||
+                event === "status.daemon_config_changed" ||
+                (this.workerHost && WORKER_HOST_EVENTS.has(event)),
+            )
+          : msg.events;
         const owner = this.delivery.begin("events", undefined, async (id) => {
           this.eventSubscriptions.delete(id);
           this.refreshObservationProducers();
-          if (msg.events.includes("checkout_status_update"))
+          if (events.includes("checkout_status_update"))
             await this.reconcileWorkspaceGitObservers();
         });
         this.eventSubscriptions.set(owner.id, {
           owner,
-          events: new Set(msg.events),
+          events: new Set(events),
           notifications: msg.notifications === true,
         });
         this.emitForSource(
@@ -3330,7 +3667,7 @@ export class Session {
           source,
         );
         this.refreshObservationProducers();
-        if (!msg.events.includes("checkout_status_update")) return undefined;
+        if (!events.includes("checkout_status_update")) return undefined;
         return this.reconcileWorkspaceGitObservers().catch(async (error) => {
           await owner.release();
           throw error;
@@ -3392,10 +3729,6 @@ export class Session {
         return this.handleCloseItemsRequest(msg);
       case "update_agent_request":
         return this.handleUpdateAgentRequest(msg.agentId, msg.name, msg.labels, msg.requestId);
-      case "project.rename.request":
-        return this.handleProjectRenameRequest(msg.projectId, msg.customName, msg.requestId);
-      case "project.icon.set.request":
-        return this.handleProjectIconSetRequest(msg);
       case "send_agent_message_request":
         return this.handleSendAgentMessageRequest(msg);
       case "wait_for_finish_request":
@@ -3407,6 +3740,8 @@ export class Session {
       case "import_agent_request":
         return this.handleImportAgentRequest(msg);
       case "refresh_agent_request":
+      case "refresh_active_agent_request":
+      case "refresh_scoped_active_agent_request":
         return this.handleRefreshAgentRequest(msg);
       case "cancel_agent_request":
         return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
@@ -3434,6 +3769,10 @@ export class Session {
         return this.agentConfigSession.handleSetAgentThinkingRequest(msg);
       case "agent.config.apply.request":
         return this.agentConfigSession.handleAgentConfigApplyRequest(msg);
+      case "project.rename.request":
+        return this.handleProjectRenameRequest(msg.projectId, msg.customName, msg.requestId);
+      case "project.icon.set.request":
+        return this.handleProjectIconSetRequest(msg);
       case "get_daemon_config_request":
         this.emit({
           type: "get_daemon_config_response",
@@ -3443,8 +3782,11 @@ export class Session {
           },
         });
         return undefined;
-      case "set_daemon_config_request":
-        return this.daemonConfigStore.patch(msg.config).then((config) => {
+      case "set_daemon_config_request": {
+        const patched = this.logicalHost
+          ? this.logicalHost.patchConfig(msg.config)
+          : this.daemonConfigStore.patch(msg.config);
+        return patched.then((config) => {
           return this.emit({
             type: "set_daemon_config_response",
             payload: {
@@ -3453,6 +3795,7 @@ export class Session {
             },
           });
         });
+      }
       case "read_project_config_request":
         return this.projectConfigSession.handleReadProjectConfigRequest(msg);
       case "write_project_config_request":
@@ -3647,6 +3990,20 @@ export class Session {
   ): Promise<void> | undefined {
     switch (msg.type) {
       case "file_explorer_request":
+        if (this.logicalHost) {
+          const lease = workerAdmission.getStore();
+          return this.workspaceFilesSession.handleWorkerFileExplorerRequest(
+            msg,
+            {
+              target: this.logicalHost.getWorkerRuntime()?.resolveTarget,
+              workspaces: this.logicalHost.workspaces,
+              signal: lease
+                ? AbortSignal.any([this.delivery.requestSignal, lease.signal])
+                : this.delivery.requestSignal,
+            },
+            source,
+          );
+        }
         return this.workspaceFilesSession.handleFileExplorerRequest(msg, source);
       case "fs.file.subscribe.request":
         return this.workspaceFilesSession.handleFileSubscribeRequest(msg, this.delivery);
@@ -3811,6 +4168,13 @@ export class Session {
   }
 
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
+    if (
+      this.logicalHost &&
+      (binaryFrame.kind !== "terminal" ||
+        !this.logicalHost.terminalAvailable ||
+        this.logicalHost.signal.aborted)
+    )
+      return;
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
       return;
@@ -4109,6 +4473,10 @@ export class Session {
     if (!matched) {
       return null;
     }
+    if (this.workerHost && (matched.internal || !matched.workspaceId || !matched.persistence)) {
+      return null;
+    }
+    if (this.workerHost) return { record: matched, didUnarchive: false, originalArchivedAt: null };
     const didUnarchive = await unarchiveAgentState(
       this.agentStorage,
       this.agentManager,
@@ -4138,10 +4506,13 @@ export class Session {
     );
 
     try {
-      const result = await updateAgentCommand(
-        { agentManager: this.agentManager },
-        { agentId, name, labels },
-      );
+      const result =
+        this.logicalHost && this.recordOnlyHost
+          ? await this.logicalHost.updateAgent(agentId, name, labels)
+          : await updateAgentCommand(
+              { agentManager: this.agentManager },
+              { agentId, name, labels },
+            );
 
       if (!result.accepted) {
         this.emit({
@@ -4197,8 +4568,12 @@ export class Session {
     );
 
     try {
-      const existing = await this.projectRegistry.get(projectId);
-      if (!existing) {
+      const nextCustomName = customName?.trim() || null;
+      const updated = await this.projectRegistry.update(projectId, (project) => {
+        if (this.workerHost && project.archivedAt) throw new Error("Project not found");
+        return { ...project, customName: nextCustomName, updatedAt: new Date().toISOString() };
+      });
+      if (!updated) {
         this.emit({
           type: "project.rename.response",
           payload: {
@@ -4211,17 +4586,6 @@ export class Session {
         });
         return;
       }
-
-      const trimmed = customName?.trim() ?? "";
-      const nextCustomName = trimmed.length === 0 ? null : trimmed;
-
-      const updated = {
-        ...existing,
-        customName: nextCustomName,
-        updatedAt: new Date().toISOString(),
-      };
-      await this.projectRegistry.upsert(updated);
-
       this.emit({
         type: "project.rename.response",
         payload: {
@@ -4232,6 +4596,7 @@ export class Session {
           error: null,
         },
       });
+      if (this.workerHost) return;
 
       // Emit a project.update so clients that track the project as an empty
       // project (no workspaces yet) receive the resolved name immediately.
@@ -4241,7 +4606,7 @@ export class Session {
       // resolved name lands in the UI immediately.
       const workspaces = await this.workspaceRegistry.listActive();
       const affectedWorkspaceIds = workspaces
-        .filter((workspace) => workspace.projectId === existing.projectId)
+        .filter((workspace) => workspace.projectId === projectId)
         .map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
@@ -4333,8 +4698,20 @@ export class Session {
   ): Promise<void> {
     const { projectId, requestId } = request;
     this.sessionLogger.info({ projectId, requestId }, "session: project.remove.request");
+    const removedWorkspaceIds: string[] = [];
 
     try {
+      const workerOrganization = this.logicalHost?.workspaceOrganization;
+      if (workerOrganization) {
+        await workerOrganization.removeProject(projectId, removedWorkspaceIds, (id) =>
+          this.terminalController.killTerminalsForWorkspace(id),
+        );
+        this.emit({
+          type: "project.remove.response",
+          payload: { requestId, projectId, accepted: true, removedWorkspaceIds, error: null },
+        });
+        return;
+      }
       const project = await this.projectRegistry.get(projectId);
       const resolvedProjectId = project?.projectId ?? projectId;
       const projectWorkspaces = (await this.workspaceRegistry.listActive()).filter(
@@ -4344,7 +4721,6 @@ export class Session {
         .filter((workspace) => !workspace.archivedAt)
         .map((workspace) => workspace.workspaceId);
 
-      const removedWorkspaceIds: string[] = [];
       this.markWorkspaceArchiving(activeWorkspaceIds, new Date().toISOString());
       try {
         if (activeWorkspaceIds.length > 0) {
@@ -4420,7 +4796,7 @@ export class Session {
           requestId,
           projectId,
           accepted: false,
-          removedWorkspaceIds: [],
+          removedWorkspaceIds: this.workerHost ? removedWorkspaceIds : [],
           error: getErrorMessageOr(error, "Failed to remove project"),
         },
       });
@@ -4471,7 +4847,8 @@ export class Session {
         },
       });
 
-      await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
+      // Logical sessions, including peers, observe the scoped registry's committed update.
+      if (!this.logicalHost) await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
     } catch (error) {
       this.sessionLogger.error(
         { err: error, workspaceId, requestId },
@@ -4562,7 +4939,7 @@ export class Session {
           error: null,
         },
       });
-      await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
+      if (!this.logicalHost) await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
     } catch (error) {
       this.sessionLogger.error(
         { err: error, workspaceId, requestId },
@@ -4576,13 +4953,19 @@ export class Session {
     msg: WorkspaceBaseBranchSetRequest,
   ): Promise<void> {
     try {
-      this.workspaceBaseBranch ??= createWorkspaceBaseBranchService({
-        paseoHome: this.paseoHome,
-        worktreesRoot: this.worktreesRoot,
-        workspaceRegistry: this.workspaceRegistry,
-        workspaceGitService: this.workspaceGitService,
-      });
-      const baseRef = await this.workspaceBaseBranch.setBaseBranch(msg);
+      const workerGit = this.workerWorkspaceGit;
+      let baseRef: string;
+      if (workerGit) {
+        baseRef = await workerGit.setBaseBranch(msg);
+      } else {
+        this.workspaceBaseBranch ??= createWorkspaceBaseBranchService({
+          paseoHome: this.paseoHome,
+          worktreesRoot: this.worktreesRoot,
+          workspaceRegistry: this.workspaceRegistry,
+          workspaceGitService: this.workspaceGitService,
+        });
+        baseRef = await this.workspaceBaseBranch.setBaseBranch(msg);
+      }
       this.emit({
         type: "workspace.base_branch.set.response",
         payload: {
@@ -4624,17 +5007,16 @@ export class Session {
     try {
       const nextPinnedAt = pinned ? new Date().toISOString() : null;
       const updatedAt = new Date().toISOString();
-      const updated = await this.workspaceRegistry.update(workspaceId, (existing) => ({
-        ...existing,
-        pinnedAt: nextPinnedAt,
-        updatedAt,
-      }));
+      const updated = await this.workspaceRegistry.update(workspaceId, (existing) => {
+        if (this.workerHost && existing.archivedAt) throw new Error("Workspace not found");
+        return { ...existing, pinnedAt: nextPinnedAt, updatedAt };
+      });
       if (!updated) {
         emitResponse(false, null, "Workspace not found");
         return;
       }
       emitResponse(true, nextPinnedAt, null);
-      await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
+      if (!this.workerHost) await this.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
     } catch (error) {
       this.sessionLogger.error(
         { ...logContext, err: error },
@@ -4947,17 +5329,21 @@ export class Session {
             ? async (id, workspace, onReady) => {
                 if (!workspace?.workspaceDirectory)
                   throw new Error("Created workspace has no directory");
-                const sourceCwd =
-                  request.source.kind === "directory"
-                    ? request.source.path
-                    : await resolveWorktreeSourceCwd(request.source, this.projectRegistry);
-                const relativeCwd = relative(resolve(sourceCwd), resolve(agentInput.config.cwd));
-                if (
-                  relativeCwd === ".." ||
-                  relativeCwd.startsWith(`..${sep}`) ||
-                  isAbsolute(relativeCwd)
-                )
-                  throw new Error("Agent directory must be inside the workspace source");
+                let cwd = workspace.workspaceDirectory;
+                if (!this.workerHost) {
+                  const sourceCwd =
+                    request.source.kind === "directory"
+                      ? request.source.path
+                      : await resolveWorktreeSourceCwd(request.source, this.projectRegistry);
+                  const relativeCwd = relative(resolve(sourceCwd), resolve(agentInput.config.cwd));
+                  if (
+                    relativeCwd === ".." ||
+                    relativeCwd.startsWith(`..${sep}`) ||
+                    isAbsolute(relativeCwd)
+                  )
+                    throw new Error("Agent directory must be inside the workspace source");
+                  cwd = resolve(cwd, relativeCwd);
+                }
                 return this.createSessionAgent(
                   {
                     ...agentInput,
@@ -4965,7 +5351,7 @@ export class Session {
                     requestId,
                     config: {
                       ...agentInput.config,
-                      cwd: resolve(workspace.workspaceDirectory, relativeCwd),
+                      cwd,
                     },
                     workspaceId: workspace.id,
                   },
@@ -5077,6 +5463,22 @@ export class Session {
       throw new Error(
         "Public internal agents were removed; create a background workspace instead.",
       );
+    if (this.workerHost) {
+      if (!request.workspaceId) throw new Error("A Worker agent requires a registered workspaceId");
+      if (
+        request.worktree ||
+        request.callerAgentId ||
+        request.autoArchive ||
+        request.env ||
+        request.images?.length ||
+        request.attachments?.length ||
+        Object.keys(request.config.mcpServers ?? {}).length
+      ) {
+        throw new Error(
+          "Worker agents do not support local worktree, attachment, MCP, or launch overrides",
+        );
+      }
+    }
   }
 
   private async createSessionAgent(
@@ -5106,12 +5508,12 @@ export class Session {
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
     try {
-      const requestedCwd = resolve(config.cwd);
+      this.validatePublicAgentWorkspaceIntent(msg);
+      const requestedCwd = this.workerHost ? config.cwd : resolve(config.cwd);
       const needsRequestedDirectory = Boolean(worktree) || (!msg.workspaceId && !msg.callerAgentId);
       if (needsRequestedDirectory && !(await this.filesystem.isDirectory(requestedCwd))) {
         throw new Error(`Working directory does not exist or is not a directory: ${requestedCwd}`);
       }
-      this.validatePublicAgentWorkspaceIntent(msg);
       const trimmedPrompt = initialPrompt?.trim();
       const { provisionalTitle } = resolveCreateAgentTitles({
         configTitle: config.title,
@@ -5123,21 +5525,27 @@ export class Session {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       };
       const workspacePromptTitle = resolveFirstAgentPromptTitle(firstAgentContext);
-      const createdWorktree = await this.createAgentLifecycleDispatch.createWorktreeForRequest({
-        cwd: config.cwd,
-        target: worktree,
-        firstAgentContext,
-        ...(await this.workspaceBackgroundIntent(msg.background, msg.callerAgentId)),
-      });
+      const createdWorktree = this.workerHost
+        ? null
+        : await this.createAgentLifecycleDispatch.createWorktreeForRequest({
+            cwd: config.cwd,
+            target: worktree,
+            firstAgentContext,
+            ...(await this.workspaceBackgroundIntent(msg.background, msg.callerAgentId)),
+          });
       createdWorktreeForCleanup = createdWorktree;
       const resolvedIntent = await this.resolveSessionCreateAgentIntent({
         request: msg,
         createdWorktree,
         workspacePromptTitle,
       });
-      const resolvedCwd = resolve(resolvedIntent.config.cwd);
-      if (!(await this.filesystem.isDirectory(resolvedCwd))) {
-        throw new Error(`Working directory does not exist or is not a directory: ${resolvedCwd}`);
+      if (
+        !this.workerHost &&
+        !(await this.filesystem.isDirectory(resolve(resolvedIntent.config.cwd)))
+      ) {
+        throw new Error(
+          `Working directory does not exist or is not a directory: ${resolvedIntent.config.cwd}`,
+        );
       }
 
       const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
@@ -5230,7 +5638,10 @@ export class Session {
         if (!workspace || workspace.archivedAt) {
           throw new Error(`Workspace ${workspaceId} not found`);
         }
-        return { workspaceId, cwd: workspace.cwd };
+        return {
+          workspaceId,
+          cwd: this.workerHost ? requireWorkerWorkspacePath(workspace) : workspace.cwd,
+        };
       },
       createWorkspace: async () => ({
         workspaceId: await this.workspaceProvisioning.resolveOrCreateWorkspaceIdForCreateAgent({
@@ -5250,6 +5661,25 @@ export class Session {
       intent,
       background: inheritAgentBackground(request.background, callerAgent),
       createdDirectoryWorkspace: !createdWorktree && !request.workspaceId && !callerAgent,
+    };
+  }
+
+  private workerResumeOverrides(overrides: Partial<AgentSessionConfig> | undefined) {
+    const { cwd: _clientCwd, model, modeId, thinkingOptionId, ...unsupported } = overrides ?? {};
+    const [unsupportedKey] = Object.keys(unsupported);
+    if (unsupportedKey) throw new Error(`Unsupported Worker resume override: ${unsupportedKey}`);
+    for (const [key, value] of Object.entries({ model, modeId, thinkingOptionId })) {
+      if (value !== undefined && (!value.trim() || value !== value.trim() || value === "default")) {
+        throw new Error(`Invalid Worker resume override: ${key}`);
+      }
+    }
+    if (model === undefined && modeId === undefined && thinkingOptionId === undefined) {
+      return undefined;
+    }
+    return {
+      ...(model !== undefined && { model }),
+      ...(modeId !== undefined && { modeId }),
+      ...(thinkingOptionId !== undefined && { thinkingOptionId }),
     };
   }
 
@@ -5286,26 +5716,36 @@ export class Session {
       `Resuming agent ${handle.sessionId} (${handle.provider})`,
     );
     try {
+      const resumeOverrides = this.workerHost ? this.workerResumeOverrides(overrides) : undefined;
       const matched = await this.unarchiveAgentByHandle(handle);
-      const effectiveOverrides = matched
-        ? { ...buildConfigOverrides(matched.record), ...overrides }
-        : overrides;
+      if (this.workerHost && !matched) {
+        throw new Error("No saved agent for this native session on the Worker Host");
+      }
       let snapshot: ManagedAgent;
       try {
-        snapshot = await this.agentManager.resumeAgentFromPersistence(
-          handle,
-          effectiveOverrides,
-          undefined,
-          { workspaceId: matched?.record.workspaceId },
-        );
+        if (this.workerHost && matched) {
+          snapshot = await this.agentManager.restoreWorkerAgentSession(matched.record.id, {
+            expectedHandle: handle,
+            resumeOverrides,
+          });
+        } else {
+          snapshot = await this.agentManager.resumeAgentFromPersistence(
+            handle,
+            matched ? { ...buildConfigOverrides(matched.record), ...overrides } : overrides,
+            undefined,
+            { workspaceId: matched?.record.workspaceId },
+          );
+        }
       } catch (error) {
         if (matched?.didUnarchive && matched.originalArchivedAt) {
           await this.agentManager.archiveSnapshot(matched.record.id, matched.originalArchivedAt);
         }
         throw error;
       }
-      await unarchiveAgentState(this.agentStorage, this.agentManager, snapshot.id);
-      await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
+      if (!this.workerHost) {
+        await unarchiveAgentState(this.agentStorage, this.agentManager, snapshot.id);
+        await this.agentManager.hydrateTimelineFromProvider(snapshot.id);
+      }
       await this.agentUpdates.forwardLiveAgent(snapshot);
       const timelineSize = this.agentManager.getTimeline(snapshot.id).length;
       if (requestId) {
@@ -5417,28 +5857,48 @@ export class Session {
   }
 
   private async handleRefreshAgentRequest(
-    msg: Extract<SessionInboundMessage, { type: "refresh_agent_request" }>,
+    msg: Extract<
+      SessionInboundMessage,
+      {
+        type:
+          | "refresh_agent_request"
+          | "refresh_active_agent_request"
+          | "refresh_scoped_active_agent_request";
+      }
+    >,
   ): Promise<void> {
     const { agentId, requestId } = msg;
     this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);
 
     try {
-      await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
+      if (msg.type !== "refresh_agent_request" && !this.workerHost) {
+        throw new SessionRequestError("unavailable", "Active-agent refresh requires a Worker Host");
+      }
+      if (!this.workerHost) await this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId);
       // Runtime replacement is serialized, but the reply also needs provider history.
       // Another replacement during hydration can remove the agent before that reply.
       // Share the whole reload and hydration across connections, including failures.
       const refreshes =
         pendingAgentRefreshes.get(this.agentManager) ?? new Map<string, Promise<ManagedAgent>>();
       pendingAgentRefreshes.set(this.agentManager, refreshes);
-      let refresh = refreshes.get(agentId);
+      const expected =
+        msg.type === "refresh_scoped_active_agent_request" ? msg.expected : undefined;
+      const key = JSON.stringify([
+        msg.type,
+        agentId,
+        expected?.provider,
+        expected?.workspaceId,
+        expected?.cwd,
+      ]);
+      let refresh = refreshes.get(key);
       if (!refresh) {
-        const started = this.refreshAgentFromPersistence(agentId);
+        const started = this.refreshAgentFromPersistence(agentId, false, expected);
         refresh = started;
-        refreshes.set(agentId, started);
+        refreshes.set(key, started);
         void started
           .catch(() => undefined)
           .finally(() => {
-            if (refreshes.get(agentId) === started) refreshes.delete(agentId);
+            if (refreshes.get(key) === started) refreshes.delete(key);
           });
       }
       const snapshot = await refresh;
@@ -5456,6 +5916,20 @@ export class Session {
         });
       }
     } catch (error) {
+      if (error instanceof WorkerRefreshNextStartError) {
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              code: "agent_refresh_next_start",
+              error: error.message,
+            },
+          });
+        }
+        return;
+      }
       const message = getErrorMessage(error);
       this.sessionLogger.error({ err: error, agentId }, `Failed to refresh agent ${agentId}`);
       if (requestId) {
@@ -5465,7 +5939,7 @@ export class Session {
             requestId,
             requestType: msg.type,
             error: message,
-            code: error instanceof WorktreeRequestError ? error.code : "agent_refresh_failed",
+            code: agentRefreshErrorCode(error),
           },
         });
       }
@@ -5481,7 +5955,21 @@ export class Session {
     }
   }
 
-  private async refreshAgentFromPersistence(agentId: string): Promise<ManagedAgent> {
+  private async refreshAgentFromPersistence(
+    agentId: string,
+    restoreArchived: boolean,
+    expected?: WorkerRefreshScope,
+  ): Promise<ManagedAgent> {
+    if (this.workerHost) {
+      return this.agentManager.refreshWorkerAgentSession(
+        agentId,
+        () =>
+          pendingWorkerSends.get(this.agentManager)?.has(agentId) === true ||
+          this.agentMessages.hasPending(agentId),
+        restoreArchived,
+        expected,
+      );
+    }
     await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
     let snapshot: ManagedAgent;
     const existing = this.agentManager.getAgent(agentId);
@@ -5786,7 +6274,8 @@ export class Session {
       const existing = this.agentManager.getAgent(agentId);
       const stored = existing ? null : await this.agentStorage.get(agentId);
       const agent =
-        existing || (stored && !stored.archivedAt)
+        (existing && (!this.workerHost || !existing.internal)) ||
+        (stored && !stored.archivedAt && (!this.workerHost || !stored.internal))
           ? await ensureAgentLoaded(agentId, {
               agentManager: this.agentManager,
               agentStorage: this.agentStorage,
@@ -5904,6 +6393,13 @@ export class Session {
     const { query, limit, requestId, cwd, includeFiles, includeDirectories, matchMode } = msg;
 
     try {
+      if (this.projectDirectories.suggestDirectories) {
+        this.emit({
+          type: "directory_suggestions_response",
+          payload: await this.projectDirectories.suggestDirectories(msg),
+        });
+        return;
+      }
       const workspaceCwd = cwd?.trim();
       const searchesWorkspace = Boolean(workspaceCwd);
       const homeRoot = process.env.HOME ?? homedir();
@@ -6068,7 +6564,10 @@ export class Session {
     // An internal agent, live or recently archived, is addressable by its exact
     // id and nothing else: the caller that created it holds the id, and no
     // listing ever includes it.
-    if (this.agentManager.getAgent(trimmed) || this.agentManager.getRetiredInternalAgent(trimmed)) {
+    if (
+      !this.recordOnlyHost &&
+      (this.agentManager.getAgent(trimmed) || this.agentManager.getRetiredInternalAgent(trimmed))
+    ) {
       return { ok: true, agentId: trimmed };
     }
 
@@ -6079,8 +6578,8 @@ export class Session {
     for (const record of storedRecords) {
       knownIds.add(record.id);
     }
-    for (const agent of this.agentManager.listAgents()) {
-      knownIds.add(agent.id);
+    if (!this.recordOnlyHost) {
+      for (const agent of this.agentManager.listAgents()) knownIds.add(agent.id);
     }
 
     if (knownIds.has(trimmed)) {
@@ -6134,7 +6633,7 @@ export class Session {
   private async readSettledAgent(
     agentId: string,
   ): Promise<{ record: StoredAgentRecord; lastMessage: string | null } | null> {
-    const retired = this.agentManager.getRetiredInternalAgent(agentId);
+    const retired = this.recordOnlyHost ? null : this.agentManager.getRetiredInternalAgent(agentId);
     if (retired) {
       return { record: retired.record, lastMessage: retired.lastMessage };
     }
@@ -6142,11 +6641,16 @@ export class Session {
     if (!record || record.internal) {
       return null;
     }
-    return { record, lastMessage: await this.agentManager.getLastAssistantMessage(agentId) };
+    return {
+      record,
+      lastMessage: this.recordOnlyHost
+        ? null
+        : await this.agentManager.getLastAssistantMessage(agentId),
+    };
   }
 
   private async getAgentPayloadById(agentId: string): Promise<AgentSnapshotPayload | null> {
-    const live = this.agentManager.getAgent(agentId);
+    const live = this.recordOnlyHost ? null : this.agentManager.getAgent(agentId);
     if (live) {
       const payload = await this.buildAgentPayload(live);
       return this.isProviderVisibleToClient(payload.provider) ? payload : null;
@@ -6412,11 +6916,7 @@ export class Session {
     const resolvedProjectRecord =
       projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
 
-    let diffStat: { additions: number; deletions: number } | null = null;
-    const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
-    if (snapshot?.git.diffStat) {
-      diffStat = snapshot.git.diffStat;
-    }
+    const runtime = await this.describeWorkspaceRuntime(workspace, resolvedProjectRecord);
 
     const worktreeSlug =
       workspace.isPaseoOwnedWorktree && workspace.worktreeRoot
@@ -6433,7 +6933,6 @@ export class Session {
       projectCustomIconRevision: resolvedProjectRecord?.customIconRevision ?? null,
       projectRootPath: resolvedProjectRecord?.rootPath ?? workspace.cwd,
       workspaceDirectory: workspace.cwd,
-      setupStatus: this.workspaceSetupObservation.status(workspace),
       worktreeSlug,
       projectKind: (resolvedProjectRecord?.kind ?? "directory") === "git" ? "git" : "non_git",
       workspaceKind: workspace.kind,
@@ -6449,13 +6948,26 @@ export class Session {
       statusEnteredAt: null,
       activityAt: null,
       createdAt: workspace.createdAt,
-      diffStat,
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      ...runtime,
       ...(resolvedProjectRecord
         ? {
             project: await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord),
           }
         : {}),
+    };
+  }
+
+  private async describeWorkspaceRuntime(
+    workspace: PersistedWorkspaceRecord,
+    project: PersistedProjectRecord | null,
+  ): Promise<Pick<WorkspaceDescriptorPayload, "diffStat" | "setupStatus" | "scripts">> {
+    if (this.logicalHost) {
+      return { diffStat: null, setupStatus: null, scripts: [] };
+    }
+    return {
+      diffStat: this.workspaceRuntimeStore.get(workspace.cwd)?.git.diffStat ?? null,
+      setupStatus: this.workspaceSetupObservation.status(workspace),
+      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, project),
     };
   }
 
@@ -6569,7 +7081,7 @@ export class Session {
     if (workspace.title != null) {
       return workspace.title;
     }
-    if (options.includeGitData && workspace.kind !== "directory") {
+    if (!this.logicalHost && options.includeGitData && workspace.kind !== "directory") {
       const snapshot =
         options.snapshot !== undefined
           ? options.snapshot
@@ -6588,7 +7100,7 @@ export class Session {
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
   }): Promise<WorkspaceDescriptorPayload> {
-    if (input.includeGitData && input.workspace.kind !== "directory") {
+    if (!this.logicalHost && input.includeGitData && input.workspace.kind !== "directory") {
       return this.describeWorkspaceRecordWithGitData(input.workspace, input.projectRecord);
     }
     return this.describeWorkspaceRecord(input.workspace, input.projectRecord);
@@ -6798,14 +7310,14 @@ export class Session {
   private async buildProjectDescriptor(
     project: PersistedProjectRecord,
   ): Promise<WorkspaceProjectDescriptorPayload> {
-    const icon = await this.projectIcons.snapshot(project);
+    const icon = this.workerHost ? undefined : await this.projectIcons.snapshot(project);
     return {
       projectId: project.projectId,
       ...(project.projectKey ? { projectKey: project.projectKey } : {}),
       projectDisplayName: resolveProjectDisplayName(project),
       projectCustomName: project.customName ?? null,
       projectCustomIconRevision: project.customIconRevision ?? null,
-      projectIconRevision: icon.revision,
+      projectIconRevision: icon?.revision,
       projectRootPath: project.rootPath,
       projectKind: project.kind,
     };
@@ -6862,6 +7374,15 @@ export class Session {
   }
 
   private async restoreWorkspaceAndEmit(workspaceId: string): Promise<void> {
+    const workerOrganization = this.logicalHost?.workspaceOrganization;
+    if (workerOrganization) {
+      await this.workspaceArchiveOperations.restore(workspaceId, () =>
+        workerOrganization.withProjectRecords(async () => {
+          await this.workspaceRecovery.restore(workspaceId);
+        }),
+      );
+      return;
+    }
     await this.workspaceArchiveOperations.restore(workspaceId, () =>
       this.withWorkspaceCheckout(workspaceId, async () => {
         await this.workspaceRecovery.restore(workspaceId);
@@ -7802,6 +8323,7 @@ export class Session {
   }
 
   private async reconcileWorkspaceGitObservers(): Promise<void> {
+    if (this.logicalHost) return;
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
@@ -7909,36 +8431,51 @@ export class Session {
       throw new Error("Unexpected workspace source");
     }
 
-    const cwd = expandTilde(request.source.path);
+    const cwd = this.projectDirectories.resolvePath(request.source.path);
+    const projectId = request.source.projectId;
     const explicitTitle = request.title?.trim() || null;
     const promptTitle = resolveFirstAgentPromptTitle(request.firstAgentContext);
     const backgroundIntent = await this.workspaceBackgroundIntent(
       request.background,
       request.callerAgentId,
     );
-    const workspace = await this.withCheckoutForDirectory(cwd, async () => {
-      const directoryExists = await this.filesystem.isDirectory(cwd).catch(() => false);
+    const create = async () => {
+      const directoryExists = await this.projectDirectories.isDirectory(cwd);
       if (!directoryExists) {
         throw new SessionRequestError("directory_not_found", `Directory not found: ${cwd}`);
       }
+      const workerCheckout = await this.logicalHost?.workspaceGit?.resolveDirectoryAttachment(
+        cwd,
+        projectId,
+      );
       return this.workspaceProvisioning.createWorkspaceForDirectory(
         cwd,
         explicitTitle ?? promptTitle,
-        request.source.projectId,
+        projectId,
         {
           expectsInitialAgent: Boolean(request.firstAgentContext),
           workspaceId,
           metadata: request.metadata,
+          workerCheckout,
           ...backgroundIntent,
         },
       );
-    });
-    await this.syncWorkspaceGitObserverForWorkspace(workspace);
+    };
+    const workerOrganization = this.logicalHost?.workspaceOrganization;
+    const workspace = workerOrganization
+      ? await workerOrganization.withProjectRecords(create)
+      : await this.withCheckoutForDirectory(cwd, create);
+    const worker = this.workerHost;
+    if (!worker) await this.syncWorkspaceGitObserverForWorkspace(workspace);
     const descriptor = await this.describeWorkspaceRecord(workspace);
-    await this.emitCreatedWorkspaceUpdate(
-      descriptor,
-      request.firstAgentContext ? "running" : undefined,
-    );
+    // Worker subscribers already receive the scoped registry's committed update.
+    if (!worker || this.workspaceUpdatesSubscriptions.size === 0) {
+      await this.emitCreatedWorkspaceUpdate(
+        descriptor,
+        request.firstAgentContext ? "running" : undefined,
+      );
+    }
+    if (worker) return descriptor;
     void this.workspaceGitService
       .getSnapshot(workspace.cwd, { force: true, includeForge: true, reason: "open_project" })
       .catch((error) => {
@@ -7961,6 +8498,76 @@ export class Session {
     return descriptor;
   }
 
+  private async createWorkerWorktree(
+    request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
+    workspaceId: string | undefined,
+  ): Promise<WorkspaceDescriptorPayload> {
+    const git = this.logicalHost?.workspaceGit;
+    const organization = this.logicalHost?.workspaceOrganization;
+    const authority = workerAdmission.getStore();
+    if (
+      !git ||
+      !organization ||
+      !authority ||
+      authority.host !== this.logicalHost ||
+      !workspaceId
+    ) {
+      throw new Error("Worker worktree provisioning is unavailable");
+    }
+    if (request.source.kind !== "worktree") throw new Error("Unexpected workspace source");
+    const { kind: _kind, ...source } = request.source;
+    const workspace = await organization.withProjectRecords(async () => {
+      const project = await git.resolveProject(source);
+      const background = await this.workspaceBackgroundIntent(
+        request.background,
+        request.callerAgentId,
+      );
+      authority.assertAllowed();
+      const placement = await git.provisionWorktree({
+        projectId: project.projectId,
+        workspaceId,
+        source,
+      });
+      return this.workspaceProvisioning.createWorkspaceForWorktree({
+        ...placement,
+        workspaceId,
+        projectId: project.projectId,
+        title: request.title?.trim() || resolveFirstAgentPromptTitle(request.firstAgentContext),
+        metadata: request.metadata,
+        expectsInitialAgent: Boolean(request.firstAgentContext),
+        ...background,
+      });
+    });
+    if (request.firstAgentContext) {
+      const focused = this.getClientActivity()?.focusedAgentId;
+      void authority.track(
+        autoNameWorkerWorkspace({
+          workspaceId,
+          workspaces: this.workspaceRegistry,
+          git,
+          placeholderBranch:
+            source.action !== "checkout" && !source.branchName
+              ? (workspace.branch ?? undefined)
+              : undefined,
+          agentManager: this.agentManager,
+          providerSnapshotManager: this.providerSnapshotManager,
+          daemonConfig: this.readStructuredGenerationDaemonConfig(),
+          firstAgentContext: request.firstAgentContext,
+          currentSelection:
+            request.agent?.config ??
+            (focused && this.agentManager.getAgent(focused)?.workspaceId === workspaceId
+              ? this.getFocusedAgentSelectionForCwd(workspace.cwd)
+              : null),
+          signal: authority.signal,
+          logger: this.sessionLogger,
+        }).catch((err) =>
+          this.sessionLogger.warn({ err, workspaceId }, "Worker workspace naming failed"),
+        ),
+      );
+    }
+    return this.describeWorkspaceRecord(workspace);
+  }
+
   private async handleWorkspaceCreateWorktree(
     request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
     workspaceId?: string,
@@ -7970,6 +8577,7 @@ export class Session {
     }
 
     const source = request.source;
+    if (this.workerHost) return this.createWorkerWorktree(request, workspaceId);
 
     if (!source.cwd && !source.projectId) {
       throw new SessionRequestError(
@@ -8109,31 +8717,22 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "project.add.request" }>,
   ): Promise<void> {
     const requestedCwd = request.cwd;
-    const cwd = expandTilde(requestedCwd);
-    const directoryExists = await this.filesystem.isDirectory(cwd).catch(() => false);
-    if (!directoryExists) {
-      this.sessionLogger.info(
-        { requestedCwd, resolvedCwd: cwd, reason: "directory_not_found" },
-        "Add project rejected",
-      );
-      this.emit({
-        type: "project.add.response",
-        payload: {
-          requestId: request.requestId,
-          project: null,
-          error: `Directory not found: ${cwd}`,
-          errorCode: "directory_not_found",
-        },
-      });
-      return;
-    }
-
+    let cwd = requestedCwd;
     try {
+      cwd = this.projectDirectories.resolvePath(requestedCwd);
+      if (!(await this.projectDirectories.isDirectory(cwd))) {
+        throw new SessionRequestError("directory_not_found", `Directory not found: ${cwd}`);
+      }
       const projectsBefore = new Map<string, PersistedProjectRecord>();
       for (const project of await this.projectRegistry.list()) {
         projectsBefore.set(project.projectId, project);
       }
-      const project = await this.workspaceProvisioning.findOrCreateProjectForDirectory(cwd);
+      const add = async () => {
+        const project = await this.workspaceProvisioning.findOrCreateProjectForDirectory(cwd);
+        return this.logicalHost?.workspaceGit?.classifyProject(project) ?? project;
+      };
+      const organization = this.logicalHost?.workspaceOrganization;
+      const project = organization ? await organization.withProjectRecords(add) : await add();
       this.sessionLogger.info(
         {
           requestedCwd,
@@ -8163,6 +8762,9 @@ export class Session {
           requestId: request.requestId,
           project: null,
           error: message,
+          ...(error instanceof SessionRequestError && error.code === "directory_not_found"
+            ? { errorCode: error.code }
+            : {}),
         },
       });
     }
@@ -8172,7 +8774,7 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "project.create_directory.request" }>,
   ): Promise<void> {
     try {
-      const result = await createProjectDirectory(
+      const result = await this.projectDirectories.createDirectory(
         { parentPath: request.parentPath, name: request.name },
         {
           registerProject: (directoryPath) =>
@@ -8615,9 +9217,11 @@ export class Session {
     try {
       // Claim the archive queue before any await, so an undo sent right behind this request
       // queues after it and cancels it instead of running first.
-      const outcome = await this.workspaceArchiveOperations.archive(
-        request.workspaceId,
-        async (signal) => {
+      const workerOrganization = this.logicalHost?.workspaceOrganization;
+      const outcome = await (workerOrganization?.archive(request.workspaceId, (id) =>
+        this.terminalController.killTerminalsForWorkspace(id),
+      ) ??
+        this.workspaceArchiveOperations.archive(request.workspaceId, async (signal) => {
           const existing = await this.workspaceRegistry.get(request.workspaceId);
           if (!existing) {
             throw new Error(`Workspace not found: ${request.workspaceId}`);
@@ -8657,8 +9261,7 @@ export class Session {
               signal,
             },
           );
-        },
-      );
+        }));
 
       if (outcome.kind === "canceled") {
         this.emit({
@@ -8675,6 +9278,19 @@ export class Session {
       }
 
       const archivedWorkspace = await this.workspaceRegistry.get(request.workspaceId);
+      if (workerOrganization && !archivedWorkspace?.archivedAt) {
+        this.emit({
+          type: "archive_workspace_response",
+          payload: {
+            requestId: request.requestId,
+            workspaceId: request.workspaceId,
+            archivedAt: null,
+            error: "Workspace archive was undone",
+            canceled: true,
+          },
+        });
+        return;
+      }
       const archivedAt = archivedWorkspace?.archivedAt ?? new Date().toISOString();
       this.emit({
         type: "archive_workspace_response",
@@ -8707,11 +9323,23 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "workspace.archive.undo.request" }>,
   ): Promise<void> {
     try {
-      await this.workspaceArchiveOperations.undo(request.workspaceId, (input) =>
-        this.withWorkspaceCheckout(request.workspaceId, () =>
+      const workerOrganization = this.logicalHost?.workspaceOrganization;
+      await this.workspaceArchiveOperations.undo(request.workspaceId, (input) => {
+        if (workerOrganization) {
+          return workerOrganization.withProjectRecords(async () => {
+            const workspace = await this.workspaceRegistry.get(request.workspaceId);
+            if (!workspace) throw new Error(`Worker workspace not found: ${request.workspaceId}`);
+            if (workspace.archivedAt) {
+              await this.workspaceRecovery.restore(workspace.workspaceId);
+            } else if (input.archivedAt) {
+              await workerOrganization.restore(workspace, input.archivedAt);
+            }
+          });
+        }
+        return this.withWorkspaceCheckout(request.workspaceId, () =>
           this.restoreArchivedWorkspaceAndAgents(request.workspaceId, input),
-        ),
-      );
+        );
+      });
       this.emit({
         type: "workspace.archive.undo.response",
         payload: {
@@ -8816,28 +9444,13 @@ export class Session {
           .map((agent) => agent.id);
 
         for (const agentId of clearableAgentIds) {
-          const liveAgent = this.agentManager.getAgent(agentId);
-          if (liveAgent) {
-            await this.agentManager.clearAgentAttention(agentId);
+          if (await this.agentManager.clearAgentAttentionIfUnblocked(agentId)) {
             clearedAgentIds.push(agentId);
-            continue;
           }
-
-          const record = await this.agentStorage.get(agentId);
-          if (
-            !record ||
-            record.internal ||
-            record.archivedAt ||
-            record.requiresAttention !== true
-          ) {
-            continue;
-          }
-          await this.agentManager.clearAgentAttention(agentId);
-          clearedAgentIds.push(agentId);
         }
         await this.clearWorkspaceTerminalAttention(workspace.workspaceId);
 
-        await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
+        if (!this.workerHost) await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
         results.push({
           workspaceId: requestedWorkspaceId,
           clearedAgentIds,
@@ -8980,6 +9593,16 @@ export class Session {
     });
   }
 
+  private loadAgentForHistory(agentId: string): Promise<ManagedAgent> {
+    return ensureAgentLoaded(agentId, {
+      agentManager: this.agentManager,
+      agentStorage: this.agentStorage,
+      logger: this.sessionLogger,
+      purpose: "history",
+      requirePersistence: this.workerHost,
+    });
+  }
+
   private async handleFetchAgentTimelineRequest(
     msg: Extract<SessionInboundMessage, { type: "fetch_agent_timeline_request" }>,
     source?: object,
@@ -8994,12 +9617,7 @@ export class Session {
       : undefined;
 
     try {
-      const snapshot = await ensureAgentLoaded(msg.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.sessionLogger,
-        purpose: "history",
-      });
+      const snapshot = await this.loadAgentForHistory(msg.agentId);
       const agentPayload = await this.buildAgentPayload(snapshot);
 
       const fetchedControlTimeline = this.agentManager.fetchTimeline(msg.agentId, {
@@ -9135,11 +9753,7 @@ export class Session {
     source?: object,
   ): Promise<void> {
     try {
-      await ensureAgentLoaded(msg.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.sessionLogger,
-      });
+      await this.loadAgentForHistory(msg.agentId);
       const rows = await this.agentManager.getTimelineRows(msg.agentId);
       const { epoch } = this.agentManager.fetchTimeline(msg.agentId, {
         direction: "tail",
@@ -9188,11 +9802,7 @@ export class Session {
     source?: object,
   ): Promise<void> {
     try {
-      await ensureAgentLoaded(msg.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.sessionLogger,
-      });
+      await this.loadAgentForHistory(msg.agentId);
       const rows = await this.agentManager.getTimelineRows(msg.agentId);
       const timeline = this.agentManager.fetchTimeline(msg.agentId, {
         direction: "tail",
@@ -9520,6 +10130,24 @@ export class Session {
     return requested ?? "queue";
   }
 
+  private async assertWorkerAgentMessage(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
+    if (msg.attachments?.length || msg.sourceAgentId || msg.sourceAgentServerId) {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+    if (!msg.images?.length) return;
+    const provider =
+      this.agentManager.getAgent(agentId)?.config.provider ??
+      (await this.agentStorage.get(agentId))?.provider;
+    if (provider !== "codex") {
+      throw new Error("Worker agents accept text prompts from the active Host only");
+    }
+    validateWorkerCodexImageCount(msg.images.length);
+    for (const image of msg.images) validateWorkerCodexImage(image);
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
@@ -9539,6 +10167,7 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
+      if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,
@@ -9555,6 +10184,43 @@ export class Session {
         },
         "agent.session.send_agent_message",
       );
+      const host = this.logicalHost;
+      const worker = host?.getWorkerRuntime();
+      if (host && worker) {
+        const admission = host.admitSend(agentId, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg,
+            prompt: { prompt, uploadedImages },
+            agentManager: this.agentManager,
+            agentMessages: worker.agentMessages,
+            messageReceipts: worker.messageReceipts,
+            prepare: () => this.prepareAgentMessage(agentId, msg.text),
+            track: (sent) => this.trackWorkerSend(agentId, sent),
+            logger: this.sessionLogger,
+          }),
+        );
+        this.trackWorkerSend(agentId, admission);
+        const receipt = await admission;
+        this.emit({
+          type: "send_agent_message_response",
+          payload: {
+            requestId: msg.requestId,
+            agentId,
+            accepted: true,
+            ...(receipt
+              ? {
+                  deliveryStatus: receipt.status,
+                  activeTurnBehavior: receipt.activeTurnBehavior,
+                  guidance: receipt.guidance,
+                }
+              : {}),
+            error: null,
+          },
+        });
+        return;
+      }
       let queued!: () => void;
       const admitted = new Promise<void>((acceptAdmission) => {
         queued = acceptAdmission;
@@ -9668,6 +10334,18 @@ export class Session {
         },
       });
     }
+  }
+
+  private trackWorkerSend(agentId: string, sent: Promise<unknown>): void {
+    const pending = pendingWorkerSends.get(this.agentManager) ?? new Map<string, number>();
+    pendingWorkerSends.set(this.agentManager, pending);
+    pending.set(agentId, (pending.get(agentId) ?? 0) + 1);
+    const release = () => {
+      const remaining = pending.get(agentId)! - 1;
+      if (remaining > 0) pending.set(agentId, remaining);
+      else pending.delete(agentId);
+    };
+    void sent.then(release, release);
   }
 
   private async handleWaitForFinish(
@@ -10007,6 +10685,7 @@ export class Session {
   public async cleanup(): Promise<void> {
     this.sessionLogger.trace({}, "agent.session.lifecycle.cleanup");
     this.isCleanedUp = true;
+    this.unsubscribeLogicalAgentRecords?.();
     this.unsubscribeSetupObservation();
     await this.delivery.close();
 

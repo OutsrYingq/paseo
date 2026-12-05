@@ -62,7 +62,7 @@ export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_starte
 
 /** A dispatched prompt. A started turn carries its sender's start outcome. */
 export type PromptDispatchResult =
-  | { disposition: "turn_started"; started: Promise<void> }
+  | { disposition: "turn_started"; started: Promise<void>; finished?: Promise<void> }
   | { disposition: Exclude<PromptDispatchDisposition, "turn_started"> };
 
 async function steerOrReplaceActiveRun(
@@ -221,7 +221,7 @@ async function startAgentRunInner(
     "agent.session.start_stream.iterator_returned",
   );
   options?.onDispatch?.("turn_started");
-  void (async () => {
+  const finished = (async () => {
     try {
       try {
         await drainAgentRunIterator(iterator);
@@ -258,7 +258,7 @@ async function startAgentRunInner(
       promptStart.end();
     }
   })();
-  return { disposition: "turn_started", started: promptStart.started };
+  return { disposition: "turn_started", started: promptStart.started, finished };
 }
 
 /**
@@ -281,6 +281,8 @@ export async function unarchiveAgentState(
 export interface SendPromptToAgentParams {
   idleOnly?: boolean;
   admit?: StartAgentRunOptions["admit"];
+  /** Revalidate a Worker binding before loading or changing the recipient. */
+  validate?: () => void;
   /** Awaited after the agent is loaded and its mode is set, before the prompt is handed to a run. */
   beforeDispatch?: () => Promise<void>;
   onDispatch?: StartAgentRunOptions["onDispatch"];
@@ -308,7 +310,7 @@ export interface SendPromptToAgentParams {
   logger: Logger;
 }
 
-/** A prompt that does not wait its turn. Messages queued for the agent go with it. */
+/** A prompt that does not wait its turn. Messages queued for the agent go ahead of it. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
 }
@@ -399,8 +401,7 @@ async function resolvePromptSource(
  * chat mentions, notify-on-finish) MUST go through this so behavior can never
  * drift between them.
  *
- * The prompt does not wait in the agent's message queue, and it does not jump it either:
- * messages already queued for the agent are delivered ahead of it in the same provider prompt.
+ * Earlier messages are delivered ahead of this prompt, in the same provider prompt when possible.
  *
  * When `unarchive` is false and the agent is archived, the call is a silent
  * no-op (returns the normal turn-start disposition) — the agent is not run.
@@ -416,12 +417,14 @@ export async function sendPromptToAgent(
       uploadedImages: params.uploadedImages,
       source: await resolvePromptSource(source, params.agentManager, params.agentStorage),
       messageId,
+      activeTurnBehavior: params.activeTurnBehavior,
       sessionMode: params.sessionMode,
       unarchive: params.unarchive,
     },
-    (joined) =>
+    ({ admit, ...joined }) =>
       sendPreparedPromptToAgent({
         ...send,
+        admit: admit ? () => (send.admit?.() ?? true) && admit() : send.admit,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
         sessionMode: joined.sessionMode,
@@ -440,6 +443,7 @@ export async function sendPreparedPromptToAgent(
   const unarchive = params.unarchive ?? true;
 
   const record = await params.agentStorage.get(params.agentId);
+  params.validate?.();
   let archivedAtToRestore: string | null = null;
   if (record?.archivedAt) {
     if (!unarchive) {
@@ -473,7 +477,8 @@ export async function sendPreparedPromptToAgent(
   }
 
   await params.beforeDispatch?.();
-  if (!params.idleOnly && params.admit?.() === false) {
+  // Worker validation is separate from claiming at the native command, steer, or start boundary.
+  if (!params.validate && !params.idleOnly && params.admit?.() === false) {
     throw new Error("Queued agent message was withdrawn");
   }
   return await startAgentRun(params.agentManager, params.agentId, params.prompt, params.logger, {

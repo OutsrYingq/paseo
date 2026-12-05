@@ -702,6 +702,7 @@ export const ar: TranslationResources = {
     terminal: {
       hostDisconnected: "Host غير متصل",
       updateHost: "حدّث المضيف لاستخدام عارض الطرفية الأصلي.",
+      workspaceTerminalsUnavailable: "طرفيات مساحة العمل غير متاحة على هذا المضيف.",
       restoreRequiresUpdate: "حدّث المضيف لعرض الطرفيات.",
       unableToSubscribe: "غير قادر على الاشتراك في المحطة",
       fileUploaded: "تم رفع الملف",
@@ -3131,10 +3132,16 @@ export const ar: TranslationResources = {
           update: "تحديث المهارة",
           delete: "حذف المهارة",
         },
+        workerManaged:
+          "أضف مهارة paseo-worker-orchestration من لوحة المهارات في بيئة Agent Platform. تكتشفها الجلسات الجديدة عند بدء التشغيل. تحقق من المهارات المثبتة في Agent Platform.",
       },
       tools: {
         instructionsTitle: "التعليمات",
         toolsTitle: "أدوات الوكلاء",
+        workerCreate: "إنشاء وكيل فرعي لـ Worker",
+        workerResult: "قراءة نتيجة الوكيل الفرعي لـ Worker",
+        workerHint:
+          "يسري التعطيل فورًا. ابدأ جلسة جديدة لإتاحة الأدوات التي لم تكن متوفرة فيها. يحتفظ Codex بتعريفات الأدوات الأصلية عند الاستئناف.",
       },
       orchestration: {
         title: "التنسيق",

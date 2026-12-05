@@ -26,10 +26,13 @@ export interface BuildMetadataPromptOptions {
   trailing?: string;
   hostInstructions?: string;
   workspaceGitService?: RepoRootResolver;
+  readMetadataOverrides?: () => Promise<PaseoMetadataGeneration | undefined>;
 }
 
 export async function buildMetadataPrompt(options: BuildMetadataPromptOptions): Promise<string> {
-  const overrides = await readProjectMetadataOverrides(options);
+  const overrides = options.readMetadataOverrides
+    ? await options.readMetadataOverrides()
+    : await readProjectMetadataOverrides(options);
   let hasProjectOverride = false;
   const styleBlocks = options.styles.map((section) => {
     const override = overrides?.[section.configKey]?.instructions;

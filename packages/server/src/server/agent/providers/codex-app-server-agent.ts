@@ -9,6 +9,7 @@ import {
   type AgentCapabilityFlags,
   type AgentClient,
   type AgentCreateSessionOptions,
+  type AgentDraftControls,
   type AgentOptionControl,
   type AgentLaunchContext,
   type AgentResumeSessionOptions,
@@ -49,6 +50,8 @@ import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
 import type { Logger } from "pino";
 
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
+import type { NativeRpcProcess } from "./native-rpc-process.js";
+import { WorkerBridgeProcess, type WorkerLaunch } from "../../worker-bridge-process.js";
 import { randomUUID } from "node:crypto";
 import { Dirent } from "node:fs";
 import fs from "node:fs/promises";
@@ -58,8 +61,15 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-prompt.js";
+import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
+import {
+  addModelVisibleStructuredContent,
+  serializePaseoToolInputParameters,
+} from "../tools/paseo-tool-serialization.js";
+import type { PaseoToolCatalog } from "../tools/types.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
+import { validateWorkerCodexImage, validateWorkerCodexImageCount } from "./codex/inline-images.js";
 import {
   fileChangesToPreview,
   mapCodexToolCallEnvelope,
@@ -111,6 +121,7 @@ import {
   type CodexHistoryRow,
   type CodexHistoryStatus,
   CodexThreadHistoryTooLargeError,
+  readCodexLastAssistantResult,
   readCodexThreadHistory,
 } from "./codex/thread-history.js";
 import {
@@ -233,6 +244,26 @@ const CODEX_AUTO_REVIEW_MIN_VERSION: readonly [number, number, number] = [0, 115
 // has to fork before the target turn instead.
 const CODEX_THREAD_ROLLBACK_REMOVED_VERSION: readonly [number, number, number] = [0, 156, 0];
 
+function codexBuiltinCommands(goalsEnabled: boolean): AgentSlashCommand[] {
+  const commands: AgentSlashCommand[] = [
+    {
+      name: "compact",
+      description: "Summarize conversation to prevent hitting the context limit",
+      argumentHint: "",
+      kind: "command",
+    },
+  ];
+  if (goalsEnabled) {
+    commands.push({
+      name: "goal",
+      description: "Set, pause, resume, or clear the agent's goal",
+      argumentHint: "[<objective>|pause|resume|clear]",
+      kind: "command",
+    });
+  }
+  return commands;
+}
+
 function parseCodexVersion(versionOutput: string): [number, number, number] | null {
   const match = versionOutput.match(/(\d+)\.(\d+)\.(\d+)/);
   if (!match) return null;
@@ -342,6 +373,7 @@ interface CodexAppServerProcessPort {
 
 interface CodexAppServerAgentDeps {
   appServerProcess?: CodexAppServerProcessPort;
+  workerBridge?: { launch: (input: WorkerLaunch) => NativeRpcProcess; startupKey: string };
   environment?: Record<string, string>;
   runtimeSettings?: ProviderRuntimeSettings;
   /** Where update checks learn the newest release; defaults to Codex's own release sources. */
@@ -1059,6 +1091,39 @@ const CodexModelListResponseSchema = z.object({
     )
     .optional(),
 });
+
+function codexModelFor(models: readonly CodexModel[], modelId: string | undefined) {
+  return modelId
+    ? models.find((model) => model.id === modelId || model.model === modelId)
+    : (models.find((model) => model.isDefault) ?? models[0]);
+}
+
+function codexSupportsUnadvertisedFlex(userAgent: unknown): boolean {
+  return (
+    typeof userAgent === "string" &&
+    codexVersionAtLeast(userAgent, CODEX_UNADVERTISED_FLEX_MIN_VERSION)
+  );
+}
+
+function isCodexPlanMode(name: string): boolean {
+  const lowerName = name.toLowerCase();
+  return lowerName.includes("plan") || lowerName.includes("read");
+}
+
+function resolveCodexServiceTier(
+  requested: string | null,
+  tiers: readonly CodexServiceTier[],
+  hasModels: boolean,
+): string | null {
+  if (requested === "default") return requested;
+  // Flex needs catalog support or a Codex version that accepts it without a catalog entry.
+  if (!hasModels && requested !== "flex") return requested;
+  // `fast` names whichever tier the model calls Fast.
+  if (requested === "fast" && !tiers.some((tier) => tier.id === "fast")) {
+    return tiers.find((tier) => tier.name.toLowerCase() === "fast")?.id ?? null;
+  }
+  return tiers.some((tier) => tier.id === requested) ? requested : null;
+}
 
 /**
  * Read the newest `window.limit` threads Codex knows about.
@@ -3633,17 +3698,23 @@ type CodexAppServerUserInput =
       type: "localImage";
       path: string;
     }
+  | {
+      type: "image";
+      url: string;
+    }
   | CodexSkillPromptBlock;
 
 export async function codexAppServerTurnInputFromPrompt(
   prompt: CodexPromptInput,
   logger: Logger,
+  imageTransport: "local" | "inline" = "local",
 ): Promise<CodexAppServerUserInput[]> {
   if (typeof prompt === "string") {
     return [toCodexTextInput(prompt)];
   }
 
   const output: CodexAppServerUserInput[] = [];
+  let inlineImageCount = 0;
   let previousTextBlock = false;
   for (const block of prompt) {
     if (block.type === "text") {
@@ -3657,6 +3728,13 @@ export async function codexAppServerTurnInputFromPrompt(
       continue;
     }
     if (block.type === "image") {
+      if (imageTransport === "inline") {
+        validateWorkerCodexImageCount(++inlineImageCount);
+        validateWorkerCodexImage(block);
+        output.push({ type: "image", url: `data:${block.mimeType};base64,${block.data}` });
+        previousTextBlock = false;
+        continue;
+      }
       try {
         const filePath = (
           await materializeProviderImage({
@@ -3812,8 +3890,9 @@ export class CodexAppServerAgentSession implements AgentSession {
   private readonly config: AgentSessionConfig;
   private readonly instructionSnapshot: CodexInstructionSnapshot;
   private supportsInstructionSnapshots = false;
+  private workerNativeToolsRegistered = false;
   private readonly asyncQuestions: CodexAsyncQuestions;
-  private readonly codexHome: string;
+  private readonly codexHome: string | null;
   private currentMode: string;
   private hasWorkflowModeOverride: boolean;
   private providerOptions: CodexProviderOptions;
@@ -3827,6 +3906,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   // in this app-server, so no other app-server can resume it and it is not reported.
   private savedThreadId: string | null = null;
   private currentTurnId: string | null = null;
+  private workerToolTurn?: {
+    authority: WorkerAuthority;
+    controller: AbortController;
+    childModeId: string | null;
+  };
   private pendingForegroundTurnIdentification: {
     foregroundTurnId: string;
     promise: Promise<string | null>;
@@ -3944,7 +4028,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private readonly harnessEnvironment: Record<string, string>;
 
   usageSession() {
-    if (this.closed) return null;
+    if (this.closed || this.deps.workerBridge) return null;
     return {
       provider: "codex",
       model: this.config.model,
@@ -3958,13 +4042,15 @@ export class CodexAppServerAgentSession implements AgentSession {
     config: AgentSessionConfig,
     private readonly resumeHandle: { sessionId: string; metadata?: Record<string, unknown> } | null,
     logger: Logger,
-    private readonly spawnAppServer: () => Promise<ChildProcessWithoutNullStreams>,
+    private readonly spawnAppServer: () => Promise<NativeRpcProcess>,
     private readonly deps: CodexAppServerAgentDeps = {},
     private readonly ephemeral: boolean = false,
     private readonly goalsEnabled: boolean = false,
     private readonly autoReviewEnabled: boolean = false,
     private readonly agentId?: string,
     private readonly initialResumePurpose: "interactive" | "history" = "interactive",
+    private readonly workerOverrides?: AgentResumeSessionOptions["workerOverrides"],
+    private readonly workerTools?: PaseoToolCatalog,
   ) {
     this.logger = logger.child({
       module: "agent",
@@ -3980,12 +4066,14 @@ export class CodexAppServerAgentSession implements AgentSession {
       validateProviderOptions("codex", CodexProviderOptionsSchema, config.providerOptions) ?? {};
     this.config = config;
     this.instructionSnapshot = new CodexInstructionSnapshot(
-      composeAgentSystemPrompt(config),
+      composeAgentSystemPrompt(this.config),
       resumeHandle?.metadata?.paseoInstructionReceipt,
     );
     this.harnessEnvironment = deps.environment ?? buildCodexAppServerEnv();
     this.asyncQuestions = new CodexAsyncQuestions(resumeHandle?.metadata?.asyncQuestions);
-    this.codexHome = deps.codexHome ?? resolveCodexHomeDir(process.env);
+    this.codexHome = deps.workerBridge
+      ? null
+      : (deps.codexHome ?? resolveCodexHomeDir(process.env));
     this.config.thinkingOptionId = normalizeCodexThinkingOptionId(this.config.thinkingOptionId);
     this.requestedServiceTier = readCodexServiceTier(this.providerOptions);
     this.planModeEnabled = this.providerOptions.plan_mode === true;
@@ -3993,6 +4081,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (this.resumeHandle?.sessionId) {
       this.currentThreadId = this.resumeHandle.sessionId;
       this.savedThreadId = this.resumeHandle.sessionId;
+      this.workerNativeToolsRegistered = this.resumeHandle.metadata?.workerNativeTools === true;
       this.historyIndexed = false;
       // Resuming can start a goal before the caller receives the session.
       if (this.initialResumePurpose === "interactive") this.startupEvents = [];
@@ -4046,7 +4135,8 @@ export class CodexAppServerAgentSession implements AgentSession {
       return;
     }
     const { client, initialized } = await codexAppServerStartup.start({
-      stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
+      stateDirKey:
+        this.deps.workerBridge?.startupKey ?? codexStartupStateDirKey(this.harnessEnvironment),
       spawn: this.spawnAppServer,
       createClient: (child) =>
         new CodexAppServerClient(child, this.logger, () => this.traceContext()),
@@ -4071,9 +4161,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     try {
       const userAgent = toObjectRecord(initialized)?.userAgent;
       this.threadRollbackAvailable = codexServerHasThreadRollback(userAgent);
-      this.supportsUnadvertisedFlex =
-        typeof userAgent === "string" &&
-        codexVersionAtLeast(userAgent, CODEX_UNADVERTISED_FLEX_MIN_VERSION);
+      this.supportsUnadvertisedFlex = codexSupportsUnadvertisedFlex(userAgent);
       this.supportsInstructionSnapshots =
         typeof userAgent === "string" && codexVersionAtLeast(userAgent, [0, 121, 0]);
       if (
@@ -4086,6 +4174,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
       this.speedModels =
         CodexModelListResponseSchema.parse(await client.request("model/list", {})).data ?? [];
+      this.validateWorkerResumeOptions();
       this.normalizeSpeed();
       await this.loadResolvedConfig();
       await this.loadCollaborationModes();
@@ -4189,6 +4278,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
+    this.clearWorkerToolTurn();
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
   }
@@ -4271,7 +4361,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.collaborationModes.find((entry) => predicate(entry.name.toLowerCase()));
 
     if (target === "plan") {
-      return findByName((name) => name.includes("plan") || name.includes("read")) ?? null;
+      return this.collaborationModes.find((entry) => isCodexPlanMode(entry.name)) ?? null;
     }
 
     return (
@@ -4287,6 +4377,25 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private hasPlanCollaborationMode(): boolean {
     return this.findCollaborationMode("plan") !== null;
+  }
+
+  private validateWorkerResumeOptions(): void {
+    const overrides = this.workerOverrides;
+    if (!overrides?.model && !overrides?.thinkingOptionId) return;
+    const model = codexModelFor(this.speedModels, this.config.model);
+    if (!model)
+      throw new Error(`Unavailable Worker Codex model '${this.config.model ?? "default"}'`);
+    if (
+      overrides.thinkingOptionId &&
+      !model.supportedReasoningEfforts?.some(
+        (entry) => entry.reasoningEffort === overrides.thinkingOptionId,
+      ) &&
+      model.defaultReasoningEffort !== overrides.thinkingOptionId
+    ) {
+      throw new Error(
+        `Unsupported Worker Codex thinking level '${overrides.thinkingOptionId}' for '${model.id}'`,
+      );
+    }
   }
 
   private resolveCollaborationMode(): {
@@ -4321,11 +4430,7 @@ export class CodexAppServerAgentSession implements AgentSession {
    * below all read this, so what the control offers is what the session will run.
    */
   private offeredServiceTiers(): CodexServiceTier[] {
-    const selectedModel = this.config.model
-      ? this.speedModels.find(
-          (model) => model.id === this.config.model || model.model === this.config.model,
-        )
-      : (this.speedModels.find((model) => model.isDefault) ?? this.speedModels[0]);
+    const selectedModel = codexModelFor(this.speedModels, this.config.model);
     return codexSpeedTiers(selectedModel?.serviceTiers ?? [], this.supportsUnadvertisedFlex);
   }
 
@@ -4349,15 +4454,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private resolveServiceTier(requested: string | null): string | null {
-    if (requested === "default") return requested;
-    // Flex needs catalog support or a Codex version that can send it without a catalog entry.
-    if (this.speedModels.length === 0 && requested !== "flex") return requested;
-    const tiers = this.offeredServiceTiers();
-    // `fast` names whichever tier the model calls Fast.
-    if (requested === "fast" && !tiers.some((tier) => tier.id === "fast")) {
-      return tiers.find((tier) => tier.name.toLowerCase() === "fast")?.id ?? null;
-    }
-    return tiers.some((tier) => tier.id === requested) ? requested : null;
+    return resolveCodexServiceTier(
+      requested,
+      this.offeredServiceTiers(),
+      this.speedModels.length > 0,
+    );
   }
 
   private rememberPlanResult(item: ToolCallTimelineItem): void {
@@ -4436,6 +4537,12 @@ export class CodexAppServerAgentSession implements AgentSession {
   private registerRequestHandlers(): void {
     if (!this.client) return;
 
+    if (this.workerTools) {
+      this.client.setRequestHandler("item/tool/call", (params) =>
+        this.handleWorkerToolCall(params),
+      );
+    }
+
     this.client.setRequestHandler("item/commandExecution/requestApproval", (params) =>
       this.handleCommandApprovalRequest(params),
     );
@@ -4454,9 +4561,57 @@ export class CodexAppServerAgentSession implements AgentSession {
     );
   }
 
+  private clearWorkerToolTurn(): void {
+    this.workerToolTurn?.controller.abort();
+    this.workerToolTurn = undefined;
+  }
+
+  private async handleWorkerToolCall(params: unknown) {
+    // Notifications are serialized separately from server requests.
+    await this.pendingNotifications;
+    const call = toObjectRecord(params);
+    const turn = this.workerToolTurn;
+    const failure = (text: string) => ({
+      success: false,
+      contentItems: [{ type: "inputText", text }],
+    });
+    if (
+      !turn ||
+      this.closed ||
+      !this.currentTurnId ||
+      !call ||
+      call.threadId !== this.currentThreadId ||
+      call.turnId !== this.currentTurnId ||
+      call.namespace != null ||
+      typeof call.tool !== "string" ||
+      !this.workerTools
+    ) {
+      return failure("No authorized Worker turn for this tool call");
+    }
+    try {
+      const result = addModelVisibleStructuredContent(
+        await this.workerTools.executeTool(call.tool, call.arguments, {
+          workerAuthority: turn.authority,
+          workerChildModeId: turn.childModeId,
+          signal: turn.controller.signal,
+        }),
+      );
+      turn.controller.signal.throwIfAborted();
+      return {
+        success: !result.isError,
+        contentItems: result.content.flatMap((item) =>
+          typeof item.text === "string" ? [{ type: "inputText", text: item.text }] : [],
+        ),
+      };
+    } catch (error) {
+      return failure(error instanceof Error ? error.message : "Worker tool failed");
+    }
+  }
+
   private async readArchivedHistory(): Promise<CodexThreadHistory> {
     const { client } = await codexAppServerStartup.start({
-      stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
+      stateDirKey:
+        this.deps.workerBridge?.startupKey ?? codexStartupStateDirKey(this.harnessEnvironment),
       spawn: this.spawnAppServer,
       createClient: (child) =>
         new CodexAppServerClient(child, this.logger, () => this.traceContext()),
@@ -4595,6 +4750,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       cwd: this.config.cwd ?? null,
       excludeTurns: true,
     };
+    if (this.workerOverrides?.model) params.model = this.config.model;
     if (this.deps.customCodexConfig) {
       // Resume otherwise prefers the provider stored on the thread, including
       // the unnamespaced key emitted by earlier Paseo versions.
@@ -4706,6 +4862,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     args?: string,
   ): Promise<CodexPromptInput> {
     if (commandName.startsWith("prompts:")) {
+      if (this.codexHome === null) throw new Error("Custom prompts must run on the Worker");
       const promptName = commandName.slice("prompts:".length);
       const promptPath = path.join(this.codexHome, "prompts", `${promptName}.md`);
       const raw = await fs.readFile(promptPath, "utf8");
@@ -4940,6 +5097,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const turnId = this.createTurnId();
       this.activeForegroundTurnId = turnId;
+      const authority =
+        this.workerTools && this.workerNativeToolsRegistered
+          ? workerAdmission.getStore()
+          : undefined;
+      if (authority) {
+        this.workerToolTurn = {
+          authority,
+          controller: new AbortController(),
+          childModeId: this.hasWorkflowModeOverride ? this.currentMode : null,
+        };
+      }
       this.activeClientMessageId = options?.clientMessageId ?? null;
       this.currentTurnId = null;
       this.pendingForegroundTurnIdentification?.resolve(null);
@@ -4974,6 +5142,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
       this.activeForegroundTurnId = null;
+      this.clearWorkerToolTurn();
       this.activeClientMessageId = null;
       throw error;
     } finally {
@@ -5532,6 +5701,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         systemPrompt: this.config.systemPrompt,
         mcpServers: this.config.mcpServers,
         asyncQuestions: this.asyncQuestions.serialize(),
+        ...(this.workerNativeToolsRegistered ? { workerNativeTools: true } : {}),
         ...(this.instructionSnapshot.describe(threadId)
           ? { paseoInstructionReceipt: this.instructionSnapshot.describe(threadId) }
           : {}),
@@ -5646,6 +5816,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.activeForegroundTurnId = null;
       this.activeClientMessageId = null;
       this.currentTurnId = null;
+      this.clearWorkerToolTurn();
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
     }
@@ -5827,6 +5998,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.subscribers.clear();
     this.startupEvents = null;
     this.activeForegroundTurnId = null;
+    this.clearWorkerToolTurn();
     this.activeClientMessageId = null;
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
@@ -5862,7 +6034,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   async listCommands(): Promise<AgentSlashCommand[]> {
-    const prompts = await listCodexCustomPrompts(this.codexHome);
+    const prompts = this.codexHome === null ? [] : await listCodexCustomPrompts(this.codexHome);
     if (this.connectionState === "disconnected") {
       await this.connect();
     } else {
@@ -5875,28 +6047,15 @@ export class CodexAppServerAgentSession implements AgentSession {
       kind: "skill" as const,
     }));
     const fallbackSkills =
-      this.cachedSkills === null
+      this.cachedSkills === null && this.codexHome !== null
         ? await listCodexSkills(this.config.cwd, this.codexHome, this.deps.workspaceGitService)
         : [];
-    const builtin: AgentSlashCommand[] = [
-      {
-        name: "compact",
-        description: "Summarize conversation to prevent hitting the context limit",
-        argumentHint: "",
-        kind: "command",
-      },
-    ];
-    if (this.goalsEnabled) {
-      builtin.push({
-        name: "goal",
-        description: "Set, pause, resume, or clear the agent's goal",
-        argumentHint: "[<objective>|pause|resume|clear]",
-        kind: "command",
-      });
-    }
-    return [...builtin, ...appServerSkills, ...fallbackSkills, ...prompts].sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
+    return [
+      ...codexBuiltinCommands(this.goalsEnabled),
+      ...appServerSkills,
+      ...fallbackSkills,
+      ...prompts,
+    ].sort((a, b) => a.name.localeCompare(b.name));
   }
 
   tryHandleOutOfBand(
@@ -6109,6 +6268,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.cachedRuntimeInfo = null;
     }
     this.currentThreadId = threadId;
+    this.workerNativeToolsRegistered = params.dynamicTools !== undefined;
     this.instructionSnapshot.recordNewThread(threadId);
   }
 
@@ -6135,6 +6295,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
     if (this.hasWorkflowModeOverride) {
       params.approvalsReviewer = preset.approvalsReviewer;
+    }
+    if (this.workerTools?.tools.size) {
+      params.dynamicTools = [...this.workerTools.tools.values()].map((tool) => ({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        inputSchema: serializePaseoToolInputParameters(tool),
+      }));
     }
     return { params, approvalPolicy, sandbox };
   }
@@ -6171,10 +6339,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async buildUserInput(prompt: CodexPromptInput): Promise<CodexAppServerUserInput[]> {
-    if (typeof prompt === "string") {
-      return [toCodexTextInput(prompt)];
-    }
-    return await codexAppServerTurnInputFromPrompt(prompt, this.logger);
+    return codexAppServerTurnInputFromPrompt(
+      prompt,
+      this.logger,
+      this.deps.workerBridge ? "inline" : "local",
+    );
   }
 
   private emitEvent(event: AgentStreamEvent): void {
@@ -7061,6 +7230,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
+    this.clearWorkerToolTurn();
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
     this.pendingSubAgentNotificationsByThreadId.clear();
@@ -8188,9 +8358,17 @@ const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, s
   return tag.replace(/^rust-v/, "");
 };
 
+const WORKER_CODEX_CAPABILITIES: AgentCapabilityFlags = {
+  ...CODEX_APP_SERVER_CAPABILITIES,
+  supportsNativePaseoTools: true,
+};
+
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
-  readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
+  readonly listControls?: AgentClient["listControls"];
+  get capabilities(): AgentCapabilityFlags {
+    return this.deps.workerBridge ? WORKER_CODEX_CAPABILITIES : CODEX_APP_SERVER_CAPABILITIES;
+  }
   readonly installation: AgentClientInstallation = {
     installUrl: CODEX_INSTALL_URL,
     updateUrl: CODEX_INSTALL_URL,
@@ -8233,7 +8411,9 @@ export class CodexAppServerAgentClient implements AgentClient {
     private readonly logger: Logger,
     private readonly runtimeSettings?: ProviderRuntimeSettings,
     private readonly deps: CodexAppServerAgentDeps = {},
-  ) {}
+  ) {
+    if (deps.workerBridge) this.listControls = (config) => this.listWorkerDraftControls(config);
+  }
 
   private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
     const installed = await this.resolveInstalledCommand();
@@ -8256,6 +8436,7 @@ export class CodexAppServerAgentClient implements AgentClient {
     args: string[];
     executable: string;
   } | null> {
+    if (this.deps.workerBridge) return null;
     const launch = await resolveCodexLaunch(this.runtimeSettings);
     const availability = await checkCodexLaunchAvailable(launch);
     if (!availability.available) return null;
@@ -8269,6 +8450,7 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async resolveUsageLaunch() {
+    if (this.deps.workerBridge) return undefined;
     return buildProviderUsageLaunch(
       "codex",
       this.runtimeSettings,
@@ -8277,6 +8459,7 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   private sessionDeps(launchEnv: Record<string, string> | undefined): CodexAppServerAgentDeps {
+    if (this.deps.workerBridge) return this.deps;
     return {
       ...this.deps,
       runtimeSettings: this.runtimeSettings,
@@ -8290,6 +8473,9 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   private resolveGoalsEnabled(): Promise<boolean> {
+    // The fixed AP v1 candidate carries Codex 0.169.0. Do not probe Central's PATH.
+    if (this.deps.workerBridge)
+      return Promise.resolve(codexVersionAtLeast("0.169.0", CODEX_GOALS_MIN_VERSION));
     if (!this.goalsEnabledPromise) {
       this.goalsEnabledPromise = (async () => {
         try {
@@ -8315,6 +8501,8 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   private resolveAutoReviewEnabled(signal?: AbortSignal): Promise<boolean> {
+    if (this.deps.workerBridge)
+      return Promise.resolve(codexVersionAtLeast("0.169.0", CODEX_AUTO_REVIEW_MIN_VERSION));
     if (signal) return this.probeAutoReviewEnabled(signal);
     if (!this.autoReviewEnabledPromise) {
       this.autoReviewEnabledPromise = this.probeAutoReviewEnabled();
@@ -8346,7 +8534,22 @@ export class CodexAppServerAgentClient implements AgentClient {
     goalsEnabled?: boolean;
     agentId?: string;
     wrap?: AgentLaunchContext["wrap"];
-  }): Promise<() => ChildProcessWithoutNullStreams> {
+    workerCwd?: string;
+    workerCatalogProbe?: true;
+  }): Promise<() => NativeRpcProcess> {
+    const bridge = this.deps.workerBridge;
+    if (bridge) {
+      const writerKey = options.agentId ?? (options.workerCatalogProbe ? randomUUID() : undefined);
+      if (!writerKey)
+        throw new Error("Worker Codex requires a stable agent ID for a native session");
+      return () =>
+        bridge.launch({
+          cwd: options.workerCwd ?? "/workspace",
+          launch: "codex-app-server",
+          writerKey,
+          ...(options.goalsEnabled ? { codex: { goals: true } } : {}),
+        });
+    }
     const processPort = this.deps.appServerProcess ?? defaultCodexAppServerProcess;
     const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
     const args = [...launchPrefix.args, "app-server"];
@@ -8381,19 +8584,23 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   private async startAppServer(
-    options: { signal?: AbortSignal } = {},
-  ): Promise<CodexAppServerClient> {
-    const environment = buildCodexAppServerEnv(this.runtimeSettings);
-    const spawn = await this.prepareAppServerSpawn({ environment });
-    const { client } = await codexAppServerStartup.start({
-      stateDirKey: codexStartupStateDirKey(environment),
+    options: { signal?: AbortSignal; workerCwd?: string; agentId?: string } = {},
+  ) {
+    const environment = this.deps.workerBridge ? {} : buildCodexAppServerEnv(this.runtimeSettings);
+    const spawn = await this.prepareAppServerSpawn({
+      environment,
+      workerCwd: options.workerCwd,
+      agentId: options.agentId,
+      workerCatalogProbe: options.agentId ? undefined : true,
+    });
+    return await codexAppServerStartup.start({
+      stateDirKey: this.deps.workerBridge?.startupKey ?? codexStartupStateDirKey(environment),
       spawn,
       createClient: (child) => new CodexAppServerClient(child, this.logger),
       initializeParams: buildCodexAppServerInitializeParams(),
       logger: this.logger,
       signal: options.signal,
     });
-    return client;
   }
 
   async createSession(
@@ -8411,12 +8618,15 @@ export class CodexAppServerAgentClient implements AgentClient {
     const sessionConfig: AgentSessionConfig = { ...config, provider: CODEX_PROVIDER };
     const goalsEnabled = await this.resolveGoalsEnabled();
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
-    const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const environment = this.deps.workerBridge
+      ? {}
+      : buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
       agentId: launchContext?.agentId,
       wrap: launchContext?.wrap,
+      workerCwd: config.cwd,
     });
     const session = new CodexAppServerAgentSession(
       sessionConfig,
@@ -8429,6 +8639,8 @@ export class CodexAppServerAgentClient implements AgentClient {
       autoReviewEnabled,
       launchContext?.agentId,
       "interactive",
+      undefined,
+      this.deps.workerBridge ? launchContext?.paseoTools : undefined,
     );
     await session.connect();
     return session;
@@ -8445,16 +8657,22 @@ export class CodexAppServerAgentClient implements AgentClient {
       ...storedConfig,
       ...overrides,
       provider: CODEX_PROVIDER,
-      cwd: overrides?.cwd ?? storedConfig.cwd ?? process.cwd(),
+      cwd:
+        overrides?.cwd ??
+        storedConfig.cwd ??
+        (this.deps.workerBridge ? "/workspace" : process.cwd()),
     };
     const goalsEnabled = await this.resolveGoalsEnabled();
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
-    const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const environment = this.deps.workerBridge
+      ? {}
+      : buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
       agentId: launchContext?.agentId,
       wrap: launchContext?.wrap,
+      workerCwd: merged.cwd,
     });
     const session = new CodexAppServerAgentSession(
       merged,
@@ -8467,22 +8685,60 @@ export class CodexAppServerAgentClient implements AgentClient {
       autoReviewEnabled,
       launchContext?.agentId,
       options?.purpose ?? "interactive",
+      options?.workerOverrides,
+      this.deps.workerBridge && options?.purpose !== "history"
+        ? launchContext?.paseoTools
+        : undefined,
     );
     await session.connect();
     return session;
   }
 
+  async readWorkerAssistantResult(
+    handle: AgentPersistenceHandle,
+    { agentId, cwd, signal }: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null> {
+    const bridge = this.deps.workerBridge;
+    if (!bridge) throw new Error("Worker Codex result reading is unavailable");
+    const spawn = await this.prepareAppServerSpawn({ environment: {}, agentId, workerCwd: cwd });
+    const { client } = await codexAppServerStartup.start({
+      stateDirKey: bridge.startupKey,
+      spawn: async () => spawn(),
+      createClient: (child) => new CodexAppServerClient(child, this.logger),
+      initializeParams: buildCodexAppServerInitializeParams(),
+      logger: this.logger,
+      signal,
+    });
+    try {
+      return await readCodexLastAssistantResult(
+        {
+          request: (method, params) => {
+            signal?.throwIfAborted();
+            return client.request(method, params, 5_000);
+          },
+        },
+        handle.sessionId,
+      );
+    } finally {
+      await client.dispose();
+    }
+  }
+
   async listImportableSessions(
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
+    if (this.deps.workerBridge) throw new Error("Worker native session import is not supported");
     const environment = buildCodexAppServerEnv(this.runtimeSettings);
     const spawn = await this.prepareAppServerSpawn({ environment });
     const { client } = await codexAppServerStartup.start({
       stateDirKey: codexStartupStateDirKey(environment),
       spawn,
-      createClient: (child) =>
-        this.deps._createCodexClient?.(child, this.logger, () => ({})) ??
-        new CodexAppServerClient(child, this.logger),
+      createClient: (child) => {
+        if (!(child instanceof WorkerBridgeProcess) && this.deps._createCodexClient) {
+          return this.deps._createCodexClient(child, this.logger, () => ({}));
+        }
+        return new CodexAppServerClient(child, this.logger);
+      },
       initializeParams: buildCodexAppServerInitializeParams(),
       logger: this.logger,
     });
@@ -8545,6 +8801,7 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
+    if (this.deps.workerBridge && _options.scope === "workspace") return _options.cwd;
     // This client discovers through host configuration, independent of project cwd.
     return "host";
   }
@@ -8554,7 +8811,10 @@ export class CodexAppServerAgentClient implements AgentClient {
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
     const [models, autoReviewEnabled] = await Promise.all([
-      this.fetchModelsFromAppServer(context),
+      this.fetchModelsFromAppServer(
+        context,
+        _options.scope === "workspace" ? _options.cwd : undefined,
+      ),
       runProviderRefreshActivity(context, "version", () =>
         this.resolveAutoReviewEnabled(context?.signal),
       ),
@@ -8576,6 +8836,7 @@ export class CodexAppServerAgentClient implements AgentClient {
 
   private async fetchModelsFromAppServer(
     context?: ProviderRefreshContext,
+    workerCwd?: string,
   ): Promise<AgentModelDefinition[]> {
     // Codex model/list is global to the app server in this flow; cwd/force are intentionally ignored.
     let client: CodexAppServerClient | undefined;
@@ -8590,7 +8851,7 @@ export class CodexAppServerAgentClient implements AgentClient {
 
     try {
       await runProviderRefreshActivity(context, "app-server.start", async () => {
-        client = await this.startAppServer({ signal: context?.signal });
+        ({ client } = await this.startAppServer({ signal: context?.signal, workerCwd }));
         if (context?.signal.aborted) await dispose();
       });
       if (!client) throw new Error("Codex app-server did not start");
@@ -8622,22 +8883,70 @@ export class CodexAppServerAgentClient implements AgentClient {
     }
   }
 
-  async archiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
-    await this.updateNativeThreadArchiveState(handle, "archive");
+  private async listWorkerDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
+    const options = config.providerOptions ?? {};
+    if (!config.model) return { controls: [], options };
+    if (config.modeId !== undefined) validateCodexMode(config.modeId);
+    const validatedOptions = validateProviderOptions("codex", CodexProviderOptionsSchema, options);
+    const requested = readCodexServiceTier(validatedOptions ?? {});
+
+    const { client, initialized } = await this.startAppServer({ workerCwd: config.cwd });
+    let draft: AgentDraftControls;
+    try {
+      const models = CodexModelListResponseSchema.parse(
+        await client.request("model/list", {}),
+      ).data;
+      if (!models) throw new Error("Codex model/list returned no model data");
+      const modes = z
+        .object({ data: z.array(z.object({ name: z.string() })) })
+        .parse(await client.request("collaborationMode/list", {})).data;
+      const model = codexModelFor(models, config.model);
+      const tiers = codexSpeedTiers(
+        model?.serviceTiers ?? [],
+        codexSupportsUnadvertisedFlex(toObjectRecord(initialized)?.userAgent),
+      );
+      const resolved = resolveCodexServiceTier(requested, tiers, models.length > 0);
+      draft = {
+        controls: buildCodexControls({
+          serviceTiers: tiers,
+          planModeAvailable: modes.some(({ name }) => isCodexPlanMode(name)),
+        }),
+        options:
+          requested === resolved ? options : { ...options, service_tier: resolved ?? "default" },
+      };
+    } catch (error) {
+      await client.dispose().catch((disposeError) => {
+        this.logger.warn({ err: disposeError }, "Failed to dispose Worker Codex draft probe");
+      });
+      throw error;
+    }
+    await client.dispose();
+    return draft;
   }
 
-  async unarchiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
-    await this.updateNativeThreadArchiveState(handle, "restore");
+  async archiveNativeSession(handle: AgentPersistenceHandle, agentId?: string): Promise<void> {
+    await this.updateNativeThreadArchiveState(handle, "archive", agentId);
+  }
+
+  async unarchiveNativeSession(handle: AgentPersistenceHandle, agentId?: string): Promise<void> {
+    await this.updateNativeThreadArchiveState(handle, "restore", agentId);
   }
 
   private async updateNativeThreadArchiveState(
     handle: AgentPersistenceHandle,
     state: "archive" | "restore",
+    agentId?: string,
   ): Promise<void> {
     const threadId = handle.nativeHandle ?? handle.sessionId;
     if (!threadId) return;
+    if (this.deps.workerBridge && !agentId) {
+      throw new Error("Worker Codex requires a stable agent ID to change native archive state");
+    }
 
-    const client = await this.startAppServer();
+    const { client } = await this.startAppServer({
+      agentId,
+      workerCwd: typeof handle.metadata?.cwd === "string" ? handle.metadata.cwd : undefined,
+    });
 
     try {
       if (state === "archive") {
@@ -8659,13 +8968,22 @@ export class CodexAppServerAgentClient implements AgentClient {
     }
   }
 
+  async listCommands(): Promise<AgentSlashCommand[]> {
+    const goalsEnabled = this.deps.workerBridge
+      ? await this.resolveGoalsEnabled()
+      : ((await this.goalsEnabledPromise) ?? false);
+    return codexBuiltinCommands(goalsEnabled);
+  }
+
   async isAvailable(): Promise<boolean> {
+    if (this.deps.workerBridge) return true;
     const launch = await resolveCodexLaunch(this.runtimeSettings);
     const availability = await checkCodexLaunchAvailable(launch);
     return availability.available;
   }
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
+    if (this.deps.workerBridge) return { diagnostic: "Codex runs on the configured Worker" };
     try {
       const launch = await resolveCodexLaunch(this.runtimeSettings);
       const availability = await checkCodexLaunchAvailable(launch);

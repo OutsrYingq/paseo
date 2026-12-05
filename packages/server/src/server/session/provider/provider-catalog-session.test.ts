@@ -24,6 +24,7 @@ interface MakeOptions {
   supportsCompactProviderSnapshots?: boolean;
   snapshot?: Partial<ProviderSnapshotManager>;
   host?: Partial<ProviderCatalogSessionHost>;
+  resolveWorkerCwd?: (cwd: string) => Promise<string>;
 }
 
 // A codex entry whose two modes exercise both downgrade branches (unknown icon →
@@ -71,6 +72,7 @@ function makeSubsystem(options: MakeOptions = {}) {
   const subsystem = new ProviderCatalogSession({
     host,
     providerSnapshotManager,
+    resolveWorkerCwd: options.resolveWorkerCwd,
     logger: pino({ level: "silent" }),
   });
   function pushSnapshotChange(
@@ -358,6 +360,30 @@ describe("ProviderCatalogSession", () => {
     expect(findByType(emitted, "provider.controls.list.response")?.payload.error).toBe(
       "controls probe failed",
     );
+  });
+
+  it("rejects controls for an unregistered Worker directory before opening a provider", async () => {
+    const { subsystem, emitted } = makeSubsystem({
+      resolveWorkerCwd: async () => {
+        throw new Error("Worker catalog requires a registered project or workspace directory");
+      },
+      host: {
+        listDraftControls: async () => {
+          throw new Error("The provider should not have opened");
+        },
+      },
+    });
+
+    await subsystem.handleProviderControlsListRequest({
+      type: "provider.controls.list.request",
+      requestId: "c3",
+      draftConfig: { provider: "codex", cwd: "/workspace/unregistered" },
+    });
+
+    expect(findByType(emitted, "provider.controls.list.response")?.payload).toMatchObject({
+      requestId: "c3",
+      error: "Worker catalog requires a registered project or workspace directory",
+    });
   });
 
   it("answers list_provider_features_request from controls, folding legacy featureValues", async () => {

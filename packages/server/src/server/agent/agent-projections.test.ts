@@ -10,6 +10,7 @@ import {
   type ManagedAgent,
 } from "./agent-projections.js";
 import type { AgentSession } from "./agent-sdk-types.js";
+import { parseStoredAgentRecord } from "./agent-storage.js";
 import type {
   AgentOptionControl,
   ImportableProviderSession,
@@ -494,6 +495,15 @@ describe("toAgentPayload", () => {
     expect(
       buildStoredAgentPayload({ ...record, lastError: null }, ["codex"], ownOptionsOnly),
     ).not.toHaveProperty("lastError");
+  });
+
+  it("shows the last measured context after the agent is read back from disk", () => {
+    const lastUsage = { contextWindowUsedTokens: 1200, contextWindowMaxTokens: 32000 };
+    const agent = createManagedAgent({ lastUsage });
+    const record = parseStoredAgentRecord(JSON.parse(JSON.stringify(toStoredAgentRecord(agent))));
+    expect(buildStoredAgentPayload(record, ["claude"], ownOptionsOnly).lastUsage).toEqual(
+      lastUsage,
+    );
   });
 
   it("shows session metrics on a live agent and on the same agent once it is closed", () => {

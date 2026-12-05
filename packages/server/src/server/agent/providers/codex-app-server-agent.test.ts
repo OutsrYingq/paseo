@@ -104,7 +104,16 @@ import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { buildProviderRegistry } from "../provider-registry.js";
 import { isolatePaseoHome } from "../../../test-utils/isolated-paseo-home.js";
+import { WorkerBrowserGrants } from "../../browser-tools/worker-grants.js";
+import { LogicalHost } from "../../logical-hosts.js";
+import { workerAdmission, WorkerAuthority } from "../../paseo-admission.js";
+import { createManagedAgentMessageDelivery } from "../agent-messages/agent-delivery.js";
+import { attachAgentStoragePersistence } from "../../persistence-hooks.js";
+import { requireWorkerWorkspacePath } from "../../workspace-automation-gate.js";
+import { startAgentRun } from "../agent-prompt.js";
+import { createWorkerPaseoToolCatalog } from "../tools/worker-paseo-tools.js";
 
+import type { PaseoToolCatalog } from "../tools/types.js";
 isolatePaseoHome();
 
 interface CollaborationModeRecord {
@@ -211,6 +220,353 @@ function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStr
     spawn: () => spawn(),
   };
 }
+
+test.each(["fast", "standard", "failed"] as const)(
+  "reads Worker Codex draft controls for %s and reaps the probe",
+  async (scenario) => {
+    const cwd = "/workspace/project";
+    const appServer = createFakeCodexAppServer({
+      "model/list": () => ({
+        data: [
+          { id: "standard", isDefault: true },
+          {
+            id: "fast",
+            serviceTiers: [{ id: "priority", name: "Fast", description: "Fast processing" }],
+          },
+        ],
+      }),
+      "collaborationMode/list": () => {
+        if (scenario === "failed") throw new Error("Worker collaboration modes unavailable");
+        return { data: [{ name: "Plan" }] };
+      },
+    });
+    const onExit = vi.fn();
+    appServer.child.once("exit", onExit);
+    const launch = vi.fn(() => appServer.child);
+    const logger = createTestLogger();
+    const provider = new CodexAppServerAgentClient(logger, undefined, {
+      workerBridge: { startupKey: `worker-draft-${scenario}`, launch },
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      resolveWorkerWorkspaceCwd: async () => cwd,
+      logger,
+    });
+
+    const result = manager.listDraftControls(
+      createConfig({
+        cwd,
+        model: scenario === "failed" ? "fast" : scenario,
+        providerOptions: { service_tier: "fast" },
+      }),
+    );
+    if (scenario === "failed") {
+      await expect(result).rejects.toThrow("Worker collaboration modes unavailable");
+    } else {
+      const draft = await result;
+      expect(draft.options).toEqual({
+        service_tier: scenario === "fast" ? "priority" : "default",
+      });
+      expect(draft.controls).toContainEqual(expect.objectContaining({ key: "plan_mode" }));
+      const speed = draft.controls.find((control) => control.key === "service_tier");
+      if (scenario === "fast") {
+        expect(speed).toMatchObject({
+          choices: expect.arrayContaining([{ value: "priority", label: "Fast" }]),
+        });
+      } else {
+        expect(speed).toBeUndefined();
+      }
+    }
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cwd, launch: "codex-app-server" }),
+    );
+    expect(appServer.requests().map(({ method }) => method)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^thread\//)]),
+    );
+    expect(onExit).toHaveBeenCalledOnce();
+    expect(manager.listAgents()).toEqual([]);
+  },
+);
+
+test("dispatches a same-workspace child and reads its result through Worker Codex tool calls", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "paseo-native-worker-tools-"));
+  const logger = createTestLogger();
+  const host = new LogicalHost(
+    { scope: "ctr-000000000001", serverId: "srv_000000000001", hostname: "worker.test" },
+    home,
+    logger,
+    {
+      providers: ["codex"],
+      target: {
+        url: "wss://worker.test/v1/process",
+        podUid: "fixture-pod",
+        tlsServerName: "worker.test",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+    },
+  );
+  const runtime = host.getWorkerRuntime()!;
+  const browserGrants = new WorkerBrowserGrants(host);
+  await host.patchConfig({
+    browserTools: { enabled: true },
+    appendSystemPrompt: "Worker Host instructions",
+  });
+  const workspaceId = "wks_0000000000000001";
+  const cwd = "/workspace/project";
+  const timestamp = new Date().toISOString();
+  const parentApp = createFakeCodexAppServer();
+  const childApp = createFakeCodexAppServer({
+    "thread/start": () => ({ thread: { id: "child-thread" } }),
+  });
+  const coldChildApp = createFakeCodexAppServer({
+    "thread/read": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", includeTurns: false });
+      return { thread: { id: "child-thread", historyMode: "paginated" } };
+    },
+    "thread/items/list": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", sortDirection: "desc", limit: 32 });
+      return {
+        data: [{ turnId: "child-turn", item: { type: "agentMessage", text: "6×7 = 42" } }],
+      };
+    },
+  });
+  const launches = [parentApp.child, childApp.child, coldChildApp.child];
+  const provider = new CodexAppServerAgentClient(logger, undefined, {
+    workerBridge: {
+      startupKey: home,
+      launch: () => {
+        const child = launches.shift();
+        if (!child) throw new Error("Unexpected Worker process launch");
+        return child;
+      },
+    },
+  });
+  const agentManager = new AgentManager({
+    clients: { codex: provider },
+    registry: host.agents,
+    appendSystemPrompt: host.configStore.get().appendSystemPrompt,
+    resolveWorkerWorkspaceCwd: async (id) =>
+      requireWorkerWorkspacePath(id ? await host.workspaces.get(id) : null),
+    logger,
+  });
+  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
+  let catalog: PaseoToolCatalog | undefined;
+  agentManager.setPaseoToolCatalogFactory(({ callerAgentId }) => {
+    catalog = createWorkerPaseoToolCatalog({
+      agentManager,
+      agentMessages,
+      providerSnapshotManager: runtime.providerSnapshotManager,
+      host,
+      browserGrants,
+      callerAgentId,
+      paseoToolPolicy: host.configStore.get().providers.codex?.paseoTools,
+      logger,
+    });
+    return catalog;
+  });
+  const detach = attachAgentStoragePersistence(logger, agentManager, host.agents);
+  const authority = new WorkerAuthority(host, ["workspace.write", "workspace.read"]);
+  const invoke = async (id: number, tool: string, args: Record<string, unknown>) => {
+    parentApp.child.stdout.write(
+      `${JSON.stringify({
+        id,
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "parent-turn",
+          callId: String(id),
+          tool,
+          arguments: args,
+        },
+      })}\n`,
+    );
+    return vi.waitFor(() => {
+      const response = parentApp.requests().find((message) => message.id === id && !message.method);
+      if (!response) throw new Error("Worker tool has not replied");
+      return response.result as { success: boolean; contentItems: Array<{ text: string }> };
+    });
+  };
+  try {
+    await host.workspaces.upsert({
+      workspaceId,
+      cwd,
+      projectId: "project",
+      kind: "directory",
+      displayName: "project",
+      title: null,
+      branch: null,
+      worktreeRoot: null,
+      baseBranch: null,
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      archivedAt: null,
+      autoArchivedChangeRequestUrl: null,
+      pinnedAt: null,
+      metadata: {},
+      background: false,
+    });
+    const parent = await workerAdmission.run(authority, () =>
+      agentManager.createAgent(createConfig({ cwd, modeId: undefined }), undefined, {
+        workspaceId,
+      }),
+    );
+    const dispatch = await workerAdmission.run(authority, () =>
+      startAgentRun(agentManager, parent.id, "delegate", logger),
+    );
+    await parentApp.waitForTurnStart();
+    parentApp.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
+    if (dispatch.disposition !== "turn_started") throw new Error("Parent prompt did not start");
+    await dispatch.started;
+    expect(
+      parentApp.requests().find(({ method }) => method === "thread/start")?.params,
+    ).toMatchObject({
+      developerInstructions: "Worker Host instructions",
+      dynamicTools: expect.arrayContaining([
+        expect.objectContaining({ name: "browser_list_tabs" }),
+        expect.objectContaining({ name: "create_agent" }),
+      ]),
+    });
+    expect((await invoke(1010, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
+      "No browser automation host is connected",
+    );
+    const browserId = "11111111-1111-4111-8111-111111111111";
+    browserGrants.registerDesktop(
+      authority,
+      {
+        id: "desktop",
+        hostKind: "desktop app",
+        supportedCommands: ["list_tabs"],
+        sendBrowserAutomationRequest: (request) => {
+          expect(request.workspaceId).toBe(workspaceId);
+          browserGrants.receiveResponse(
+            {
+              type: "browser.automation.execute.response",
+              payload: {
+                requestId: request.requestId,
+                ok: true,
+                result: {
+                  command: "list_tabs",
+                  tabs: [
+                    { browserId, workspaceId, url: "https://example.test", title: "Worker tab" },
+                  ],
+                },
+              },
+            },
+            ["desktop"],
+          );
+        },
+      },
+      host.signal,
+    );
+    const tabs = await invoke(1020, "browser_list_tabs", {});
+    expect(tabs.success).toBe(true);
+    expect(tabs.contentItems[0]?.text).toContain(browserId);
+    await host.patchConfig({ browserTools: { enabled: false } });
+    expect(catalog?.tools.has("browser_list_tabs")).toBe(false);
+    expect((await invoke(1011, "browser_list_tabs", {})).contentItems[0]?.text).toContain(
+      "Browser tools are disabled",
+    );
+
+    // Native callbacks arrive outside the originating request's ALS context.
+    const creation = invoke(1001, "create_agent", {
+      title: "child",
+      initialPrompt: "Calculate 6×7.",
+    });
+    const childTurn = await childApp.waitForTurnStart();
+    expect(JSON.stringify(childTurn.input)).toContain("Calculate 6×7.");
+    expect(childTurn.approvalPolicy).toBeUndefined();
+    expect(childTurn.sandboxPolicy).toBeUndefined();
+    childApp.startsTurn({ threadId: "child-thread", turnId: "child-turn" });
+    childApp.says({ threadId: "child-thread", text: "6×7 = 42" });
+    childApp.completeTurn({ threadId: "child-thread" });
+
+    const created = await creation;
+    expect(created.success).toBe(true);
+    const { agentId } = JSON.parse(created.contentItems[0]!.text);
+    expect(agentManager.getAgent(agentId)).toMatchObject({
+      workspaceId,
+      cwd,
+      currentModeId: "auto",
+    });
+    await vi.waitFor(async () =>
+      expect(await agentManager.getLastAssistantMessage(agentId)).toBe("6×7 = 42"),
+    );
+    const result = await invoke(1002, "get_agent_result", { agentId });
+    expect(result.success).toBe(true);
+    expect(JSON.parse(result.contentItems[0]!.text)).toMatchObject({ agentId, result: "6×7 = 42" });
+    const status = await invoke(1012, "get_agent_status", { agentId });
+    expect(status.success).toBe(true);
+    expect(JSON.parse(status.contentItems[0]!.text)).toMatchObject({ snapshot: { id: agentId } });
+    expect((await invoke(1013, "get_agent_status", { agentId: parent.id })).success).toBe(false);
+
+    await host.patchConfig({ mcp: { injectIntoAgents: false } });
+    expect(catalog?.tools.size).toBe(0);
+    const hostDisabled = await invoke(1014, "get_agent_result", { agentId });
+    expect(hostDisabled.success).toBe(false);
+    expect(hostDisabled.contentItems[0]?.text).toContain("Paseo tools are disabled");
+    await host.patchConfig({ mcp: { injectIntoAgents: true } });
+
+    await agentManager.closeAgent(agentId);
+    const cold = await invoke(1004, "get_agent_result", { agentId });
+    expect(cold.success).toBe(true);
+    expect(JSON.parse(cold.contentItems[0]!.text)).toMatchObject({
+      agentId,
+      status: "closed",
+      result: "6×7 = 42",
+    });
+    expect(agentManager.getAgent(agentId)).toBeNull();
+    expect(coldChildApp.requests().some((request) => request.method === "thread/resume")).toBe(
+      false,
+    );
+
+    await host.patchConfig({
+      providers: { codex: { paseoTools: { disabledTools: ["get_agent_result"] } } },
+    });
+    const disabled = await invoke(1005, "get_agent_result", { agentId });
+    expect(disabled.success).toBe(false);
+    expect(disabled.contentItems[0]?.text).toContain("disabled by provider policy");
+    await host.patchConfig({ providers: { codex: { paseoTools: { disabledTools: [] } } } });
+
+    const beforeDetach = await invoke(1015, "list_agents", {});
+    expect(beforeDetach.success).toBe(true);
+    expect(JSON.parse(beforeDetach.contentItems[0]!.text.split("\n\n").at(-1)!).agents).toEqual([
+      expect.objectContaining({ id: agentId }),
+    ]);
+    const storedChild = await host.agents.get(agentId);
+    if (!storedChild) throw new Error("Missing stored child");
+    await host.agents.update(agentId, (record) => ({ ...record, labels: {} }));
+    const afterDetach = await invoke(1016, "list_agents", {});
+    expect(afterDetach.success).toBe(true);
+    expect(JSON.parse(afterDetach.contentItems[0]!.text.split("\n\n").at(-1)!).agents).toEqual([]);
+    expect((await invoke(1017, "get_agent_result", { agentId })).success).toBe(false);
+    await host.agents.upsert(storedChild);
+
+    await host.workspaces.update(workspaceId, (record) => ({
+      ...record,
+      untrustedSource: {
+        kind: "change_request",
+        forge: "github",
+        number: 7,
+        headRepository: "fork/repo",
+      },
+    }));
+    const blocked = await invoke(1003, "get_agent_result", { agentId });
+    expect(blocked.success).toBe(false);
+    expect(blocked.contentItems[0]?.text).toContain("Scripts are blocked");
+  } finally {
+    host.stopAccepting();
+    await agentMessages.close();
+    await Promise.all(agentManager.listAgents().map((agent) => agentManager.closeAgent(agent.id)));
+    await agentManager.flushForShutdown();
+    detach();
+    await host.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 async function startPublicSteeringSession(
   appServer: FakeCodexAppServer,
@@ -3990,18 +4346,26 @@ describe("Codex app-server provider", () => {
     expect(JSON.stringify(turnStart?.params)).toContain("from the provider home");
   });
 
-  test("inserts custom prompt arguments literally", async () => {
-    await expect(
-      expandCustomPrompt("Implement this exact request: $ARGUMENTS", "Preserve $1 unchanged"),
-    ).resolves.toBe("Implement this exact request: Preserve $1 unchanged");
-    await expect(
-      expandCustomPrompt("Treat this as literal replacement text: $VALUE.", 'VALUE="$&"'),
-    ).resolves.toBe("Treat this as literal replacement text: $&.");
-    await expect(expandCustomPrompt("$1 then $2", '"$2" two')).resolves.toBe("$2 then two");
-    await expect(expandCustomPrompt("$A and $B", 'A="$B" B=b')).resolves.toBe("$B and b");
-    await expect(
-      expandCustomPrompt("$ARGUMENTS", "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed"),
-    ).resolves.toBe("keep __CODEX_DOLLAR_PLACEHOLDER__ as typed");
+  test.each([
+    [
+      "Implement this exact request: $ARGUMENTS",
+      "Preserve $1 unchanged",
+      "Implement this exact request: Preserve $1 unchanged",
+    ],
+    [
+      "Treat this as literal replacement text: $VALUE.",
+      'VALUE="$&"',
+      "Treat this as literal replacement text: $&.",
+    ],
+    ["$1 then $2", '"$2" two', "$2 then two"],
+    ["$A and $B", 'A="$B" B=b', "$B and b"],
+    [
+      "$ARGUMENTS",
+      "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed",
+      "keep __CODEX_DOLLAR_PLACEHOLDER__ as typed",
+    ],
+  ])("inserts custom prompt arguments literally (%s)", async (template, args, expected) => {
+    await expect(expandCustomPrompt(template, args)).resolves.toBe(expected);
   });
 
   test("expands custom prompt placeholders and escapes", async () => {
@@ -4101,6 +4465,47 @@ describe("Codex app-server provider", () => {
       rmSync(localImage.path, { force: true });
     }
   });
+
+  test("sends Worker image prompt blocks as native image URLs", async () => {
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWPwjNryHwAEngJXSdR3lQAAAABJRU5ErkJggg==";
+    const input = await codexAppServerTurnInputFromPrompt(
+      [
+        { type: "text", text: "look" },
+        { type: "image", mimeType: "image/png", data },
+      ],
+      logger,
+      "inline",
+    );
+    expect(input).toEqual([
+      { type: "text", text: "look", text_elements: [] },
+      { type: "image", url: `data:image/png;base64,${data}` },
+    ]);
+  });
+
+  test.each([
+    { mimeType: "image/svg+xml", data: "AA==", count: 1, error: /unsupported MIME type/ },
+    { mimeType: "image/png", data: "AA-_", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AB==", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AA==", count: 5, error: /at most 4 inline images/ },
+    {
+      mimeType: "image/png",
+      data: "AAAA".repeat(349_525) + "AAA=",
+      count: 1,
+      error: /exceeds 1 MiB/,
+    },
+  ])(
+    "rejects invalid or oversized Worker inline images ($error)",
+    async ({ mimeType, data, count, error }) => {
+      await expect(
+        codexAppServerTurnInputFromPrompt(
+          Array.from({ length: count }, () => ({ type: "image", mimeType, data })),
+          logger,
+          "inline",
+        ),
+      ).rejects.toThrow(error);
+    },
+  );
 
   test("maps github_pr prompt attachments to Codex text input", async () => {
     const input = await codexAppServerTurnInputFromPrompt(

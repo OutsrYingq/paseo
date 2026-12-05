@@ -7,6 +7,10 @@ import { PassThrough } from "node:stream";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { workerAdmission, type WorkerAuthority } from "../../../paseo-admission.js";
+import type { WorkerBridgeProcess } from "../../../worker-bridge-process.js";
+import type { PaseoToolCatalog, PaseoToolDefinition } from "../../tools/types.js";
+import { OmpAgentClient } from "./agent.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import type { OmpRuntimeLaunch } from "./runtime.js";
 
@@ -139,6 +143,89 @@ function withoutRequestId(command: Record<string, unknown>): Record<string, unkn
 }
 
 describe("OMP CLI runtime", () => {
+  test("Worker OMP refreshes Host tools before the next turn without relaunching", async () => {
+    const child = createOmpChild();
+    const wire: unknown[] = [];
+    replyToCommands(child, (command) => {
+      switch (command.type) {
+        case "get_state":
+          return {
+            isStreaming: false,
+            isCompacting: false,
+            sessionId: "same-session",
+            sessionFile: "/root/.omp/agent/sessions/same-session.jsonl",
+            messageCount: 0,
+            queuedMessageCount: 0,
+          };
+        case "set_host_tools":
+          wire.push(command.tools);
+          return {};
+        case "prompt":
+          wire.push(command.message);
+          return { agentInvoked: false };
+        default:
+          return {};
+      }
+    });
+    const launchWorker = vi.fn(() => child as unknown as WorkerBridgeProcess);
+    const logger = pino({ level: "silent" });
+    const enabledTools = new Map<string, PaseoToolDefinition>([
+      [
+        "create_agent",
+        {
+          name: "create_agent",
+          description: "Create a child agent.",
+          handler: async () => ({ content: [] }),
+        },
+      ],
+    ]);
+    let tools: PaseoToolCatalog["tools"] = new Map();
+    const session = await new OmpAgentClient({ logger, launchWorker }).createSession(
+      {
+        provider: "omp",
+        cwd: "/workspace/project",
+        systemPrompt: "Agent instructions",
+        daemonAppendSystemPrompt: "Worker Host instructions",
+      },
+      {
+        agentId: "worker-agent",
+        paseoTools: {
+          get tools() {
+            return tools;
+          },
+          getTool: (name) => tools.get(name),
+          async executeTool() {
+            throw new Error("Unexpected tool call");
+          },
+        },
+      },
+    );
+    try {
+      await session.run("before enabling");
+      tools = enabledTools;
+      await session.run("after enabling");
+      tools = new Map();
+      await session.run("after disabling");
+      expect(wire).toEqual([
+        "before enabling",
+        [expect.objectContaining({ name: "create_agent" })],
+        "after enabling",
+        [],
+        "after disabling",
+      ]);
+      expect(launchWorker).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          omp: expect.objectContaining({
+            appendSystemPrompt: "Agent instructions\n\nWorker Host instructions",
+          }),
+        }),
+      );
+      expect(session.describePersistence()?.sessionId).toBe("same-session");
+    } finally {
+      await session.close();
+    }
+  });
+
   test("starts OMP behind the session's launch wrap and negotiates through the wrap", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "omp-launch-wrap-"));
     try {
@@ -342,6 +429,54 @@ describe("OMP CLI runtime", () => {
     child.stdout.write(`${JSON.stringify({ type: "notice", level: "info", message: "ready" })}\n`);
 
     expect(eventTypes).toEqual(["notice"]);
+  });
+
+  test("reads state for a native model change under the current Worker authority", async () => {
+    const child = createOmpChild();
+    const openingLease = { allowsWork: false } as WorkerAuthority;
+    const currentLease = { allowsWork: true } as WorkerAuthority;
+    const leasesSeen: Array<WorkerAuthority | undefined> = [];
+    onOmpCommand(child, (command) => {
+      const lease = workerAdmission.getStore();
+      leasesSeen.push(lease);
+      child.stdout.write(
+        `${JSON.stringify({
+          id: command.id,
+          type: "response",
+          success: lease?.allowsWork !== false,
+          error: "Worker admission expired or revoked",
+          data: {
+            model: null,
+            isStreaming: false,
+            isCompacting: false,
+            sessionId: "retained-session",
+            messageCount: 2,
+            queuedMessageCount: 0,
+          },
+        })}\n`,
+      );
+    });
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+    try {
+      const refreshed = Promise.withResolvers<unknown>();
+      session.onEvent((event) => {
+        if (event.type === "model_changed") {
+          void session.getState().then(refreshed.resolve, refreshed.reject);
+        }
+      });
+
+      // The bridge's native event can arrive with the closed operations socket's context.
+      workerAdmission.run(openingLease, () => child.stdout.write('{"type":"model_changed"}\n'));
+      await expect(refreshed.promise).resolves.toMatchObject({ sessionId: "retained-session" });
+      await expect(
+        workerAdmission.run(currentLease, () => session.getState()),
+      ).resolves.toMatchObject({
+        sessionId: "retained-session",
+      });
+      expect(leasesSeen).toEqual([undefined, currentLease]);
+    } finally {
+      await session.close();
+    }
   });
 
   test("emits agent_end for a run that contains an OMP developer message", async () => {

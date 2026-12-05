@@ -741,6 +741,7 @@ export async function archiveWorkspaceContents(
   dependencies: ArchiveWorkspaceContentsDependencies,
   workspaceId: string,
   archivedAt = new Date().toISOString(),
+  options?: { strict?: boolean },
 ): Promise<Set<string>> {
   const archivedAgents = new Set<string>();
 
@@ -755,20 +756,20 @@ export async function archiveWorkspaceContents(
   try {
     storedRecords = await dependencies.agentStorage.listByWorkspace(workspaceId);
   } catch (error) {
+    if (options?.strict) throw error;
     dependencies.sessionLogger?.warn(
       { err: error, workspaceId },
       "Failed to list stored agents during workspace archive; continuing",
     );
   }
-  const matchingStoredRecords = storedRecords;
-  for (const record of matchingStoredRecords) {
+  for (const record of storedRecords) {
     archivedAgents.add(record.id);
   }
 
   const agentIdsToArchive = [
     ...new Set([
       ...liveAgents.map((agent) => agent.id),
-      ...matchingStoredRecords.filter((record) => !record.archivedAt).map((record) => record.id),
+      ...storedRecords.filter((record) => !record.archivedAt).map((record) => record.id),
     ]),
   ];
   const [agentResults, [terminalResult]] = await Promise.all([
@@ -782,9 +783,11 @@ export async function archiveWorkspaceContents(
     Promise.allSettled([dependencies.killTerminalsForWorkspace(workspaceId)]),
   ]);
 
+  const failures: unknown[] = [];
   for (const [index, result] of agentResults.entries()) {
     const agentId = agentIdsToArchive[index]!;
     if (result.status === "rejected") {
+      if (options?.strict) failures.push(result.reason);
       dependencies.sessionLogger?.warn(
         { err: result.reason, workspaceId, agentId },
         "Workspace archive teardown step failed; continuing",
@@ -792,10 +795,14 @@ export async function archiveWorkspaceContents(
     }
   }
   if (terminalResult?.status === "rejected") {
+    if (options?.strict) failures.push(terminalResult.reason);
     dependencies.sessionLogger?.warn(
       { err: terminalResult.reason, workspaceId },
       "Workspace archive teardown step failed; continuing",
     );
+  }
+  if (failures.length) {
+    throw new AggregateError(failures, `Workspace teardown failed: ${workspaceId}`);
   }
 
   return archivedAgents;
@@ -919,7 +926,8 @@ export interface WorkspaceArchiveRestoreRequest {
 
 interface UnarchiveWorkspaceAgentsInput extends WorkspaceArchiveRestoreRequest {
   agentStorage: Pick<AgentStorage, "listByWorkspace">;
-  unarchiveAgent: (agentId: string) => Promise<unknown>;
+  strict?: boolean;
+  unarchiveAgent: (agentId: string, archivedAt: string) => Promise<unknown>;
   sessionLogger?: Logger;
 }
 
@@ -939,14 +947,19 @@ export async function unarchiveWorkspaceAgents(
           return age >= 0 && age <= 60_000;
         });
   const results = await Promise.allSettled(
-    matching.map((record) => input.unarchiveAgent(record.id)),
+    matching.map((record) => input.unarchiveAgent(record.id, record.archivedAt ?? archivedAt)),
   );
+  const failures: unknown[] = [];
   for (const [index, result] of results.entries()) {
     if (result.status === "rejected") {
+      if (input.strict) failures.push(result.reason);
       input.sessionLogger?.warn(
         { err: result.reason, workspaceId, agentId: matching[index]!.id },
         "Failed to unarchive workspace agent",
       );
     }
+  }
+  if (failures.length) {
+    throw new AggregateError(failures, `Workspace restore failed: ${workspaceId}`);
   }
 }

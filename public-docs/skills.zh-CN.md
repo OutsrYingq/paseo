@@ -22,6 +22,12 @@ nav: 技能
 
 使用同一张设置卡片更新或卸载技能。主机启动时也会刷新已选择安装的 Paseo 技能。
 
+### AgentPlatform Worker {#agent-platform-workers}
+
+对于 Codex 或 OMP Worker，先将 `skills/paseo-worker-orchestration` 导入 AgentPlatform 的**技能**库，
+再将它加入模板，从环境的**技能**面板注入该模板。新会话启动时会加载这些技能。
+可在 AgentPlatform 查看环境中已安装的技能。独立主机上的技能由 Paseo 设置中的技能卡片管理。
+
 ## `/paseo`：Paseo 参考 {#paseo-paseo-reference}
 
 其他技能所依赖的基础参考。它教 Agent 在委派之前先查看你的 [Agent 配置及其说明](/docs/agent-profiles#guide-delegation-with-notes)，然后应用选定的启动设置。如果没有合适的配置，它会引导 Agent 发现可用的 Provider 和模型，并告诉你采用了哪个备选方案。
