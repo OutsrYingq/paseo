@@ -896,12 +896,16 @@ export class VoiceAssistantWebSocketServer {
       "abort",
       () => {
         unsubscribe();
+        const reason =
+          typeof host.signal.reason === "string"
+            ? host.signal.reason
+            : "Worker generation was retired";
         for (const connection of this.externalSessionsByKey.values()) {
           if (connection.logicalHost !== host) continue;
           for (const ws of connection.sockets) {
-            ws.close(1012, "Worker generation was retired");
+            ws.close(1012, reason);
           }
-          host.track(this.cleanupConnection(connection, "Worker generation was retired"));
+          host.track(this.cleanupConnection(connection, reason));
         }
       },
       { once: true },

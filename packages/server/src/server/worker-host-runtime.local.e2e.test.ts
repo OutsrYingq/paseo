@@ -176,6 +176,11 @@ test.runIf(candidateImage)(
       const projectA = await registerWorkspace(a);
 
       // Provider discovery must work before any project, workspace, or agent exists on B.
+      const hostCatalog = await b.getProvidersSnapshot();
+      expect(hostCatalog.entries.find(({ provider }) => provider === "codex")).toMatchObject({
+        status: "ready",
+        models: expect.arrayContaining([expect.objectContaining({ id: "b1" })]),
+      });
       await b.refreshProvidersSnapshot({ cwd: "/workspace", providers: ["codex"] });
       const initialCatalog = await b.listProviderModels("codex", { cwd: "/workspace" });
       expect(initialCatalog.error).toBeNull();

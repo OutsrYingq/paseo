@@ -3,11 +3,11 @@ import {
   DaemonClient as PublicDaemonClient,
   type WebSocketLike,
 } from "@getpaseo/client/internal/daemon-client";
-import { expect, test, vi } from "vitest";
+import { expect, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
-import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { get } from "node:https";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -290,12 +290,10 @@ test("a projected Custom OMP catalog update keeps the admitted Host and its acti
   }
 });
 
-test("Central reclaims held queue budget only for permanently purged Worker identities", async () => {
+test("the Worker state stream retires released hosts and reclaims only permanently purged state", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-worker-purge-"));
   const cp = await createPaseoAdmissionFixture(root);
   const client = await PaseoAdmissionClient.create(cp.config);
-  const purgeRead = vi.spyOn(client, "purgedWorkers");
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const hosts = new CentralWorkerHosts(client, root, pino({ level: "silent" }));
   const signal = new AbortController().signal;
   const worker = {
@@ -335,26 +333,31 @@ test("Central reclaims held queue budget only for permanently purged Worker iden
     otherEntry.state = "held";
     const canReserve = () =>
       queue.reserve(otherKey, binding, { recipientId: "agent", messageId: "next", prompt: "next" });
-    first.release();
+    const savedHome = join(root, "logical-hosts", `host-${worker.workerId}`);
+    const savedFile = join(savedHome, "marker");
+    await mkdir(savedHome, { recursive: true });
+    await writeFile(savedFile, "preserved");
     cp.workers.set("a.test", { ...worker, released: true });
-    vi.advanceTimersByTime(60_000);
-    await expect(purgeRead.mock.results[0]?.value).resolves.toEqual(new Set());
+    cp.publishWorkerStates();
+    await expect.poll(() => first.host.signal.reason).toContain("Worker is released");
+    expect(await readFile(savedFile, "utf8")).toBe("preserved");
+    expect(second.host.signal.aborted).toBe(false);
+    first.release();
     expect(canReserve).toThrow("queue is full");
     cp.workers.set("a.test", { ...worker, target: { ...worker.target, podUid: "a-woken" } });
     const woken = await hosts.admit("a.test", worker.password, signal);
     expect(woken.host.workerSends.get(key)?.size).toBe(1023);
     woken.release();
 
+    cp.disconnectWorkerStateStreams();
     cp.workers.delete("a.test");
-    vi.advanceTimersByTime(60_000);
-    await expect(purgeRead.mock.results[1]?.value).resolves.toEqual(new Set([worker.workerId]));
-    expect(queue.get(key)).toBeUndefined();
+    await expect.poll(() => queue.get(key), { timeout: 5_000 }).toBeUndefined();
+    await expect(readFile(savedFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     expect(queue.get(otherKey)?.get("0")).toBe(otherEntry);
     expect(canReserve().state).toBe("live");
     second.release();
   } finally {
     await hosts.close();
-    vi.useRealTimers();
     await cp.close();
     await rm(root, { recursive: true, force: true });
   }
@@ -545,10 +548,10 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
 
     const providerEnablement = async (client: PublicDaemonClient) =>
       Object.fromEntries(
-        (await client.getProvidersSnapshot()).entries.map(({ provider, enabled }) => [
-          provider,
-          enabled,
-        ]),
+        (await client.getProvidersSnapshot()).entries.map(({ provider, enabled, status }) => {
+          expect(status).not.toBe("loading");
+          return [provider, enabled];
+        }),
       );
     expect(a.getLastServerInfoMessage()?.features?.providersSnapshot).toBe(true);
     await expect(providerEnablement(a)).resolves.toEqual({ codex: true });
@@ -746,9 +749,11 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
 
     const current = cp.workers.get("a.test")!;
     cp.workers.set("a.test", { ...current, released: true });
+    cp.publishWorkerStates();
+    await expect.poll(() => replaced.isConnected).toBe(false);
+    expect(replaced.lastError).toContain("Worker is released");
     const releasedClient = makeClient(daemon.port, "a.test", rotatedPassword, "released");
     await expect(releasedClient.connect()).rejects.toThrow();
-    await expect(replaced.getDaemonConfig()).resolves.toMatchObject({ config: patchA });
     expect(b.isConnected).toBe(true);
     cp.workers.set("a.test", current);
 

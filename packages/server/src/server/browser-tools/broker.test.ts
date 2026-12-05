@@ -19,6 +19,10 @@ import { BrowserToolsBroker, type BrowserHostClient } from "./broker.js";
 
 const BROWSER_ID = "11111111-1111-4111-8111-111111111111";
 const SECOND_BROWSER_ID = "22222222-2222-4222-8222-222222222222";
+const BROWSER_NOT_CONNECTED = {
+  ok: false,
+  error: { code: "browser_no_host", retryable: true },
+} as const;
 
 test("Worker fixture receipts require the admitted Host, exact source, workspace and tab", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-worker-browser-"));
@@ -78,10 +82,10 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
       "admitted Host",
     );
     await expect(execute(readonly)).rejects.toThrow("workspace.write");
-    await expect(execute(sibling)).rejects.toThrow("connection starting the turn");
+    await expect(execute(sibling)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
     await expect(
       execute(owner, { ...input, workspaceId: "two", cwd: "/workspace/two" }),
-    ).rejects.toThrow("connection starting the turn");
+    ).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
     await expect(
       execute(owner, {
         ...input,
@@ -129,7 +133,7 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
     await vi.waitFor(() => expect(selected.receivedRequests).toHaveLength(2));
     disconnect.abort();
     await rejection;
-    await expect(execute(owner)).rejects.toThrow("connection starting the turn");
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
 
     await grants.register(
       owner,
@@ -148,11 +152,13 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
     }));
     await expect(execute(owner)).rejects.toThrow("Scripts are blocked");
     await workspaces.update("one", (workspace) => ({ ...workspace, untrustedSource: undefined }));
-    await expect(execute(owner)).rejects.toThrow("connection starting the turn");
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
 
-    const desktop = new FakeBrowserHostClient("stock-desktop");
+    const instanceId = "same-desktop-instance";
+    const desktop = new FakeBrowserHostClient("stock-desktop", { instanceId });
+    const secondDesktop = new FakeBrowserHostClient("stock-desktop-reconnect", { instanceId });
     const revokeDesktop = grants.registerDesktop(owner, desktop, pod.signal);
-    await expect(execute(sibling)).rejects.toThrow("connection starting the turn");
+    const revokeSecondDesktop = grants.registerDesktop(sibling, secondDesktop, pod.signal);
     await expect(
       execute(owner, { ...input, command: { command: "new_tab", args: {} } }),
     ).rejects.toThrow("unavailable to Worker agents");
@@ -170,8 +176,23 @@ test("Worker fixture receipts require the admitted Host, exact source, workspace
       [desktop.id],
     );
     await expect(existing).resolves.toMatchObject({ ok: true, result: { command: "list_tabs" } });
+    const secondRequest = execute(sibling);
+    await vi.waitFor(() => expect(secondDesktop.receivedRequests).toHaveLength(1));
+    grants.receiveResponse(
+      {
+        ...reply,
+        payload: { ...reply.payload, requestId: secondDesktop.receivedRequests[0]!.requestId },
+      },
+      [secondDesktop.id],
+    );
+    await expect(secondRequest).resolves.toMatchObject({
+      ok: true,
+      result: { command: "list_tabs" },
+    });
+    expect(desktop.receivedRequests).toHaveLength(1);
+    revokeSecondDesktop();
     revokeDesktop();
-    await expect(execute(owner)).rejects.toThrow("connection starting the turn");
+    await expect(execute(owner)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
 
     await grants.register(
       owner,
