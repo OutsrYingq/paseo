@@ -18,11 +18,13 @@ import { DirectorySyncService } from "./directory-sync/index.js";
 import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import {
+  comparePaseoObservations,
   sameWorkerTarget,
   workerAdmission,
   type PaseoAdmissionClient,
   type PaseoAdmission,
-  type PaseoWorkerStates,
+  type PaseoObservationVersion,
+  type PaseoWorkerSnapshot,
 } from "./paseo-admission.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
@@ -453,7 +455,8 @@ export class LogicalHost {
 
 interface WorkerGeneration {
   host: LogicalHost;
-  latestAdmission: number;
+  version: PaseoObservationVersion;
+  revision: number;
   target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
   closing?: Promise<void>;
 }
@@ -462,10 +465,24 @@ export class CentralWorkerHosts {
   private readonly active = new Map<string, WorkerGeneration>();
   private readonly workerSends = new WorkerSendQueue();
   private readonly shutdown = new AbortController();
-  private admissionSequence = 0;
+  private snapshot?: PaseoWorkerSnapshot;
+  private observedEpoch = 0;
+  private readonly latestAdmissions = new Map<string, PaseoObservationVersion>();
+  // A confirmed deletion fences in-flight admissions until a complete snapshot
+  // at least as new can enforce the same absence.
+  private readonly purged = new Map<
+    string,
+    { version: PaseoObservationVersion; cleaned: boolean }
+  >();
+  private readonly purging = new Map<string, Promise<void>>();
+  private purgeDiscovery?: Promise<void>;
+  private retryPurgeOnHeartbeat = false;
 
   constructor(
-    private readonly client: PaseoAdmissionClient,
+    private readonly client: Pick<
+      PaseoAdmissionClient,
+      "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates"
+    >,
     private readonly home: string,
     private readonly logger: Logger,
   ) {
@@ -479,8 +496,10 @@ export class CentralWorkerHosts {
     let backoff = 1_000;
     while (!signal.aborted) {
       try {
-        for await (const states of this.client.watchWorkerStates(signal)) {
-          await this.applyWorkerStates(states);
+        for await (const snapshot of this.client.watchWorkerStates(signal)) {
+          signal.throwIfAborted();
+          if (snapshot) this.applyWorkerSnapshot(snapshot);
+          else if (this.retryPurgeOnHeartbeat) this.schedulePurgeDiscovery();
           backoff = 1_000;
         }
       } catch (err) {
@@ -492,93 +511,210 @@ export class CentralWorkerHosts {
     }
   }
 
-  private async applyWorkerStates(states: PaseoWorkerStates): Promise<void> {
-    const signal = this.shutdown.signal;
-    const retirements: Promise<void>[] = [];
-    for (const [id, generation] of this.active) {
-      const state = states[id];
-      if (state?.state === "released") {
-        retirements.push(
-          this.retire(id, generation, "Worker is released. Wake it in AgentPlatform."),
-        );
-      } else if (
-        (state?.state === "unreachable" && state.podUid === generation.target.target.podUid) ||
-        (state?.state === "connected" && state.podUid !== generation.target.target.podUid)
+  private applyWorkerSnapshot(snapshot: PaseoWorkerSnapshot): void {
+    const { version, workers } = snapshot;
+    if (
+      version.epoch < this.observedEpoch ||
+      (this.snapshot && comparePaseoObservations(version, this.snapshot.version) <= 0)
+    ) {
+      return;
+    }
+    this.observedEpoch = version.epoch;
+    this.snapshot = snapshot;
+    for (const [id, fence] of this.purged) {
+      if (
+        fence.cleaned &&
+        comparePaseoObservations(version, fence.version) >= 0 &&
+        !Object.hasOwn(workers, id)
       ) {
-        retirements.push(this.retire(id, generation, "Worker connection changed. Reconnecting."));
-        if (state.state === "connected") generation.host.abandonNativeProcesses();
+        this.purged.delete(id);
       }
     }
-    await Promise.all(retirements);
+    for (const [id, generation] of this.active) {
+      if (comparePaseoObservations(version, generation.version) <= 0) continue;
+      const state = workers[id];
+      if (!state) {
+        this.retire(id, generation, "Worker is no longer present.");
+      } else if (state.state === "released") {
+        this.retire(id, generation, "Worker is released. Wake it in AgentPlatform.");
+      } else {
+        const replaced = "podUid" in state && state.podUid !== generation.target.target.podUid;
+        if (state.revision !== generation.revision || replaced) {
+          this.retire(id, generation, "Worker connection changed. Reconnecting.");
+          if (replaced) generation.host.abandonNativeProcesses();
+        }
+      }
+    }
+    this.schedulePurgeDiscovery();
+  }
 
+  private schedulePurgeDiscovery(): void {
+    if (!this.purgeDiscovery) {
+      this.retryPurgeOnHeartbeat = false;
+      this.purgeDiscovery = this.discoverPurgedWorkers()
+        .catch((err: unknown) => {
+          this.retryPurgeOnHeartbeat = true;
+          if (!this.shutdown.signal.aborted)
+            this.logger.warn({ err }, "Could not discover purged Workers");
+        })
+        .finally(() => {
+          this.purgeDiscovery = undefined;
+        });
+    }
+  }
+
+  private async discoverPurgedWorkers(): Promise<void> {
+    const signal = this.shutdown.signal;
     const directory = join(this.home, "logical-hosts");
-    const known = this.workerSends.heldWorkerIds();
-    for (const id of this.active.keys()) known.add(id);
-    const entries = await readdir(directory, { withFileTypes: true }).catch(
-      (err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return [];
-        throw err;
-      },
-    );
-    for (const entry of entries) {
-      if (entry.isDirectory() && /^host-ctr-[a-f0-9]{12}$/.test(entry.name)) {
-        known.add(entry.name.slice("host-".length));
+    let inspected: PaseoWorkerSnapshot | undefined;
+    while (this.snapshot && this.snapshot !== inspected && !signal.aborted) {
+      const entries = await readdir(directory, { withFileTypes: true }).catch(
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return [];
+          throw err;
+        },
+      );
+      inspected = this.snapshot;
+      const known = this.workerSends.heldWorkerIds();
+      for (const id of this.latestAdmissions.keys()) known.add(id);
+      for (const entry of entries) {
+        if (entry.isDirectory() && /^host-ctr-[a-f0-9]{12}$/.test(entry.name)) {
+          known.add(entry.name.slice("host-".length));
+        }
+      }
+      const snapshotAtDiscovery = inspected;
+      const missing = [...known].filter(
+        (id) => !Object.hasOwn(snapshotAtDiscovery.workers, id) && !this.purging.has(id),
+      );
+      for (let i = 0; i < missing.length; i += 1024) {
+        const result = await this.client.purgedWorkers(new Set(missing.slice(i, i + 1024)), signal);
+        signal.throwIfAborted();
+        if (result.version.epoch < this.observedEpoch) continue;
+        this.observedEpoch = result.version.epoch;
+        for (const id of result.workerIds) {
+          const admission = this.latestAdmissions.get(id);
+          const snapshot = this.snapshot;
+          if (
+            (admission && comparePaseoObservations(result.version, admission) <= 0) ||
+            (snapshot &&
+              Object.hasOwn(snapshot.workers, id) &&
+              comparePaseoObservations(result.version, snapshot.version) <= 0)
+          ) {
+            continue;
+          }
+          this.purge(id, directory, result.version);
+        }
       }
     }
-    const missing = [...known].filter((id) => !Object.hasOwn(states, id));
-    for (let i = 0; i < missing.length; i += 1024) {
-      const purged = await this.client.purgedWorkers(new Set(missing.slice(i, i + 1024)), signal);
-      for (const id of purged) {
-        signal.throwIfAborted();
-        const generation = this.active.get(id);
-        if (generation) await this.retire(id, generation, "Worker was permanently deleted.");
-        await rm(join(directory, `host-${id}`), { recursive: true, force: true });
+  }
+
+  private purge(id: string, directory: string, version: PaseoObservationVersion): void {
+    if (this.purging.has(id)) return;
+    const fence = { version, cleaned: false };
+    this.purged.set(id, fence);
+    const clean = async () => {
+      const generation = this.active.get(id);
+      if (generation) await this.retire(id, generation, "Worker was permanently deleted.");
+      await rm(join(directory, `host-${id}`), { recursive: true, force: true });
+      this.workerSends.purgeHeld(new Set([id]));
+      this.latestAdmissions.delete(id);
+      fence.cleaned = true;
+      const snapshot = this.snapshot;
+      if (
+        snapshot &&
+        comparePaseoObservations(snapshot.version, fence.version) >= 0 &&
+        !Object.hasOwn(snapshot.workers, id)
+      ) {
+        this.purged.delete(id);
       }
-      this.workerSends.purgeHeld(purged);
+    };
+    const task = clean()
+      .catch((err: unknown) => {
+        this.retryPurgeOnHeartbeat = true;
+        this.logger.error({ id, err }, "Could not purge Worker Host");
+      })
+      .finally(() => {
+        this.purging.delete(id);
+      });
+    this.purging.set(id, task);
+  }
+
+  private assertCurrentAdmission(admission: PaseoAdmission): void {
+    const { workerId, version, revision, target } = admission;
+    const latest = this.latestAdmissions.get(workerId);
+    if (this.purged.has(workerId) || version.epoch < this.observedEpoch) {
+      throw new Error("Stale Worker admission");
+    }
+    if (latest && comparePaseoObservations(version, latest) < 0) {
+      const active = this.active.get(workerId);
+      if (
+        !active ||
+        active.closing ||
+        active.revision !== revision ||
+        !sameWorkerTarget(active.target, admission)
+      ) {
+        throw new Error("Stale Worker admission");
+      }
+    }
+    const snapshot = this.snapshot;
+    if (!snapshot || comparePaseoObservations(version, snapshot.version) > 0) return;
+    const state = snapshot.workers[workerId];
+    if (
+      !state ||
+      state.revision !== revision ||
+      state.state === "released" ||
+      state.state === "unknown" ||
+      ("podUid" in state && state.podUid !== target.podUid)
+    ) {
+      throw new Error("Stale Worker admission");
     }
   }
 
   async admit(authority: string, password: string, disconnected: AbortSignal) {
-    const sequence = ++this.admissionSequence;
     const signal = AbortSignal.any([this.shutdown.signal, disconnected]);
     const admission = await this.client.admit(authority, password, signal);
     const scope = admission.workerId;
+    signal.throwIfAborted();
+    this.assertCurrentAdmission(admission);
+    this.observedEpoch = admission.version.epoch;
+    const latest = this.latestAdmissions.get(scope);
+    if (!latest || comparePaseoObservations(admission.version, latest) > 0) {
+      this.latestAdmissions.set(scope, admission.version);
+    }
     for (;;) {
       signal.throwIfAborted();
+      this.assertCurrentAdmission(admission);
       const prior = this.active.get(scope);
       if (prior) {
-        const sameTarget = sameWorkerTarget(prior.target, admission);
-        if (sequence < prior.latestAdmission && (prior.closing || !sameTarget)) {
-          throw new Error("Stale Worker admission");
+        const sameTarget =
+          prior.revision === admission.revision && sameWorkerTarget(prior.target, admission);
+        if (!sameTarget || prior.closing) {
+          const closing = this.retire(scope, prior);
+          if (prior.target.target.podUid !== admission.target.podUid) {
+            prior.host.abandonNativeProcesses();
+          }
+          await closing;
+          continue;
         }
-        const latest = sequence >= prior.latestAdmission;
-        prior.latestAdmission = Math.max(prior.latestAdmission, sequence);
-        if (sameTarget && !prior.closing) {
+        if (comparePaseoObservations(admission.version, prior.version) >= 0) {
+          prior.version = admission.version;
           if (!prior.host.terminalAvailable && admission.terminalUrl !== undefined) {
             prior.host.terminalAvailable = true;
             prior.host.restoreCodexActivity();
           }
-          if (latest) {
-            prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
-            prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
-          }
-          return {
-            host: prior.host,
-            permissions: admission.permissions,
-            release: prior.host.retainSession(),
-          };
+          prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
+          prior.host.getWorkerRuntime()?.updateCustomOmpAgents(admission.customOmpAgents);
         }
-        const closing = this.retire(scope, prior);
-        if (prior.target.target.podUid !== admission.target.podUid) {
-          prior.host.abandonNativeProcesses();
-        }
-        await closing;
-        if (sequence < prior.latestAdmission) throw new Error("Stale Worker admission");
-        continue;
+        return {
+          host: prior.host,
+          permissions: admission.permissions,
+          release: prior.host.retainSession(),
+        };
       }
       // Keep the scope tied to the AP Worker ID, never to its Pod or the supplied authority.
       const generation: WorkerGeneration = {
-        latestAdmission: sequence,
+        version: admission.version,
+        revision: admission.revision,
         target: {
           workerId: scope,
           serverId: admission.serverId,
@@ -638,5 +774,7 @@ export class CentralWorkerHosts {
       ),
     );
     await this.stateWatch;
+    await this.purgeDiscovery;
+    await Promise.all(this.purging.values());
   }
 }

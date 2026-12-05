@@ -130,13 +130,14 @@ jobs:
               const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
               if (request.method !== "POST" || request.url !== "/internal/paseo/v1/remote-admit" ||
                   request.socket.getPeerCertificate().subjectaltname !== "URI:spiffe://agent-platform/paseo-admission/central" ||
-                  input.host !== host || input.password !== password) throw new Error();
+                  input.mode !== "online-v2" || input.host !== host || input.password !== password) throw new Error();
               response.writeHead(200, { "content-type": "application/json" });
               response.end(JSON.stringify({
+                version: { epoch: 1, sequence: 1 }, revision: 1,
                 workerId: "ctr-000000000001", serverId,
                 target: { url: "wss://worker.invalid:4601/v1/process", tlsServerName: "worker.invalid", podUid: "fake-pod" },
                 workerProviders: ["codex"],
-                permissions: ["daemon.read"], grant: randomUUID(), expiresAt: Date.now() + 60_000,
+                permissions: ["daemon.read"],
               }));
             } catch {
               response.writeHead(401, { "content-type": "application/json" }).end('{"code":"invalid_credentials"}');
@@ -177,8 +178,17 @@ jobs:
 
       - name: Push the tested image and report its digest
         run: |
-          docker push "$IMAGE"
-          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')
+          push_log=$(docker push "$IMAGE")
+          printf '%s\n' "$push_log"
+          digest=$(awk -v tag="${IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' <<< "$push_log")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'Central image `%s@%s` from commit `%s`\n' \
             "${IMAGE%:*}" "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s@%s\n' "${IMAGE%:*}" "$digest" > central-candidate.txt
+
+      - name: Deliver the tested Central image reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-candidate-${{ github.run_attempt }}
+          path: central-candidate.txt
+          if-no-files-found: error

@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +19,7 @@ import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-
 
 const run = promisify(execFile);
 const candidateImage = process.env.PASEO_TEST_WORKER_BRIDGE_IMAGE;
+const centralImage = process.env.PASEO_TEST_CENTRAL_IMAGE;
 const fixture = fileURLToPath(
   new URL("./test-utils/worker-bridge-codex-fixture.cjs", import.meta.url),
 );
@@ -24,6 +27,85 @@ const workspaceId = "wks_0000000000000001";
 
 async function docker(...args: string[]): Promise<string> {
   return (await run("docker", args, { timeout: 20_000 })).stdout.trim();
+}
+
+async function startCentral(image: string, name: string, root: string, cp: PaseoAdmissionFixture) {
+  // Host networking on the Linux runner lets Central reach the fixture and Worker ports on loopback.
+  const listener = createServer();
+  const listening = once(listener, "listening");
+  listener.listen(0, "127.0.0.1");
+  await listening;
+  const { port } = listener.address() as AddressInfo;
+  const closed = once(listener, "close");
+  listener.close();
+  await closed;
+
+  const admission = join(root, "central-admission");
+  const listenerTLS = join(admission, "listener");
+  await mkdir(listenerTLS, { recursive: true });
+  const listenerSource = join(root, "central-listener-source");
+  await cp.workerCertificate(listenerSource, "workerops");
+  await Promise.all([
+    ...["ca.crt", "tls.crt", "tls.key"].map((file) =>
+      copyFile(join(cp.config.tlsDirectory, file), join(admission, file)),
+    ),
+    copyFile(join(listenerSource, "server.pem"), join(listenerTLS, "tls.crt")),
+    copyFile(join(listenerSource, "server.key"), join(listenerTLS, "tls.key")),
+  ]);
+  // Only ephemeral keys are mounted. The private mkdtemp parent protects them on the host,
+  // and the image's non-root Paseo user must be able to read them inside the container.
+  await Promise.all([
+    chmod(join(admission, "tls.key"), 0o644),
+    chmod(join(listenerTLS, "tls.key"), 0o644),
+    chmod(join(cp.config.bridgeDirectory, "client.key"), 0o644),
+  ]);
+  const ca = await readFile(join(admission, "ca.crt"));
+  await docker(
+    "run",
+    "-d",
+    "--pull=never",
+    "--name",
+    name,
+    "--network=host",
+    "--mount",
+    `type=bind,source=${admission},target=/etc/paseo-admission,readonly`,
+    "--mount",
+    `type=bind,source=${cp.config.bridgeDirectory},target=/etc/paseo-central/bridge,readonly`,
+    "-e",
+    `PASEO_CP_URL=${cp.config.origin}`,
+    "-e",
+    `PASEO_LISTEN=127.0.0.1:${port}`,
+    "-e",
+    "PASEO_WORKEROPS_TLS_DIR=/etc/paseo-admission/listener",
+    "-e",
+    "PASEO_RELAY_ENABLED=false",
+    image,
+  );
+  await vi.waitFor(
+    async () => {
+      const health = await run(
+        "curl",
+        [
+          "--fail",
+          "--silent",
+          "--show-error",
+          "--max-time",
+          "1",
+          "--noproxy",
+          "*",
+          "--cacert",
+          join(admission, "ca.crt"),
+          "--resolve",
+          `workerops.test:${port}:127.0.0.1`,
+          `https://workerops.test:${port}/api/health`,
+        ],
+        { timeout: 2_000 },
+      );
+      expect(JSON.parse(health.stdout)).toMatchObject({ status: "ok" });
+    },
+    { timeout: 30_000, interval: 250 },
+  );
+  return { port, ca };
 }
 
 async function startWorker(
@@ -99,14 +181,15 @@ async function registerWorkspace(client: DaemonClient) {
   return project;
 }
 
-function connect(port: number, scope: string, password: string) {
+function connect(endpoint: { port: number; ca?: Buffer }, scope: string, password: string) {
   return new DaemonClient({
-    url: `ws://127.0.0.1:${port}/ws`,
+    url: `${endpoint.ca ? "wss" : "ws"}://127.0.0.1:${endpoint.port}/ws`,
     password,
     clientId: "same-client",
     reconnect: { enabled: false },
     webSocketFactory: (url, options) =>
       new WebSocket(url, options?.protocols, {
+        ...(endpoint.ca ? { ca: endpoint.ca, servername: "workerops.test" } : {}),
         headers: { ...options?.headers, Host: `${scope}.test` },
       }) as unknown as WebSocketLike,
   });
@@ -138,12 +221,16 @@ test.runIf(candidateImage)(
       await Promise.all([mkdir(volumeA), mkdir(volumeB)]);
       // The bridge runs as a different uid from the test on native Linux and WSL.
       await Promise.all([chmod(volumeA, 0o777), chmod(volumeB, 0o777)]);
-      daemon = await createTestPaseoDaemon({
-        paseoAdmission: cp.config,
-        paseoHomeRoot: root,
-        staticDir: root,
-        cleanup: false,
-      });
+      const centralName = `paseo-central-binding-${randomUUID()}`;
+      if (centralImage) names.add(centralName);
+      const central = centralImage
+        ? await startCentral(centralImage, centralName, root, cp)
+        : (daemon = await createTestPaseoDaemon({
+            paseoAdmission: cp.config,
+            paseoHomeRoot: root,
+            staticDir: root,
+            cleanup: false,
+          }));
       const a1 = start("a1", volumeA);
       const b1 = start("b1", volumeB);
       const [targetA, targetB] = await Promise.all([a1, b1]);
@@ -164,8 +251,8 @@ test.runIf(candidateImage)(
         workerProviders: ["codex"],
         target: targetB,
       });
-      let a = connect(daemon.port, "a", passwords.A_PASSWORD);
-      const b = connect(daemon.port, "b", passwords.B_PASSWORD);
+      let a = connect(central, "a", passwords.A_PASSWORD);
+      const b = connect(central, "b", passwords.B_PASSWORD);
       clients.push(a, b);
       await Promise.all([a.connect(), b.connect()]);
       const aInfo = a.getLastServerInfoMessage();
@@ -191,6 +278,37 @@ test.runIf(candidateImage)(
       await b.waitForFinish(savedB.id, 5000);
       const savedHandle = (await b.fetchAgent({ agentId: savedB.id }))?.agent.persistence;
       if (!savedHandle) throw new Error("Fixture did not publish a native session handle");
+      const markerWorker = {
+        workerId: "ctr-00000000000c",
+        serverId: "srv_00000000000c",
+        password: randomUUID(),
+        workerProviders: ["codex"] as const,
+        target: targetA,
+      };
+      cp.workers.set("c.test", markerWorker);
+      const marker = connect(central, "c", markerWorker.password);
+      clients.push(marker);
+      await marker.connect();
+      await registerWorkspace(marker);
+
+      await b.sendMessage(savedB.id, "hold");
+      await vi.waitFor(async () =>
+        expect(await nativeLog(volumeB, "requests")).toBe("b1 persisted-token\nb1 hold\n"),
+      );
+      const workerB = cp.workers.get("b.test")!;
+      // CP reports :4600 disconnected for a known Pod while its :4601 process is alive.
+      cp.workers.set("b.test", { ...workerB, reachability: "unreachable" });
+      cp.workers.set("c.test", { ...markerWorker, released: true, revision: 2 });
+      cp.publishWorkerStates();
+      // C's retirement proves Central processed the same snapshot that reported B unreachable.
+      await vi.waitFor(() => expect(marker.isConnected).toBe(false), { timeout: 8_000 });
+      expect(b.isConnected).toBe(true);
+      const finished = b.waitForFinish(savedB.id, 5000);
+      await writeFile(join(volumeB, "release"), "");
+      expect(await finished).toMatchObject({ status: "idle" });
+      expect(JSON.stringify(await b.fetchAgentTimeline(savedB.id))).toContain("b1: hold");
+      await rm(join(volumeB, "release"));
+
       const binary = new Uint8Array([0, 255, 195, 40, 128, 1]);
       await writeFile(join(volumeA, "witness.bin"), binary);
       expect(await a.readFile("/workspace", "witness.bin")).toMatchObject({
@@ -204,7 +322,7 @@ test.runIf(candidateImage)(
       await Promise.all([a.sendMessage(agentA.id, "hold"), b.sendMessage(inFlightB.id, "hold")]);
       await vi.waitFor(async () => {
         expect(await nativeLog(volumeA, "requests")).toBe("a1 hold\n");
-        expect(await nativeLog(volumeB, "requests")).toContain("b1 hold\n");
+        expect(await nativeLog(volumeB, "requests")).toBe("b1 persisted-token\nb1 hold\nb1 hold\n");
       });
       await expect(
         a.sendAgentMessage(agentA.id, "too large", {
@@ -235,7 +353,7 @@ test.runIf(candidateImage)(
         },
         { timeout: 5_000 },
       );
-      const reconnectedA = connect(daemon.port, "a", passwords.A_PASSWORD);
+      const reconnectedA = connect(central, "a", passwords.A_PASSWORD);
       clients.push(reconnectedA);
       await reconnectedA.connect();
       a = reconnectedA;
@@ -244,21 +362,26 @@ test.runIf(candidateImage)(
       ).toMatchObject({ deliveryStatus: "queued" });
       const beforeRollover = await nativeLog(volumeB, "starts");
       const newTarget = await start("b2", volumeB);
-      const workerB = cp.workers.get("b.test")!;
-      cp.workers.set("b.test", { ...workerB, target: { ...newTarget, podUid: targetB.podUid } });
-      const wrongUid = connect(daemon.port, "b", passwords.B_PASSWORD);
+      cp.workers.set("b.test", { ...workerB, target: newTarget, revision: 2 });
+      cp.publishWorkerStates();
+      await vi.waitFor(() => expect(b.isConnected).toBe(false));
+
+      cp.workers.set("c.test", {
+        ...markerWorker,
+        target: { ...newTarget, podUid: targetB.podUid },
+        revision: 3,
+      });
+      const wrongUid = connect(central, "c", markerWorker.password);
       clients.push(wrongUid);
       await wrongUid.connect();
-      await vi.waitFor(() => expect(b.isConnected).toBe(false));
       await expect(create(wrongUid)).rejects.toThrow(/TLS or WebSocket opening failed/);
       await expect(wrongUid.readFile("/workspace", "requests")).rejects.toThrow();
       expect(await nativeLog(volumeB, "starts")).toBe(beforeRollover);
 
-      cp.workers.set("b.test", { ...workerB, target: newTarget });
-      const replacement = connect(daemon.port, "b", passwords.B_PASSWORD);
+      await wrongUid.close();
+      const replacement = connect(central, "b", passwords.B_PASSWORD);
       clients.push(replacement);
       await replacement.connect();
-      await vi.waitFor(() => expect(wrongUid.isConnected).toBe(false));
       const history = await replacement.fetchAgentTimeline(savedB.id);
       expect(JSON.stringify(history)).toContain("b1: persisted-token");
       const resumed = await replacement.resumeAgent(savedHandle);
@@ -270,7 +393,9 @@ test.runIf(candidateImage)(
       expect(JSON.stringify(await replacement.fetchAgentTimeline(resumed.id))).toContain(
         "b2: b1: persisted-token",
       );
-      expect(await nativeLog(volumeB, "requests")).toBe("b1 persisted-token\nb1 hold\nb2 recall\n");
+      expect(await nativeLog(volumeB, "requests")).toBe(
+        "b1 persisted-token\nb1 hold\nb1 hold\nb2 recall\n",
+      );
       expect(
         await replacement.refreshProvidersSnapshot({ cwd: "/workspace", providers: ["codex"] }),
       ).toMatchObject({ acknowledged: true });
@@ -389,7 +514,7 @@ test.runIf(candidateImage)(
         interval: 1000,
       });
 
-      a = connect(daemon.port, "a", passwords.A_PASSWORD);
+      a = connect(central, "a", passwords.A_PASSWORD);
       clients.push(a);
       await a.connect();
       expect(await a.archiveWorkspace(workspaceId)).toMatchObject({ error: null });
@@ -426,5 +551,5 @@ test.runIf(candidateImage)(
       await rm(root, { recursive: true, force: true });
     }
   },
-  165_000,
+  centralImage ? 240_000 : 165_000,
 );

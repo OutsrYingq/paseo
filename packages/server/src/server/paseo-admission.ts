@@ -13,19 +13,33 @@ import type { WorkerBridgeTarget } from "./logical-host-config.js";
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const WorkerId = z.string().regex(/^ctr-[a-f0-9]{12}$/);
-const PurgedWorkersResponse = z.object({ workerIds: z.array(WorkerId).max(1024) }).strict();
-const WorkerStates = z.record(
-  WorkerId,
-  z.discriminatedUnion("state", [
-    z.object({ state: z.literal("released") }).strict(),
-    z.object({ state: z.literal("unknown") }).strict(),
-    z.object({ state: z.literal("connected"), podUid: z.string().regex(/^[a-z0-9-]+$/) }).strict(),
-    z
-      .object({ state: z.literal("unreachable"), podUid: z.string().regex(/^[a-z0-9-]+$/) })
-      .strict(),
-  ]),
-);
-export type PaseoWorkerStates = z.infer<typeof WorkerStates>;
+const Revision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const ObservationVersion = z.object({ epoch: Revision, sequence: Revision }).strict();
+export type PaseoObservationVersion = z.infer<typeof ObservationVersion>;
+const PurgedWorkersResponse = z
+  .object({
+    version: ObservationVersion,
+    workerIds: z.array(WorkerId).max(1024),
+  })
+  .strict();
+const PodUid = z.string().regex(/^[a-z0-9-]+$/);
+const WorkerState = z.discriminatedUnion("state", [
+  z.object({ revision: Revision, state: z.literal("released") }).strict(),
+  z.object({ revision: Revision, state: z.literal("unknown") }).strict(),
+  z.object({ revision: Revision, state: z.literal("connected"), podUid: PodUid }).strict(),
+  z.object({ revision: Revision, state: z.literal("unreachable"), podUid: PodUid }).strict(),
+]);
+const WorkerSnapshot = z
+  .object({
+    version: ObservationVersion,
+    workers: z.record(WorkerId, WorkerState),
+  })
+  .strict();
+export type PaseoWorkerSnapshot = z.infer<typeof WorkerSnapshot>;
+
+export function comparePaseoObservations(a: PaseoObservationVersion, b: PaseoObservationVersion) {
+  return a.epoch - b.epoch || a.sequence - b.sequence;
+}
 const WorkerProvider = z.enum(["ap-omp", "codex", "omp"]);
 const WorkerProviders = z
   .array(WorkerProvider)
@@ -47,6 +61,8 @@ const CustomOmpDefinitionSchema = z.object({
 export type CustomOmpDefinition = z.infer<typeof CustomOmpDefinitionSchema>;
 
 const Admission = z.object({
+  version: ObservationVersion,
+  revision: Revision,
   workerId: WorkerId,
   serverId: z.string().regex(/^srv_[A-Za-z0-9_-]{12}$/),
   target: z.object({
@@ -123,7 +139,7 @@ export class PaseoAdmissionClient {
     }
     const { status, output } = await this.post(
       "/internal/paseo/v1/remote-admit",
-      { mode: "online", host, password },
+      { mode: "online-v2", host, password },
       parent,
     );
     if (status !== 200) {
@@ -140,7 +156,7 @@ export class PaseoAdmissionClient {
     return result.data;
   }
 
-  async purgedWorkers(workerIds: ReadonlySet<string>, signal: AbortSignal): Promise<Set<string>> {
+  async purgedWorkers(workerIds: ReadonlySet<string>, signal: AbortSignal) {
     const { status, output } = await this.post(
       "/internal/paseo/v1/purged-workers",
       { workerIds: [...workerIds] },
@@ -154,10 +170,10 @@ export class PaseoAdmissionClient {
     ) {
       throw new AdmissionError("invalid_response");
     }
-    return new Set(result.data.workerIds);
+    return result.data;
   }
 
-  async *watchWorkerStates(signal: AbortSignal): AsyncGenerator<PaseoWorkerStates> {
+  async *watchWorkerStates(signal: AbortSignal): AsyncGenerator<PaseoWorkerSnapshot | null> {
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const options: RequestOptions & Pick<ConnectionOptions, "secureContext"> = {
         agent: false,
@@ -190,7 +206,7 @@ export class PaseoAdmissionClient {
           if (end > 1024 * 1024) throw new AdmissionError("invalid_response");
           const value: unknown = JSON.parse(pending.slice(0, end));
           pending = pending.slice(end + 1);
-          if (value !== null) yield WorkerStates.parse(value);
+          yield value === null ? null : WorkerSnapshot.parse(value);
         }
         if (pending.length > 1024 * 1024) throw new AdmissionError("invalid_response");
       }

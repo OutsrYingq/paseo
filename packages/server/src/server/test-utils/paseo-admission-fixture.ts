@@ -25,6 +25,8 @@ type Worker = Pick<
 > & {
   password: string;
   released?: boolean;
+  revision?: number;
+  reachability?: "connected" | "unreachable" | "unknown";
 };
 
 export interface PaseoAdmissionFixture {
@@ -104,6 +106,8 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
   ]);
   const workers = new Map<string, Worker>();
   let admitCount = 0;
+  let sequence = 0;
+  const version = () => ({ epoch: 1, sequence: ++sequence });
   const permissions: PaseoAdmission["permissions"] = [
     "daemon.read",
     "daemon.manage",
@@ -128,16 +132,21 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
   });
   const stateStreams = new Set<ServerResponse>();
   const workerStatesLine = () =>
-    JSON.stringify(
-      Object.fromEntries(
-        [...workers.values()].map((worker) => [
-          worker.workerId,
-          worker.released
-            ? { state: "released" }
-            : { state: "connected", podUid: worker.target.podUid },
-        ]),
+    JSON.stringify({
+      version: version(),
+      workers: Object.fromEntries(
+        [...workers.values()].map((worker) => {
+          const revision = worker.revision ?? 1;
+          const state = worker.released ? "released" : (worker.reachability ?? "connected");
+          return [
+            worker.workerId,
+            state === "released" || state === "unknown"
+              ? { state, revision }
+              : { state, revision, podUid: worker.target.podUid },
+          ];
+        }),
       ),
-    ) + "\n";
+    }) + "\n";
   server.on("request", (request, response) => {
     const reply = (status: number, value: object) => {
       response.writeHead(status, { "content-type": "application/json" });
@@ -169,11 +178,14 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (request.url === "/internal/paseo/v1/purged-workers") {
         const present = new Set([...workers.values()].map((worker) => worker.workerId));
-        reply(200, { workerIds: input.workerIds.filter((id: string) => !present.has(id)) });
+        reply(200, {
+          version: version(),
+          workerIds: input.workerIds.filter((id: string) => !present.has(id)),
+        });
         return;
       }
       admitCount++;
-      if (input.mode !== "online") {
+      if (input.mode !== "online-v2") {
         reply(400, { code: "incompatible_admission_protocol" });
         return;
       }
@@ -188,6 +200,8 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       }
       const { workerId, serverId, target, workerProviders, customOmpAgents, terminalUrl } = worker;
       reply(200, {
+        version: version(),
+        revision: worker.revision ?? 1,
         workerId,
         serverId,
         target,
@@ -212,7 +226,8 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     },
     workers,
     publishWorkerStates() {
-      for (const response of stateStreams) response.write(workerStatesLine());
+      const line = workerStatesLine();
+      for (const response of stateStreams) response.write(line);
     },
     disconnectWorkerStateStreams() {
       for (const response of stateStreams) response.destroy();

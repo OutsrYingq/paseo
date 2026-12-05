@@ -527,4 +527,6 @@ On the Worker Host in Desktop, enable **Browser tools** under **Settings → Hos
 
 Only the Desktop connection that starts the turn receives browser commands for that workspace. Browser tools can use the signed-in state of those tabs. Disabling the Host setting prevents subsequent commands. The Worker tool catalog supports existing tabs, and browser networking follows the local Desktop.
 
+**Release qualification:** The unmodified Windows Desktop installer has reported `No browser automation host is connected.` on a Worker Host. Source-level Desktop tests do not establish compatibility with that installer. Before claiming support, record the installer version and paired Central/Worker digests, then use that installer to open a local browser tab, list it and read a snapshot from a turn started on the same connection.
+
 Worker browser registrations are bound to the connection. Multiple connections from the same Desktop instance can register independently. When the turn's connection has no browser handler, tools return `browser_no_host`.
