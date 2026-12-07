@@ -76,3 +76,22 @@ test("a send that fails before beforeDispatch can be retried with the same messa
   await requests.send(input);
   expect(sends).toBe(1);
 });
+
+test("an AP message retry keeps the original Run after Central restarts", async () => {
+  const { requests, directory } = await fixture();
+  let active = "run-1";
+  const input = {
+    agentId: "agent",
+    messageId: "follow-up",
+    operation: "send" as const,
+    text: "literal @file",
+    capture: async () => active,
+  };
+  expect(await requests.bindConversationRun(input)).toBe("run-1");
+  active = "run-2";
+  const reopened = new MessageReceipts(directory);
+  expect(await reopened.bindConversationRun(input)).toBe("run-1");
+  await expect(reopened.bindConversationRun({ ...input, text: "changed" })).rejects.toThrow(
+    "agent_request_key_conflict",
+  );
+});

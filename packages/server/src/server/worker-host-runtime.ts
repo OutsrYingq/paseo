@@ -1,5 +1,12 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
+import { ApConversationProvider } from "./agent/ap-conversation-provider.js";
+import { ApConversationDirectory } from "./ap-conversation-directory.js";
+import {
+  AP_CONVERSATION_PROVIDER,
+  ApConversations,
+  type ApConversationTransport,
+} from "./ap-conversations.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
@@ -24,9 +31,15 @@ export function createWorkerHostRuntime(
   target: WorkerBridgeTarget,
   installedProviders: PaseoAdmission["workerProviders"],
   logger: Logger,
+  conversationTransport?: ApConversationTransport,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
   const browserGrants = new WorkerBrowserGrants(host);
+  const conversations = conversationTransport && new ApConversations(conversationTransport);
+  const conversationProvider =
+    conversations && new ApConversationProvider(conversations, host.signal, logger);
+  const conversationDirectory =
+    conversations && new ApConversationDirectory(conversations, host, logger);
   const requireAuthority = () => {
     host.signal.throwIfAborted();
     const authority = workerAdmission.getStore();
@@ -44,7 +57,11 @@ export function createWorkerHostRuntime(
     logger,
     workerProvidersOnly: true,
     providerOverrides: host.configStore.get().providers,
+    extraProviderDefinitions: conversationProvider && {
+      [AP_CONVERSATION_PROVIDER]: conversationProvider.definition(),
+    },
     extraClients: {
+      ...(conversationProvider && { [AP_CONVERSATION_PROVIDER]: conversationProvider }),
       ...(installedProviders.includes("codex") && {
         codex: new CodexAppServerAgentClient(logger, undefined, {
           workerBridge: { launch, startupKey: `worker:${host.home}` },
@@ -110,6 +127,8 @@ export function createWorkerHostRuntime(
     agentManager,
     browserGrants,
     agentMessages,
+    conversationDirectory,
+    conversationProvider,
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,

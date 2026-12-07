@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- AgentPlatform Worker Hosts with conversation support expose AP definitions as Profiles, register API conversations in a background workspace, and let Desktop read and continue them with its standard chat controls.
+
 ## 0.18.2 - 2026-11-30
 
 - **Redesigned model picker:** Pick models from a two-pane desktop view with cross-provider search, an in-place phone drawer with a thinking slider, and per-provider model lists in settings. ([#11186](https://github.com/getpaseo/paseo/pull/11186), [#11280](https://github.com/getpaseo/paseo/pull/11280), [#11295](https://github.com/getpaseo/paseo/pull/11295), [#11371](https://github.com/getpaseo/paseo/pull/11371), [#11313](https://github.com/getpaseo/paseo/pull/11313))

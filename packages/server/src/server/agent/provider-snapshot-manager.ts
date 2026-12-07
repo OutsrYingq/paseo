@@ -135,6 +135,7 @@ export interface ProviderSnapshotManagerOptions {
   managedProcesses?: ManagedProcessRegistry;
   isDev?: boolean;
   extraClients?: Partial<Record<AgentProvider, AgentClient>>;
+  extraProviderDefinitions?: Record<AgentProvider, ProviderDefinition>;
   /** Worker runtimes define the complete provider set and use POSIX checkout paths. */
   workerProvidersOnly?: boolean;
   refreshTimeoutMs?: number;
@@ -296,6 +297,7 @@ export class ProviderSnapshotManager {
   private readonly openCodeBridge?: OpenCodeBridge;
   private readonly isDev: boolean;
   private readonly extraClients: Partial<Record<AgentProvider, AgentClient>>;
+  private readonly extraProviderDefinitions?: Record<AgentProvider, ProviderDefinition>;
   private runtimeSettings: AgentProviderRuntimeSettingsMap | undefined;
   private providerOverrides: Record<string, ProviderOverride> | undefined;
   private baseProviderOverrides: Record<string, ProviderOverride> | undefined;
@@ -327,6 +329,7 @@ export class ProviderSnapshotManager {
     this.openCodeBridge = options.openCodeBridge;
     this.isDev = options.isDev === true;
     this.extraClients = options.extraClients ?? {};
+    this.extraProviderDefinitions = options.extraProviderDefinitions;
     this.workerProvidersOnly = options.workerProvidersOnly === true;
     this.runtimeSettings = options.runtimeSettings;
     this.providerOverrides = options.providerOverrides;
@@ -989,6 +992,7 @@ export class ProviderSnapshotManager {
         if (!Object.hasOwn(this.extraClients, provider)) delete registry[provider];
       }
     }
+    Object.assign(registry, this.extraProviderDefinitions);
     for (const [provider, client] of Object.entries(this.extraClients) as Array<
       [AgentProvider, AgentClient]
     >) {

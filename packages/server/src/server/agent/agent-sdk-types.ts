@@ -437,6 +437,11 @@ export type AgentTimelineItem =
 
 export type AgentStreamEvent =
   | { type: "thread_started"; sessionId: string; provider: AgentProvider }
+  | {
+      type: "provider_history_replaced";
+      provider: AgentProvider;
+      rows: Array<{ item: AgentTimelineItem; turnId: string }>;
+    }
   | { type: "turn_started"; provider: AgentProvider; turnId?: string }
   | {
       type: "turn_completed";
