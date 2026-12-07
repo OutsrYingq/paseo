@@ -9,6 +9,8 @@ import {
   type ApTerminalManager,
 } from "../terminal/ap-terminal-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import type { ApConversationTransport } from "./ap-conversations.js";
+import { AP_CONVERSATION_PROVIDER } from "./ap-conversations.js";
 import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
@@ -149,6 +151,8 @@ export class LogicalHost {
       providers: PaseoAdmission["workerProviders"];
       terminalUrl?: string;
       workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
+      conversations?: ApConversationTransport;
+      conversationsAvailable?: boolean;
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -218,6 +222,8 @@ export class LogicalHost {
         worker.target,
         worker.providers,
         this.logger,
+        worker.conversations,
+        worker.conversationsAvailable,
       );
       this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
@@ -363,7 +369,9 @@ export class LogicalHost {
       throw new Error("Unsupported daemon configuration for this logical Host");
     }
     const supportedPatch: MutableDaemonConfigPatch = {
-      agentProfiles,
+      agentProfiles: agentProfiles?.filter(
+        (profile) => profile.provider !== AP_CONVERSATION_PROVIDER,
+      ),
       removeProviders,
       mcp,
       browserTools,
@@ -427,6 +435,10 @@ export class LogicalHost {
     };
   }
 
+  publishAgentRecord(record: StoredAgentRecord): void {
+    for (const listener of this.agentListeners) listener(record);
+  }
+
   async updateAgent(
     id: string,
     name?: string,
@@ -446,7 +458,7 @@ export class LogicalHost {
       ).toISOString(),
     }));
     if (!record) return { accepted: false, error: "Agent not found" };
-    for (const listener of this.agentListeners) listener(record);
+    this.publishAgentRecord(record);
     return { accepted: true, error: null };
   }
 }
@@ -479,7 +491,7 @@ export class CentralWorkerHosts {
   constructor(
     private readonly client: Pick<
       PaseoAdmissionClient,
-      "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates"
+      "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates" | "requestAgentConversations"
     >,
     private readonly home: string,
     private readonly logger: Logger,
@@ -494,10 +506,13 @@ export class CentralWorkerHosts {
     let backoff = 1_000;
     while (!signal.aborted) {
       try {
+        let reconnected = true;
         for await (const snapshot of this.client.watchWorkerStates(signal)) {
           signal.throwIfAborted();
-          if (snapshot) this.applyWorkerSnapshot(snapshot);
-          else if (this.retryPurgeOnHeartbeat) this.schedulePurgeDiscovery();
+          if (snapshot) {
+            this.applyWorkerSnapshot(snapshot, reconnected);
+            reconnected = false;
+          } else if (this.retryPurgeOnHeartbeat) this.schedulePurgeDiscovery();
           backoff = 1_000;
         }
       } catch (err) {
@@ -509,7 +524,7 @@ export class CentralWorkerHosts {
     }
   }
 
-  private applyWorkerSnapshot(snapshot: PaseoWorkerSnapshot): void {
+  private applyWorkerSnapshot(snapshot: PaseoWorkerSnapshot, reconnected: boolean): void {
     const { version, workers } = snapshot;
     if (
       version.epoch < this.observedEpoch ||
@@ -540,10 +555,28 @@ export class CentralWorkerHosts {
         if (state.revision !== generation.revision || replaced) {
           this.retire(id, generation, "Worker connection changed. Reconnecting.");
           if (replaced) generation.host.abandonNativeProcesses();
+        } else {
+          this.invalidateConversationList(generation, state, reconnected);
         }
       }
     }
     this.schedulePurgeDiscovery();
+  }
+
+  private invalidateConversationList(
+    generation: WorkerGeneration,
+    state: PaseoWorkerSnapshot["workers"][string],
+    reconnected: boolean,
+  ): void {
+    if (
+      state.state === "connected" &&
+      (reconnected || state.agentConversationsRevision !== undefined)
+    )
+      generation.host
+        .getWorkerRuntime()
+        ?.conversationDirectory?.reconcile(
+          reconnected ? undefined : state.agentConversationsRevision,
+        );
   }
 
   private schedulePurgeDiscovery(): void {
@@ -701,7 +734,11 @@ export class CentralWorkerHosts {
             prior.host.restoreCodexActivity();
           }
           prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
+          prior.host
+            .getWorkerRuntime()
+            ?.setConversationsAvailable(admission.agentConversationsVersion === "1");
         }
+        prior.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
         return {
           host: prior.host,
           permissions: admission.permissions,
@@ -727,12 +764,18 @@ export class CentralWorkerHosts {
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
             workerSkillsVersion: admission.workerSkillsVersion,
+            conversations: admission.workerProviders.includes("omp")
+              ? (suffix, operationSignal, payload) =>
+                  this.client.requestAgentConversations(admission, suffix, operationSignal, payload)
+              : undefined,
+            conversationsAvailable: admission.agentConversationsVersion === "1",
           },
           () => this.retire(scope, generation),
           this.workerSends,
         ),
       };
       this.active.set(scope, generation);
+      generation.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
       return {
         host: generation.host,
         permissions: admission.permissions,

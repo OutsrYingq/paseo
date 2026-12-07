@@ -56,6 +56,7 @@ const sessionMock = vi.hoisted(() => {
     cleanup = vi.fn(async () => {
       await this.delivery.close();
     });
+    recordDeliveredAgentState = vi.fn();
     handleMessage = vi.fn(async () => {});
     handleBinaryFrame = vi.fn((_frame: unknown) => {});
     supports = vi.fn((capability: string) => this.args.clientCapabilities?.[capability] === true);

@@ -2,9 +2,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { CentralWorkerHosts } from "./logical-hosts.js";
 import type { PaseoAdmission, PaseoWorkerSnapshot } from "./paseo-admission.js";
+import { AdmissionError } from "./paseo-admission.js";
 
 const a = "ctr-00000000000a";
 const b = "ctr-00000000000b";
@@ -32,13 +33,20 @@ function admission(
   };
 }
 
-function controlPlane() {
+function controlPlane(
+  requestAgentConversations: ConstructorParameters<
+    typeof CentralWorkerHosts
+  >[0]["requestAgentConversations"] = async () => {
+    throw new Error("Unexpected AP conversation request");
+  },
+) {
   let next = Promise.withResolvers<PaseoWorkerSnapshot | null | undefined>();
   let stateApplied = Promise.withResolvers<void>();
   const admissions = new Map<string, Promise<PaseoAdmission>>();
   const purgeChecked = Promise.withResolvers<void>();
   return {
     client: {
+      requestAgentConversations,
       admit(authority: string) {
         const pending = admissions.get(authority);
         if (!pending) throw new Error(`Unexpected admission for ${authority}`);
@@ -241,5 +249,74 @@ test("a blocked Worker drain cannot stop another Worker's revocation or purge", 
     gate.resolve();
     await hosts.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("conversation capability can recover on the same Host and a lone discovery notification retries", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-worker-conversation-host-"));
+  const conversation = { conversationId: "c", definitionId: "profile" };
+  let lists = 0;
+  let revisionPublished = false;
+  let failures = 0;
+  const cp = controlPlane(async (_target, suffix) => {
+    if (suffix === "/definitions") return { status: 200, output: { definitions: [] } };
+    expect(suffix).toBe("");
+    lists++;
+    if (!revisionPublished) return { status: 200, output: { conversations: [] } };
+    if (failures++ === 0) throw new AdmissionError("temporarily_unavailable");
+    if (failures === 2) return { status: 503, output: {} };
+    return { status: 200, output: { conversations: [conversation] } };
+  });
+  const hosts = new CentralWorkerHosts(cp.client, home, pino({ level: "silent" }));
+  const signal = new AbortController().signal;
+  const open = (sequence: number, version?: "1", podUid = a) => {
+    cp.admissions.set(
+      a,
+      Promise.resolve({
+        ...admission(a, sequence, podUid),
+        workerProviders: ["codex", "omp"],
+        agentConversationsVersion: version,
+      }),
+    );
+    return hosts.admit(a, "password", signal);
+  };
+  try {
+    const { host } = await open(1);
+    const { terminals } = host;
+    const registered = () =>
+      host.getWorkerRuntime()!.providerSnapshotManager.hasProvider("ap-custom");
+    expect(registered()).toBe(false);
+    expect((await open(2, "1")).host).toBe(host);
+    expect(registered()).toBe(true);
+    expect((await open(3)).host).toBe(host);
+    expect(registered()).toBe(false);
+    expect((await open(4, "1")).host).toBe(host);
+    expect(registered()).toBe(true);
+    expect(host.terminals).toBe(terminals);
+    expect(host.signal.aborted).toBe(false);
+
+    const firstObserved = Promise.withResolvers<void>();
+    const changes: string[] = [];
+    host.onAgentChange((record) => {
+      changes.push(record.persistence!.sessionId!);
+      firstObserved.resolve();
+    });
+    // Wait until admission discovery has drained before delivering the sole revision.
+    await vi.waitFor(() => expect(lists).toBeGreaterThan(0));
+    const previousLists = lists;
+    revisionPublished = true;
+    await cp.publish(5, { [a]: { ...connected(a), agentConversationsRevision: 1 } });
+    await firstObserved.promise;
+    expect(lists - previousLists).toBe(3);
+    expect(changes).toEqual(["c"]);
+    expect((await host.agents.listAll()).map((record) => record.persistence?.sessionId)).toEqual([
+      "c",
+    ]);
+
+    expect((await open(6, "1", "replacement")).host).not.toBe(host);
+    expect(host.signal.aborted).toBe(true);
+  } finally {
+    await hosts.close();
+    await rm(home, { recursive: true, force: true });
   }
 });

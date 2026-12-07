@@ -219,6 +219,7 @@ function connectClient(
     session: {
       ...createSessionWithActivity(activity, options.subscribed ?? true),
       delivery,
+      recordDeliveredAgentState: vi.fn(),
       wantsSourceNotification: () => true,
     },
     clientId: "client-test",

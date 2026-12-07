@@ -50,7 +50,7 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
-import { WorkerAuthority, workerAdmission } from "./paseo-admission.js";
+import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
@@ -2823,6 +2823,165 @@ test("an admitted stock Desktop can register browser hosting on a Worker", async
     await Promise.all([ordinary.cleanup(), worker.cleanup()]);
     await logicalHost.getWorkerRuntime()?.close();
     logicalHost.stopAccepting();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AP controls bind to the sending socket's delivered Run, and timeline observation recovers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "paseo-ap-session-"));
+  let activeRunId: string | undefined = "r1";
+  let snapshotAttempts = 0;
+  let cursor = 0;
+  let observedRunId: string | undefined = activeRunId;
+  const liveObservation = Promise.withResolvers<AbortSignal>();
+  const writes: string[] = [];
+  const host = new LogicalHost(
+    { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+    root,
+    pino({ level: "silent" }),
+    {
+      providers: ["omp"],
+      target: {
+        url: "wss://worker.test/v1/process",
+        podUid: "test-pod",
+        tlsServerName: "worker.test",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+      conversationsAvailable: true,
+      conversations: async (suffix, signal, payload) => {
+        if (payload) {
+          writes.push(suffix);
+          if (suffix === "/c/runs" && !activeRunId) {
+            return { status: 202, output: { conversationId: "c", runId: "r3" } };
+          }
+          return { status: 409, output: {} };
+        }
+        if (suffix === "/c") {
+          if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
+          return {
+            status: 200,
+            output: {
+              conversationId: "c",
+              definitionId: "profile",
+              activeRunId,
+              runs: [],
+              cursor,
+              snapshotCursor: cursor,
+              events: [],
+            },
+          };
+        }
+        expect(suffix).toMatch(/^\/c\/events\?/);
+        liveObservation.resolve(signal);
+        const events =
+          observedRunId && !activeRunId
+            ? [
+                {
+                  seq: ++cursor,
+                  runId: observedRunId,
+                  type: "run",
+                  id: observedRunId,
+                  status: "failed",
+                },
+              ]
+            : [];
+        observedRunId = activeRunId;
+        return { status: 200, output: { cursor, events } };
+      },
+    },
+  );
+  const runtime = host.getWorkerRuntime()!;
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    logicalHost: host,
+    agentManager: runtime.agentManager,
+    agentStorage: host.agents,
+    providerSnapshotManager: runtime.providerSnapshotManager,
+    sendToSource: (source, message) => {
+      messages.push(message);
+      session.recordDeliveredAgentState(source, message);
+    },
+  });
+  const source = {};
+  const other = {};
+  for (const socket of [source, other])
+    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.19.2");
+  const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+  const request = (message: SessionInboundMessage, socket = source) =>
+    workerAdmission.run(authority, () => session.handleMessage(message, socket));
+  try {
+    const { id: agentId } = await runtime.conversationDirectory!.register({
+      conversationId: "c",
+      definitionId: "profile",
+    });
+    await request({
+      type: "agent.timeline.set_subscription.request",
+      agentIds: [agentId],
+      requestId: "attach",
+    });
+    const observationSignal = await liveObservation.promise;
+    expect(snapshotAttempts).toBe(2);
+    const attached = messages.find(
+      (message) => message.type === "agent.timeline.set_subscription.response",
+    );
+    await request({
+      type: "subscription.release.request",
+      subscriptionId: attached!.payload.subscriptionId!,
+      requestId: "close",
+    });
+    expect(observationSignal.aborted).toBe(true);
+    const fetch = () =>
+      request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch" });
+    await fetch();
+    const send = (id: string, behavior: "steer" | "interrupt" | "queue", socket = source) =>
+      request(
+        {
+          type: "send_agent_message_request",
+          agentId,
+          requestId: id,
+          messageId: id,
+          text: "preserve my input",
+          activeTurnBehavior: behavior,
+        },
+        socket,
+      );
+    await send("unknown", "steer", other);
+    expect(messages.at(-1)).toMatchObject({
+      payload: { accepted: false, error: expect.stringContaining("conflicts") },
+    });
+    for (const behavior of ["queue", "interrupt"] as const) {
+      await send(behavior, behavior);
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining(behavior) },
+      });
+    }
+    expect(writes).toEqual([]);
+    activeRunId = "r2";
+    await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
+    expect(messages.at(-1)).toMatchObject({
+      payload: { error: expect.stringContaining("conflicts") },
+    });
+    activeRunId = undefined;
+    await send("steer", "steer");
+    expect(messages.at(-1)).toMatchObject({
+      payload: { accepted: false, error: expect.stringContaining("conflicts") },
+    });
+    expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+    expect(snapshotAttempts).toBe(2);
+    await fetch();
+    expect(messages.at(-1)).toMatchObject({
+      payload: { agent: { status: "error", activeTurn: null } },
+    });
+    await send("steer", "steer");
+    expect(writes.at(-1)).toBe("/c/runs/r1/steer");
+    await send("idle", "steer");
+    expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+    expect(writes.at(-1)).toBe("/c/runs");
+  } finally {
+    await session.cleanup();
+    await host.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

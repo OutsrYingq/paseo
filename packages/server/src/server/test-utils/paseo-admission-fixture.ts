@@ -27,6 +27,7 @@ type Worker = Pick<
   released?: boolean;
   revision?: number;
   reachability?: "connected" | "unreachable" | "unknown";
+  conversations?: (suffix: string, method: string) => { status: number; output: object };
 };
 
 export interface PaseoAdmissionFixture {
@@ -163,6 +164,20 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       response.write(workerStatesLine());
       return;
     }
+    const conversationRoute =
+      /^\/internal\/paseo\/v1\/workers\/([^/]+)\/agent-conversations(.*)$/.exec(request.url ?? "");
+    if (conversationRoute) {
+      const [, workerId, suffix] = conversationRoute;
+      const worker = [...workers.values()].find((entry) => entry.workerId === workerId);
+      if (!worker?.conversations || request.headers["x-ap-pod-uid"] !== worker.target.podUid) {
+        reply(404, { code: "unknown_worker" });
+        return;
+      }
+      request.resume();
+      const { status, output } = worker.conversations(suffix!, request.method!);
+      reply(status, output);
+      return;
+    }
     if (
       request.method !== "POST" ||
       !["/internal/paseo/v1/remote-admit", "/internal/paseo/v1/purged-workers"].includes(
@@ -207,6 +222,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         target,
         workerProviders,
         terminalUrl,
+        ...(worker.conversations ? { agentConversationsVersion: "1" } : {}),
         permissions,
       });
     })().catch(() => {

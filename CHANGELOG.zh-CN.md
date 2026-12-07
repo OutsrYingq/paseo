@@ -1,5 +1,10 @@
 # Changelog
 
+## 未发布
+
+- 支持此能力的 AgentPlatform Worker Host 会将 AP 定义显示为 Profile，把 API 启动的会话登记到后台工作区，并允许 Desktop 使用标准聊天控件查看、继续和停止会话。
+- AP 会话的补充和停止操作绑定到当前连接已收到的 Run。AP 短暂不可用后，后台会话发现和已打开标签页的订阅会自动恢复。
+
 ## 0.18.2 - 2026-11-30
 
 - **重新设计的模型选择器**：桌面端采用支持跨 Provider 搜索的双栏视图，手机端合并为带思考强度滑块的单层抽屉，并支持在设置中按 Provider 筛选常用模型。([#11186](https://github.com/getpaseo/paseo/pull/11186), [#11280](https://github.com/getpaseo/paseo/pull/11280), [#11295](https://github.com/getpaseo/paseo/pull/11295), [#11371](https://github.com/getpaseo/paseo/pull/11371), [#11313](https://github.com/getpaseo/paseo/pull/11313))

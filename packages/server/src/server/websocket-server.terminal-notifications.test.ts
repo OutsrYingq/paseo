@@ -222,6 +222,7 @@ function connectClient(server: VoiceAssistantWebSocketServer, subscribed = true)
     kind: "trusted",
     session: {
       delivery,
+      recordDeliveredAgentState: vi.fn(),
       wantsSourceNotification: () => true,
       getClientActivity: vi.fn(() => null),
       subscribesToTerminalDirectory: vi.fn(async () => subscribed),

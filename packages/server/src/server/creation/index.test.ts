@@ -239,6 +239,38 @@ test("restart after a committed agent without a prompt completes without recreat
   expect(starts).toBe(1);
 });
 
+test("reconnecting to an orphaned AP creation lets the client replay its original draft", async () => {
+  const f = await fixture();
+  const recoveredDirectory = await mkdtemp(join(tmpdir(), "creation-checkpoint-"));
+  directories.push(recoveredDirectory);
+  f.input.replaySafeAgent = true;
+  let accepted = false;
+  f.input.createAgent = async (_id, _workspace, onReady) => {
+    if (!accepted) {
+      accepted = true;
+      await cp(f.directory, recoveredDirectory, { recursive: true });
+    }
+    await onReady(agent);
+    return { agent, initialPromptStarted: true };
+  };
+  const original = await f.service.create(f.input);
+  const recovered = new CreationService(recoveredDirectory, silentLogger);
+  const orphan = await recovered.subscribe("workspace", f.input.key, () => {});
+  expect(orphan.snapshot).toBeNull();
+  try {
+    await expect(recovered.create({ ...f.input, request: { prompt: "changed" } })).rejects.toThrow(
+      "workspace_request_key_conflict",
+    );
+    expect(await recovered.create(f.input)).toMatchObject({
+      phase: "completed",
+      agentId: original.agentId,
+      workspaceId: original.workspaceId,
+    });
+  } finally {
+    orphan.unsubscribe();
+  }
+});
+
 test("partial provisioning without a registered workspace is not repeated", async () => {
   const f = await fixture();
   let provisions = 0;

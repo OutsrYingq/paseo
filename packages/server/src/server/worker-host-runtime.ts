@@ -1,5 +1,13 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
+import { ApConversationProvider } from "./agent/ap-conversation-provider.js";
+import { ApConversationDirectory } from "./ap-conversation-directory.js";
+import {
+  AP_CONVERSATION_PROVIDER,
+  ApConversations,
+  ApConversationError,
+  type ApConversationTransport,
+} from "./ap-conversations.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
 import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
@@ -16,6 +24,8 @@ import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
+import type { AgentClient } from "./agent/agent-sdk-types.js";
+import type { ProviderDefinition } from "./agent/provider-registry.js";
 
 export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 
@@ -24,9 +34,21 @@ export function createWorkerHostRuntime(
   target: WorkerBridgeTarget,
   installedProviders: PaseoAdmission["workerProviders"],
   logger: Logger,
+  conversationTransport?: ApConversationTransport,
+  conversationsAvailable = false,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
   const browserGrants = new WorkerBrowserGrants(host);
+  const conversations =
+    conversationTransport &&
+    new ApConversations((suffix, signal, payload) => {
+      if (!conversationsAvailable) throw new ApConversationError(404);
+      return conversationTransport(suffix, signal, payload);
+    });
+  const conversationProvider =
+    conversations && new ApConversationProvider(conversations, host.signal, logger);
+  const conversationDirectory =
+    conversations && new ApConversationDirectory(conversations, host, logger);
   const requireAuthority = () => {
     host.signal.throwIfAborted();
     const authority = workerAdmission.getStore();
@@ -40,20 +62,33 @@ export function createWorkerHostRuntime(
     void process.closed.then(() => processes.delete(process));
     return process;
   };
+  const extraProviderDefinitions: Record<string, ProviderDefinition> = {};
+  const extraClients: Record<string, AgentClient> = {
+    ...(installedProviders.includes("codex") && {
+      codex: new CodexAppServerAgentClient(logger, undefined, {
+        workerBridge: { launch, startupKey: `worker:${host.home}` },
+      }),
+    }),
+    ...(installedProviders.includes("omp") && {
+      omp: new OmpAgentClient({ logger, launchWorker: launch }),
+    }),
+  };
+  const registerConversationProvider = () => {
+    if (conversationProvider && conversationsAvailable) {
+      extraProviderDefinitions[AP_CONVERSATION_PROVIDER] = conversationProvider.definition();
+      extraClients[AP_CONVERSATION_PROVIDER] = conversationProvider;
+    } else {
+      delete extraProviderDefinitions[AP_CONVERSATION_PROVIDER];
+      delete extraClients[AP_CONVERSATION_PROVIDER];
+    }
+  };
+  registerConversationProvider();
   const providerSnapshotManager = new ProviderSnapshotManager({
     logger,
     workerProvidersOnly: true,
     providerOverrides: host.configStore.get().providers,
-    extraClients: {
-      ...(installedProviders.includes("codex") && {
-        codex: new CodexAppServerAgentClient(logger, undefined, {
-          workerBridge: { launch, startupKey: `worker:${host.home}` },
-        }),
-      }),
-      ...(installedProviders.includes("omp") && {
-        omp: new OmpAgentClient({ logger, launchWorker: launch }),
-      }),
-    },
+    extraProviderDefinitions,
+    extraClients,
   });
   const agentManager = new AgentManager({
     ...providerSnapshotManager.getAgentManagerProviderState(),
@@ -110,6 +145,23 @@ export function createWorkerHostRuntime(
     agentManager,
     browserGrants,
     agentMessages,
+    get conversationDirectory() {
+      return conversationsAvailable ? conversationDirectory : undefined;
+    },
+    get conversationProvider() {
+      return conversationsAvailable ? conversationProvider : undefined;
+    },
+    setConversationsAvailable(available: boolean) {
+      if (!conversationProvider || available === conversationsAvailable) return;
+      conversationsAvailable = available;
+      registerConversationProvider();
+      const prepared = providerSnapshotManager.prepareMutableProviderConfig(
+        host.configStore.get().providers,
+        { replace: true },
+      );
+      agentManager.updateProviderRegistry(prepared.agentManagerState);
+      prepared.commit();
+    },
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,

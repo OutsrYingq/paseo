@@ -9,6 +9,7 @@ const ReceiptSchema = z.object({
   state: z.enum(["pending", "completed"]),
   agentId: z.string(),
 });
+const ConversationBinding = z.object({ fingerprint: z.string(), runId: z.string().nullable() });
 interface SendMessageInput {
   agentId: string;
   messageId: string;
@@ -63,6 +64,33 @@ export class MessageReceipts {
       agentId,
       state: "completed",
     });
+  }
+
+  /** Called inside the Host send lane for this request identity. AP owns the operation receipt. */
+  async bindConversationRun(input: {
+    agentId: string;
+    messageId: string;
+    operation: "send" | "stop";
+    text?: string;
+    capture: () => Promise<string | null>;
+  }): Promise<string | null> {
+    const file = path.join(
+      this.directory,
+      `${digest(["ap-conversation", input.operation, input.agentId, input.messageId])}.json`,
+    );
+    const fingerprint = digest(input.text ?? null);
+    const saved = await readFile(file, "utf8").catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (saved !== null) {
+      const binding = ConversationBinding.parse(JSON.parse(saved));
+      if (binding.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+      return binding.runId;
+    }
+    const runId = await input.capture();
+    await writeJsonFileAtomic(file, { fingerprint, runId });
+    return runId;
   }
 
   private sendFile(agentId: string, messageId: string): string {

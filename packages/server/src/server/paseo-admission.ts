@@ -23,11 +23,12 @@ const PurgedWorkersResponse = z
   })
   .strict();
 const PodUid = z.string().regex(/^[a-z0-9-]+$/);
+const ObservedWorker = { revision: Revision, agentConversationsRevision: Revision.optional() };
 const WorkerState = z.discriminatedUnion("state", [
-  z.object({ revision: Revision, state: z.literal("released") }).strict(),
-  z.object({ revision: Revision, state: z.literal("unknown") }).strict(),
-  z.object({ revision: Revision, state: z.literal("connected"), podUid: PodUid }).strict(),
-  z.object({ revision: Revision, state: z.literal("unreachable"), podUid: PodUid }).strict(),
+  z.object({ ...ObservedWorker, state: z.literal("released") }).strict(),
+  z.object({ ...ObservedWorker, state: z.literal("unknown") }).strict(),
+  z.object({ ...ObservedWorker, state: z.literal("connected"), podUid: PodUid }).strict(),
+  z.object({ ...ObservedWorker, state: z.literal("unreachable"), podUid: PodUid }).strict(),
 ]);
 const WorkerSnapshot = z
   .object({
@@ -68,6 +69,7 @@ const Admission = z.object({
     .regex(/^https:\/\/[a-z0-9.-]+:4602\/v1\/terminal$/)
     .optional(),
   workerSkillsVersion: z.literal("1").optional(),
+  agentConversationsVersion: z.literal("1").optional(),
   workerProviders: WorkerProviders,
   permissions: z.array(DaemonPermissionSchema),
 });
@@ -212,27 +214,56 @@ export class PaseoAdmissionClient {
     };
   }
 
+  async requestAgentConversations(
+    target: Pick<PaseoAdmission, "workerId" | "target">,
+    suffix: string,
+    signal: AbortSignal,
+    payload?: object,
+  ): Promise<{ status: number | undefined; output: unknown }> {
+    return this.requestJson(
+      `/internal/paseo/v1/workers/${target.workerId}/agent-conversations${suffix}`,
+      payload,
+      signal,
+      { "x-ap-pod-uid": target.target.podUid },
+      16 * 1024 * 1024,
+    );
+  }
+
   private async post(
     path: string,
     payload: object,
     parent?: AbortSignal,
   ): Promise<{ status: number | undefined; output: unknown }> {
+    return this.requestJson(path, payload, parent, { "ap-paseo-worker-skills": "1" });
+  }
+
+  private async requestJson(
+    path: string,
+    payload: object | undefined,
+    parent: AbortSignal | undefined,
+    headers: Record<string, string>,
+    maxBytes = MAX_RESPONSE_BYTES,
+  ): Promise<{ status: number | undefined; output: unknown }> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
-    const body = JSON.stringify(payload);
+    const body = payload === undefined ? undefined : JSON.stringify(payload);
     let status: number | undefined;
     let output: unknown;
     try {
       const options: RequestOptions & Pick<ConnectionOptions, "secureContext"> = {
-        method: "POST",
+        method: body === undefined ? "GET" : "POST",
         agent: false,
         secureContext: this.secureContext,
         rejectUnauthorized: true,
         signal,
         headers: {
-          "content-type": "application/json",
-          "content-length": Buffer.byteLength(body),
-          "ap-paseo-worker-skills": "1",
+          ...headers,
+          ...(body === undefined
+            ? {}
+            : {
+                "content-type": "application/json",
+                "content-length": Buffer.byteLength(body),
+              }),
         },
       };
       const url = new URL(path, this.origin);
@@ -246,7 +277,7 @@ export class PaseoAdmissionClient {
       let size = 0;
       for await (const chunk of response as AsyncIterable<Buffer>) {
         size += chunk.length;
-        if (size > MAX_RESPONSE_BYTES) throw new AdmissionError("invalid_response");
+        if (size > maxBytes) throw new AdmissionError("invalid_response");
         chunks.push(chunk);
       }
       output = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
@@ -257,6 +288,7 @@ export class PaseoAdmissionClient {
         status === undefined || (status === 200 && !(error instanceof SyntaxError));
       throw new AdmissionError(unavailable ? "temporarily_unavailable" : "invalid_response");
     }
+    parent?.throwIfAborted();
     return { status, output };
   }
 }

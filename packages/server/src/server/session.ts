@@ -39,6 +39,7 @@ import { v4 as uuidv4 } from "uuid";
 import { lstat, mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
 import { basename, join, resolve, sep } from "path";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
 import { formatPluginSourceReference } from "@getpaseo/protocol/plugin-source-reference";
 import {
@@ -105,7 +106,16 @@ import {
   createWorkspaceScriptsService,
   type WorkspaceScriptsService,
 } from "./session/workspace-scripts/workspace-scripts-service.js";
-import { toWireDaemonConfig, type DaemonConfigStore } from "./daemon-config-store.js";
+import {
+  toWireDaemonConfig,
+  type DaemonConfigStore,
+  type MutableDaemonConfig,
+} from "./daemon-config-store.js";
+import {
+  AP_CONVERSATION_PROVIDER,
+  ApConversationError,
+  isApConversationUnavailable,
+} from "./ap-conversations.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
@@ -940,6 +950,54 @@ export class Session {
         "Unrecognized reply contract; application delivery denied",
       ),
   );
+  private readonly deliveredApRuns = new WeakMap<object, Map<string, string | null>>();
+
+  recordDeliveredAgentState(source: object, message: SessionOutboundMessage): void {
+    if (!this.workerHost) return;
+    let agent: AgentSnapshotPayload | null;
+    switch (message.type) {
+      case "agent_update":
+        if (message.payload.kind === "remove") {
+          this.deliveredApRuns.get(source)?.delete(message.payload.agentId);
+          return;
+        }
+        agent = message.payload.agent;
+        break;
+      case "fetch_agent_response":
+      case "fetch_agent_timeline_response":
+        agent = message.payload.agent;
+        break;
+      case "agent_status":
+        agent = message.payload.info;
+        break;
+      case "fetch_agents_response":
+        for (const { agent: entry } of message.payload.entries) {
+          this.recordDeliveredApAgent(source, entry);
+        }
+        return;
+      default:
+        return;
+    }
+    this.recordDeliveredApAgent(source, agent);
+  }
+
+  private recordDeliveredApAgent(source: object, agent: AgentSnapshotPayload | null): void {
+    if (agent?.provider !== AP_CONVERSATION_PROVIDER) return;
+    let runs = this.deliveredApRuns.get(source);
+    if (!runs) this.deliveredApRuns.set(source, (runs = new Map()));
+    if (agent.activeTurn && !agent.archivedAt) runs.set(agent.id, agent.activeTurn.turnId);
+    else if (
+      agent.activeTurn === null &&
+      (agent.status === "idle" || agent.status === "error") &&
+      !agent.archivedAt
+    )
+      runs.set(agent.id, null);
+    else runs.delete(agent.id);
+  }
+
+  private deliveredApRun(source: object | undefined, agentId: string) {
+    return source ? this.deliveredApRuns.get(source)?.get(agentId) : undefined;
+  }
   private readonly browserToolsBroker: SessionOptions["browserToolsBroker"];
   private readonly createNetworkTunnelTicket: SessionOptions["createNetworkTunnelTicket"];
   private readonly clientId: string;
@@ -1689,8 +1747,10 @@ export class Session {
   }
 
   private subscribeToLogicalAgentRecords(): (() => void) | undefined {
-    if (!this.recordOnlyHost) return undefined;
-    return this.logicalHost?.onAgentChange((record) => {
+    if (!this.logicalHost) return undefined;
+    return this.logicalHost.onAgentChange((record) => {
+      if (!this.recordOnlyHost && record.provider !== AP_CONVERSATION_PROVIDER) return;
+      if (!this.isProviderVisibleToClient(record.provider)) return;
       void this.agentUpdates.forwardStoredAgent(record).catch((err) => {
         this.sessionLogger.error(
           { err, agentId: record.id },
@@ -1820,7 +1880,47 @@ export class Session {
     });
     this.timelineSubscriptions.set(owner.id, { owner, agentIds: new Set(agentIds) });
     this.refreshObservationProducers();
+    const provider = this.logicalHost?.getWorkerRuntime()?.conversationProvider;
+    if (provider) {
+      for (const id of agentIds) {
+        const follow = async () => {
+          const record = await this.agentStorage.get(id);
+          if (
+            owner.signal.aborted ||
+            record?.provider !== AP_CONVERSATION_PROVIDER ||
+            !record.persistence
+          )
+            return;
+          await this.retryApTimelineLoad(id, owner.signal);
+          if (!owner.signal.aborted)
+            await provider.get(record.persistence.sessionId)?.follow(owner.signal);
+        };
+        void follow().catch((err) => {
+          if (!owner.signal.aborted)
+            this.sessionLogger.debug(
+              { err, agentId: id },
+              "Could not attach AP conversation timeline",
+            );
+        });
+      }
+    }
     return owner;
+  }
+
+  private async retryApTimelineLoad(agentId: string, signal: AbortSignal): Promise<ManagedAgent> {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        return await this.agentManager.loadWorkerAgentSession(agentId, {
+          purpose: "history",
+          broadcastTimeline: true,
+          signal,
+        });
+      } catch (error) {
+        if (!isApConversationUnavailable(error)) throw error;
+        await delay(750, undefined, { signal, ref: false });
+      }
+    }
   }
 
   // COMPAT(timelineItemCapabilities): plugin items added in v0.8.0, notifications in v0.7.2.
@@ -3150,7 +3250,7 @@ export class Session {
       this.dispatchAgentObservationMessage(msg, source) ??
       this.dispatchHubExecutionMessage(msg) ??
       this.dispatchCreationMessage(msg, source) ??
-      this.dispatchAgentLifecycleMessage(msg) ??
+      this.dispatchAgentLifecycleMessage(msg, source) ??
       this.dispatchConfigMessage(msg, source) ??
       this.dispatchCheckoutMessage(msg) ??
       this.dispatchWorkspaceLifecycleMessage(msg) ??
@@ -3711,7 +3811,10 @@ export class Session {
     }
   }
 
-  private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchAgentLifecycleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -3730,7 +3833,7 @@ export class Session {
       case "update_agent_request":
         return this.handleUpdateAgentRequest(msg.agentId, msg.name, msg.labels, msg.requestId);
       case "send_agent_message_request":
-        return this.handleSendAgentMessageRequest(msg);
+        return this.handleSendAgentMessageRequest(msg, this.deliveredApRun(source, msg.agentId));
       case "wait_for_finish_request":
         return this.handleWaitForFinish(msg.agentId, msg.requestId, msg.timeoutMs);
       case "create_agent_request":
@@ -3744,7 +3847,11 @@ export class Session {
       case "refresh_scoped_active_agent_request":
         return this.handleRefreshAgentRequest(msg);
       case "cancel_agent_request":
-        return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
+        return this.handleCancelAgentRequest(
+          msg.agentId,
+          this.deliveredApRun(source, msg.agentId),
+          msg.requestId,
+        );
       case "agent_permission_response":
         return this.handleAgentPermissionResponse(msg.agentId, msg.requestId, msg.response);
       case "clear_agent_attention":
@@ -3774,27 +3881,18 @@ export class Session {
       case "project.icon.set.request":
         return this.handleProjectIconSetRequest(msg);
       case "get_daemon_config_request":
-        this.emit({
-          type: "get_daemon_config_response",
-          payload: {
-            requestId: msg.requestId,
-            config: toWireDaemonConfig(this.daemonConfigStore.get()),
-          },
-        });
-        return undefined;
+        return this.emitDaemonConfig(
+          "get_daemon_config_response",
+          msg.requestId,
+          this.daemonConfigStore.get(),
+        );
       case "set_daemon_config_request": {
         const patched = this.logicalHost
           ? this.logicalHost.patchConfig(msg.config)
           : this.daemonConfigStore.patch(msg.config);
-        return patched.then((config) => {
-          return this.emit({
-            type: "set_daemon_config_response",
-            payload: {
-              requestId: msg.requestId,
-              config: toWireDaemonConfig(config),
-            },
-          });
-        });
+        return patched.then((config) =>
+          this.emitDaemonConfig("set_daemon_config_response", msg.requestId, config),
+        );
       }
       case "read_project_config_request":
         return this.projectConfigSession.handleReadProjectConfigRequest(msg);
@@ -3803,6 +3901,35 @@ export class Session {
       default:
         return this.dispatchDaemonMessage(msg, source);
     }
+  }
+
+  private async emitDaemonConfig(
+    type: "get_daemon_config_response" | "set_daemon_config_response",
+    requestId: string,
+    config: MutableDaemonConfig,
+  ): Promise<void> {
+    const directory = this.logicalHost?.getWorkerRuntime()?.conversationDirectory;
+    let profiles = config.agentProfiles;
+    if (
+      directory &&
+      this.allowsPermission("daemon.read") &&
+      this.isProviderVisibleToClient(AP_CONVERSATION_PROVIDER)
+    ) {
+      try {
+        const remote = await directory.profiles(this.delivery.requestSignal);
+        profiles = [
+          ...(profiles ?? []).filter((profile) => profile.provider !== AP_CONVERSATION_PROVIDER),
+          ...remote,
+        ];
+      } catch (err) {
+        if (this.delivery.requestSignal.aborted || this.logicalHost?.signal.aborted) return;
+        this.sessionLogger.warn({ err }, "Could not load AP agent profiles");
+      }
+    }
+    this.emit({
+      type,
+      payload: { requestId, config: toWireDaemonConfig({ ...config, agentProfiles: profiles }) },
+    });
   }
 
   private dispatchDaemonMessage(
@@ -5215,6 +5342,7 @@ export class Session {
         request: intent,
         workspaceId: request.workspaceId,
         agentId: request.agentId,
+        replaySafeAgent: request.config.provider === AP_CONVERSATION_PROVIDER && this.workerHost,
         hasAgent: true,
         hasPrompt: hasInitialCreationPrompt(request),
         exists: this.creationResourceExists,
@@ -5304,6 +5432,8 @@ export class Session {
           request: intent,
           workspaceId: request.workspaceId,
           agentId: agentInput?.agentId,
+          replaySafeAgent:
+            agentInput?.config.provider === AP_CONVERSATION_PROVIDER && this.workerHost,
           hasAgent: Boolean(agentInput),
           hasPrompt: hasInitialCreationPrompt(agentInput),
           exists: this.creationResourceExists,
@@ -5486,9 +5616,27 @@ export class Session {
     agentId?: string,
     onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
   ): Promise<CreatedAgent> {
+    const { config, worktreeName } = msg;
+    this.sessionLogger.info(
+      { cwd: config.cwd, provider: config.provider, worktreeName },
+      `Creating agent in ${config.cwd} (${config.provider})${
+        worktreeName ? ` with worktree ${worktreeName}` : ""
+      }`,
+    );
+    if (this.workerHost && config.provider === AP_CONVERSATION_PROVIDER) {
+      this.validatePublicAgentWorkspaceIntent(msg);
+      return this.createApConversation(msg, onAgentReady);
+    }
+    return this.createNativeSessionAgent(msg, agentId, onAgentReady);
+  }
+
+  private async createNativeSessionAgent(
+    msg: CreateAgentRequestMessage,
+    agentId?: string,
+    onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
+  ): Promise<CreatedAgent> {
     const {
       config,
-      worktreeName,
       initialPrompt,
       clientMessageId,
       outputSchema,
@@ -5498,12 +5646,6 @@ export class Session {
       attachments,
       env,
     } = msg;
-    this.sessionLogger.info(
-      { cwd: config.cwd, provider: config.provider, worktreeName },
-      `Creating agent in ${config.cwd} (${config.provider})${
-        worktreeName ? ` with worktree ${worktreeName}` : ""
-      }`,
-    );
 
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
@@ -5614,6 +5756,48 @@ export class Session {
       });
       throw error;
     }
+  }
+
+  private async createApConversation(
+    msg: CreateAgentRequestMessage,
+    onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
+  ): Promise<CreatedAgent> {
+    const host = this.logicalHost!;
+    const directory = host.getWorkerRuntime()?.conversationDirectory;
+    if (!directory) throw new Error("AP conversations are unavailable on this Host");
+    const { workspaceId, clientMessageId, initialPrompt, config } = msg;
+    const definitionId = config.providerOptions?.definitionId;
+    if (typeof definitionId !== "string" || !definitionId) {
+      throw new Error(
+        "Select an AgentPlatform profile from the Profiles section of the model picker",
+      );
+    }
+    if (
+      !workspaceId ||
+      !clientMessageId ||
+      !initialPrompt?.trim() ||
+      msg.attachments?.length ||
+      msg.images?.length ||
+      msg.callerAgentId
+    ) {
+      throw new Error(
+        "AP conversations require an existing workspace and an identified plain-text message",
+      );
+    }
+    requireWorkerWorkspacePath(await host.workspaces.get(workspaceId));
+    const { conversationId } = await directory.api.start(
+      {
+        definitionId,
+        workspaceId,
+        messageId: clientMessageId,
+        input: initialPrompt,
+      },
+      host.signal,
+    );
+    const record = await directory.register({ conversationId, definitionId, workspaceId });
+    const agent = this.buildStoredAgentPayload(record);
+    await onAgentReady?.(agent);
+    return { agent, initialPromptStarted: true };
   }
 
   private async resolveSessionCreateAgentIntent(input: {
@@ -6004,14 +6188,23 @@ export class Session {
     return snapshot;
   }
 
-  private async handleCancelAgentRequest(agentId: string, requestId?: string): Promise<void> {
+  private async handleCancelAgentRequest(
+    agentId: string,
+    observedRunId: string | null | undefined,
+    requestId?: string,
+  ): Promise<void> {
     this.sessionLogger.info({ agentId }, `Cancel request received for agent ${agentId}`);
 
     try {
-      await cancelAgentRunCommand(
-        { agentManager: this.agentManager, logger: this.sessionLogger },
-        agentId,
-      );
+      const apAgent = await this.readApConversationAgent(agentId);
+      if (apAgent) {
+        await this.operateApConversation(apAgent, requestId ?? uuidv4(), observedRunId);
+      } else {
+        await cancelAgentRunCommand(
+          { agentManager: this.agentManager, logger: this.sessionLogger },
+          agentId,
+        );
+      }
       if (requestId) {
         const agent = this.agentManager.getAgent(agentId);
         const payload = agent ? await this.buildAgentPayload(agent) : null;
@@ -9603,6 +9796,15 @@ export class Session {
     });
   }
 
+  private async loadAgentForTimeline(agentId: string): Promise<ManagedAgent> {
+    const snapshot = await this.loadAgentForHistory(agentId);
+    if (snapshot.provider !== AP_CONVERSATION_PROVIDER || !snapshot.persistence) return snapshot;
+    const provider = this.logicalHost?.getWorkerRuntime()?.conversationProvider;
+    await provider?.get(snapshot.persistence.sessionId)?.refresh(this.delivery.requestSignal);
+    await this.agentManager.syncProviderEvents(agentId);
+    return this.agentManager.getAgent(agentId) ?? snapshot;
+  }
+
   private async handleFetchAgentTimelineRequest(
     msg: Extract<SessionInboundMessage, { type: "fetch_agent_timeline_request" }>,
     source?: object,
@@ -9617,7 +9819,7 @@ export class Session {
       : undefined;
 
     try {
-      const snapshot = await this.loadAgentForHistory(msg.agentId);
+      const snapshot = await this.loadAgentForTimeline(msg.agentId);
       const agentPayload = await this.buildAgentPayload(snapshot);
 
       const fetchedControlTimeline = this.agentManager.fetchTimeline(msg.agentId, {
@@ -10148,8 +10350,82 @@ export class Session {
     for (const image of msg.images) validateWorkerCodexImage(image);
   }
 
+  private async readApConversationAgent(agentId: string): Promise<StoredAgentRecord | null> {
+    if (!this.workerHost) return null;
+    const record = await this.agentStorage.get(agentId);
+    return record?.provider === AP_CONVERSATION_PROVIDER ? record : null;
+  }
+
+  private async sendApConversationMessage(
+    record: StoredAgentRecord,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    observedRunId: string | null | undefined,
+  ): Promise<void> {
+    await this.assertWorkerAgentMessage(record.id, msg);
+    if (!msg.messageId || !msg.text.trim() || msg.images?.length || msg.sessionMode) {
+      throw new Error("AP conversations require an identified plain-text message");
+    }
+    await this.operateApConversation(record, msg.messageId, observedRunId, msg);
+    this.emit({
+      type: "send_agent_message_response",
+      payload: { agentId: record.id, requestId: msg.requestId, accepted: true, error: null },
+    });
+  }
+
+  private assertApActiveSendBehavior(behavior: AgentMessageBehavior | undefined): void {
+    if (behavior === "queue" || behavior === "interrupt") {
+      throw new Error(`AP conversations do not support ${behavior} during an active Run`);
+    }
+  }
+
+  private async operateApConversation(
+    record: StoredAgentRecord,
+    messageId: string,
+    observedRunId: string | null | undefined,
+    message?: { text: string; activeTurnBehavior?: AgentMessageBehavior },
+  ): Promise<void> {
+    const host = this.logicalHost!;
+    const runtime = host.getWorkerRuntime()!;
+    const conversationId = record.persistence?.sessionId;
+    if (!conversationId || record.archivedAt) throw new Error("AP conversation is unavailable");
+    requireWorkerWorkspacePath(
+      record.workspaceId ? await host.workspaces.get(record.workspaceId) : null,
+    );
+    const api = runtime.conversationDirectory?.api;
+    if (!api) throw new Error("AP conversations are currently unavailable");
+    const text = message?.text;
+    const signal = AbortSignal.any([host.signal, this.delivery.requestSignal]);
+    const operation = text === undefined ? "stop" : "send";
+    // The connection's observation is captured before the request yields. A receipt
+    // keeps that binding even when the sender reconnects or receives a newer snapshot.
+    const runId = await host.admitSend(JSON.stringify([record.id, operation, messageId]), () =>
+      runtime.messageReceipts.bindConversationRun({
+        agentId: record.id,
+        messageId,
+        operation,
+        text,
+        capture: async () => {
+          if (observedRunId === undefined || (operation === "stop" && observedRunId === null))
+            throw new ApConversationError(409);
+          if (observedRunId) this.assertApActiveSendBehavior(message?.activeTurnBehavior);
+          return observedRunId;
+        },
+      }),
+    );
+    if (text === undefined) {
+      if (runId === null) throw new ApConversationError(409);
+      await api.cancel(conversationId, runId, messageId, signal);
+    } else if (runId === null) {
+      await api.startRun(conversationId, { messageId, input: text }, signal);
+    } else {
+      this.assertApActiveSendBehavior(message?.activeTurnBehavior);
+      await api.steer(conversationId, runId, { messageId, input: text }, signal);
+    }
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    observedRunId: string | null | undefined,
   ): Promise<void> {
     const resolved = await this.resolveAgentIdentifier(msg.agentId);
     if (!resolved.ok) {
@@ -10167,6 +10443,11 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
+      const apAgent = await this.readApConversationAgent(agentId);
+      if (apAgent) {
+        await this.sendApConversationMessage(apAgent, msg, observedRunId);
+        return;
+      }
       if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({

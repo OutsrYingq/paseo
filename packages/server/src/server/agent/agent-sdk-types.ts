@@ -437,6 +437,11 @@ export type AgentTimelineItem =
 
 export type AgentStreamEvent =
   | { type: "thread_started"; sessionId: string; provider: AgentProvider }
+  | {
+      type: "provider_history_replaced";
+      provider: AgentProvider;
+      rows: Array<{ item: AgentTimelineItem; turnId: string }>;
+    }
   | { type: "turn_started"; provider: AgentProvider; turnId?: string }
   | {
       type: "turn_completed";
@@ -733,6 +738,8 @@ export type AgentResumePurpose = "interactive" | "history";
 export interface AgentResumeSessionOptions {
   /** Defaults to interactive. History loading may be read-only for archived native sessions. */
   purpose?: AgentResumePurpose;
+  /** Cancels a request-owned resume when the provider supports it. */
+  signal?: AbortSignal;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
   /** Explicit changes requested by a Worker Host caller, subject to native validation. */

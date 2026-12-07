@@ -1,0 +1,419 @@
+import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import type { Logger } from "pino";
+import {
+  AP_CONVERSATION_PROVIDER as provider,
+  ApConversationError,
+  type ApConversationEvent,
+  type ApConversations,
+  type ApConversationSnapshot,
+} from "../ap-conversations.js";
+import type {
+  AgentClient,
+  AgentPermissionRequest,
+  AgentPermissionResponse,
+  AgentStreamEvent,
+  AgentTimelineItem,
+  FetchCatalogOptions,
+  ProviderRefreshContext,
+} from "./agent-sdk-types.js";
+import type { AgentSession } from "./agent-sdk-types.js";
+import type { ProviderDefinition } from "./provider-registry.js";
+
+const capabilities = {
+  supportsStreaming: true,
+  supportsSessionPersistence: true,
+  supportsDynamicModes: false,
+  supportsMcpServers: false,
+  supportsReasoningStream: false,
+  supportsToolInvocations: true,
+};
+
+export class ApConversationProvider implements AgentClient {
+  readonly provider = provider;
+  readonly capabilities = capabilities;
+  private readonly sessions = new Map<string, ApConversationSession>();
+
+  constructor(
+    readonly api: ApConversations,
+    private readonly signal: AbortSignal,
+    private readonly logger: Logger,
+  ) {}
+
+  definition(): ProviderDefinition {
+    return {
+      id: provider,
+      label: "AP Custom",
+      description: "AgentPlatform conversation definitions",
+      enabled: true,
+      configuration: null,
+      derivedFromProviderId: null,
+      defaultModeId: null,
+      modes: [],
+      supportsExactMcpPreapproval: false,
+      supportsLaunchWrap: false,
+      applyToolPolicy: (config) => config,
+      createClient: () => this,
+      resolveCreateConfig: ({ providerOptions }) => ({ modeId: undefined, providerOptions }),
+      isCreateConfigUnattended: () => false,
+      fetchCatalog: (options, _client, context) => this.fetchCatalog(options, context),
+    };
+  }
+
+  async isAvailable() {
+    return !this.signal.aborted;
+  }
+
+  async fetchCatalog(_options: FetchCatalogOptions, context?: ProviderRefreshContext) {
+    const signal = context ? AbortSignal.any([context.signal, this.signal]) : this.signal;
+    const definitions = await this.api.definitions(signal);
+    const models = [...new Set(definitions.map(({ model }) => model))].map((id) => ({
+      provider,
+      id,
+      label: id,
+    }));
+    return { models, modes: [] };
+  }
+
+  async createSession(): Promise<AgentSession> {
+    throw new Error("Start an AP conversation with a definition, workspace, and initial message");
+  }
+
+  async resumeSession(
+    ...[handle, , , options]: Parameters<AgentClient["resumeSession"]>
+  ): Promise<AgentSession> {
+    const signal = options?.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal;
+    const snapshot = await this.api.snapshot(handle.sessionId, signal);
+    signal.throwIfAborted();
+    const session = new ApConversationSession(this.api, snapshot, this.signal, this.logger, () => {
+      if (this.sessions.get(handle.sessionId) === session) this.sessions.delete(handle.sessionId);
+    });
+    this.sessions.set(handle.sessionId, session);
+    return session;
+  }
+
+  get(conversationId: string) {
+    return this.sessions.get(conversationId);
+  }
+}
+
+function isTerminal(status: string | undefined) {
+  return (
+    status === "succeeded" || status === "failed" || status === "cancelled" || status === "unknown"
+  );
+}
+
+function permissionId(event: ApConversationEvent) {
+  return JSON.stringify([event.runId, event.id]);
+}
+
+function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined {
+  switch (event.type) {
+    case "user":
+      return {
+        type: "user_message",
+        text: event.text ?? "",
+        messageId: event.id,
+        clientMessageId: event.id,
+      };
+    case "assistant":
+      return { type: "assistant_message", text: event.text ?? "", messageId: event.id };
+    case "run":
+      return {
+        type: "notification",
+        level: event.status === "failed" || event.status === "unknown" ? "error" : "info",
+        message: `AP Run ${event.runId} · ${event.status ?? "accepted"}${event.revision === undefined ? "" : ` · revision ${event.revision}`}`,
+      };
+    case "tool": {
+      const base = {
+        type: "tool_call" as const,
+        callId: event.id,
+        name: event.toolName ?? "Tool",
+        detail: { type: "unknown" as const, input: event.input, output: event.output },
+      };
+      if (event.status === "failed")
+        return { ...base, status: "failed", error: event.text ?? "Tool failed" };
+      if (event.status === "completed") return { ...base, status: "completed", error: null };
+      if (event.status === "cancelled" || event.status === "canceled")
+        return { ...base, status: "canceled", error: null };
+      return { ...base, status: "running", error: null };
+    }
+    default:
+      return undefined;
+  }
+}
+
+export class ApConversationSession implements AgentSession {
+  readonly provider = provider;
+  readonly capabilities = capabilities;
+  readonly id: string;
+  private readonly stop = new AbortController();
+  private readonly signal: AbortSignal;
+  private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
+  private readonly rows = new Map<string, ApConversationEvent>();
+  private readonly pending = new Map<string, ApConversationEvent>();
+  private readonly runs = new Map<string, { status: string; revision?: string | number }>();
+  private cursor = 0;
+  private active: string | undefined;
+  private observedActive: string | undefined;
+  private lastNonUserRow?: string;
+  private refreshInFlight?: Promise<void>;
+
+  constructor(
+    private readonly api: ApConversations,
+    snapshot: ApConversationSnapshot,
+    hostSignal: AbortSignal,
+    private readonly logger: Logger,
+    private readonly onClose: () => void,
+  ) {
+    this.id = snapshot.conversationId;
+    this.signal = AbortSignal.any([hostSignal, this.stop.signal]);
+    this.load(snapshot);
+  }
+
+  private load(snapshot: ApConversationSnapshot) {
+    this.rows.clear();
+    this.lastNonUserRow = undefined;
+    this.pending.clear();
+    this.runs.clear();
+    for (const event of snapshot.events) this.apply(event);
+    for (const run of snapshot.runs) {
+      this.apply({ type: "run", id: run.runId, seq: 0, ...run });
+    }
+    this.cursor = snapshot.snapshotCursor;
+    this.active = snapshot.activeRunId;
+  }
+
+  private apply(event: ApConversationEvent) {
+    if (event.type === "run") {
+      if (event.status)
+        this.runs.set(event.runId, {
+          ...this.runs.get(event.runId),
+          status: event.status,
+          ...(event.revision === undefined ? {} : { revision: event.revision }),
+        });
+      if (isTerminal(event.status)) {
+        if (this.active === event.runId) this.active = undefined;
+        for (const [id, permission] of this.pending)
+          if (permission.runId === event.runId) this.pending.delete(id);
+      } else if (event.status) this.active = event.runId;
+    }
+    if (event.type === "permission") {
+      const id = permissionId(event);
+      if (event.status === "pending" || event.status === "requested") this.pending.set(id, event);
+      else this.pending.delete(id);
+      return;
+    }
+    const key = JSON.stringify([event.runId, event.type, event.id]);
+    const previous = this.rows.get(key);
+    if (!previous && event.type !== "user") this.lastNonUserRow = key;
+    this.rows.set(key, event);
+    return previous;
+  }
+
+  private emit(event: AgentStreamEvent) {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private emitRunState() {
+    const previous = this.observedActive;
+    if (previous && previous !== this.active) {
+      const status = this.runs.get(previous)?.status;
+      if (status === "cancelled")
+        this.emit({ type: "turn_canceled", provider, turnId: previous, reason: "Interrupted" });
+      else if (status === "succeeded")
+        this.emit({ type: "turn_completed", provider, turnId: previous });
+      else
+        this.emit({
+          type: "turn_failed",
+          provider,
+          turnId: previous,
+          error: `AP Run ${status ?? "status unavailable"}`,
+        });
+    }
+    if (this.active && this.active !== previous)
+      this.emit({ type: "turn_started", provider, turnId: this.active });
+    this.observedActive = this.active;
+  }
+
+  subscribe(callback: (event: AgentStreamEvent) => void) {
+    this.listeners.add(callback);
+    this.emitRunState();
+    return () => {
+      this.listeners.delete(callback);
+    };
+  }
+
+  private *timelineRows() {
+    for (const event of this.rows.values()) {
+      const item = timelineItem(event);
+      if (item) yield { item, turnId: event.runId };
+    }
+  }
+
+  async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
+    for (const row of this.timelineRows()) yield { type: "timeline", provider, ...row };
+  }
+
+  private async update(signal: AbortSignal) {
+    const permissions = new Map(this.pending);
+    try {
+      const page = await this.api.events(this.id, this.cursor, signal);
+      if (page.events.length === 0) return false;
+      let replace = false;
+      const added: AgentStreamEvent[] = [];
+      for (const event of page.events) {
+        const previous = this.apply(event);
+        const item = timelineItem(event);
+        if (!item) continue;
+        if (!previous) {
+          added.push({ type: "timeline", provider, turnId: event.runId, item });
+        } else if (!isDeepStrictEqual(timelineItem(previous), item)) {
+          if (
+            item.type === "assistant_message" &&
+            previous.text !== undefined &&
+            item.text.startsWith(previous.text) &&
+            this.lastNonUserRow === JSON.stringify([event.runId, event.type, event.id])
+          ) {
+            added.push({
+              type: "timeline",
+              provider,
+              turnId: event.runId,
+              item: { ...item, text: item.text.slice(previous.text.length) },
+            });
+          } else {
+            replace = true;
+          }
+        }
+      }
+      this.cursor = page.cursor;
+      if (replace)
+        this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
+      else for (const event of added) this.emit(event);
+    } catch (error) {
+      if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
+      this.load(await this.api.snapshot(this.id, signal));
+      this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
+    }
+    this.emitRunState();
+    for (const event of this.pending.values()) {
+      if (!permissions.has(permissionId(event)))
+        this.emit({
+          type: "permission_requested",
+          provider,
+          turnId: event.runId,
+          request: this.permissionRequest(event),
+        });
+    }
+    for (const [id, prior] of permissions) {
+      if (this.pending.has(id)) continue;
+      this.emit({
+        type: "permission_resolved",
+        provider,
+        turnId: prior.runId,
+        requestId: id,
+        resolution: { behavior: "deny", message: "Permission is no longer pending" },
+      });
+    }
+    return true;
+  }
+
+  async refresh(owner: AbortSignal) {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const signal = AbortSignal.any([this.signal, owner]);
+    const refresh = (async () => {
+      while (await this.update(signal)) signal.throwIfAborted();
+    })();
+    this.refreshInFlight = refresh;
+    try {
+      await refresh;
+    } finally {
+      this.refreshInFlight = undefined;
+    }
+  }
+
+  async follow(owner: AbortSignal) {
+    const signal = AbortSignal.any([owner, this.signal]);
+    while (!signal.aborted) {
+      try {
+        await this.refresh(signal);
+      } catch (error) {
+        if (!signal.aborted)
+          this.logger.debug(
+            { err: error, conversationId: this.id },
+            "AP conversation observation interrupted",
+          );
+      }
+      await delay(750, undefined, { signal, ref: false }).catch(() => {});
+    }
+  }
+
+  async getRuntimeInfo() {
+    const latest = [...this.runs].at(-1);
+    return {
+      provider,
+      sessionId: this.id,
+      extra: latest
+        ? { runId: latest[0], revision: latest[1].revision, runStatus: latest[1].status }
+        : undefined,
+    };
+  }
+  async getAvailableModes() {
+    return [];
+  }
+  async getCurrentMode() {
+    return null;
+  }
+  async setMode() {
+    throw new Error("AP definitions own agent configuration");
+  }
+  private permissionRequest(event: ApConversationEvent): AgentPermissionRequest {
+    return {
+      id: permissionId(event),
+      provider,
+      kind: "tool",
+      name: event.toolName ?? "Tool",
+      detail: { type: "unknown", input: event.input, output: event.output },
+    };
+  }
+  getPendingPermissions() {
+    return [...this.pending.values()].map((event) => this.permissionRequest(event));
+  }
+  async respondToPermission(id: string, response: AgentPermissionResponse) {
+    let runId: unknown;
+    let callId: unknown;
+    try {
+      [runId, callId] = JSON.parse(id);
+    } catch {
+      throw new Error("Invalid AP permission identity");
+    }
+    if (typeof runId !== "string" || typeof callId !== "string")
+      throw new Error("Invalid AP permission identity");
+    const messageId = createHash("sha256").update(id).digest("hex");
+    await this.api.permission(
+      this.id,
+      runId,
+      callId,
+      { messageId, decision: response.behavior },
+      this.signal,
+    );
+  }
+  describePersistence() {
+    return { provider, sessionId: this.id };
+  }
+  async startTurn(): Promise<{ turnId: string }> {
+    throw new Error("AP turns require a conversation message receipt");
+  }
+  async run(): Promise<never> {
+    throw new Error("AP turns require a conversation message receipt");
+  }
+  async interrupt() {
+    throw new Error("AP Run cancellation requires an admitted Host request");
+  }
+  async close() {
+    this.stop.abort();
+    this.onClose();
+    await this.refreshInFlight?.catch(() => {});
+  }
+}

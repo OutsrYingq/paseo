@@ -146,6 +146,7 @@ import {
   extractTimestamps,
 } from "../persistence-hooks.js";
 import { workerAdmission } from "../paseo-admission.js";
+import { AP_CONVERSATION_PROVIDER } from "../ap-conversations.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 15_000;
@@ -275,6 +276,7 @@ type WorkerResumeOverrides = Pick<
 interface WorkerLoadOptions {
   purpose?: AgentResumePurpose;
   broadcastTimeline?: boolean;
+  signal?: AbortSignal;
   resumeOverrides?: WorkerResumeOverrides;
 }
 
@@ -290,7 +292,7 @@ function getWorkerResumeHandle(
   if (
     !handle?.sessionId ||
     handle.provider !== provider ||
-    (provider !== "codex" && provider !== "omp") ||
+    (provider !== "codex" && provider !== "omp" && provider !== AP_CONVERSATION_PROVIDER) ||
     (provider === "omp" && !handle.nativeHandle)
   ) {
     return undefined;
@@ -2317,7 +2319,9 @@ export class AgentManager {
       !record ||
       record.internal ||
       !record.workspaceId ||
-      (record.provider !== "codex" && record.provider !== "omp")
+      (record.provider !== "codex" &&
+        record.provider !== "omp" &&
+        record.provider !== AP_CONVERSATION_PROVIDER)
     ) {
       throw new AgentNotFoundError(agentId);
     }
@@ -2358,18 +2362,36 @@ export class AgentManager {
       await this.resolveWorkerWorkspaceCwd!(record.workspaceId, purpose);
       if (purpose === "interactive") await this.upgradeHistorySessionUnlocked(existing);
     } else {
-      const handle = this.requireWorkerResumeHandle(record);
-      await this.resumeAgentFromPersistenceInternal(
-        handle,
-        { ...buildConfigOverrides(record), ...options?.resumeOverrides },
-        agentId,
-        { ...extractTimestamps(record), attention: extractAttention(record) },
-        { purpose, workerOverrides: options?.resumeOverrides },
-        restoringArchive,
-      );
+      await this.resumeStoredWorkerSession(record, purpose, options, restoringArchive);
     }
     await this.hydrateTimelineFromProvider(agentId, { broadcast: options?.broadcastTimeline });
     return { ...this.requireAgent(agentId) };
+  }
+
+  private async resumeStoredWorkerSession(
+    record: StoredAgentRecord,
+    purpose: AgentResumePurpose,
+    options: WorkerLoadOptions | undefined,
+    restoringArchive: boolean,
+  ): Promise<void> {
+    const isApConversation = record.provider === AP_CONVERSATION_PROVIDER;
+    await this.resumeAgentFromPersistenceInternal(
+      this.requireWorkerResumeHandle(record),
+      { ...buildConfigOverrides(record), ...options?.resumeOverrides },
+      record.id,
+      {
+        ...extractTimestamps(record),
+        ...(isApConversation ? { background: false } : {}),
+        attention: extractAttention(record),
+      },
+      { purpose, workerOverrides: options?.resumeOverrides, signal: options?.signal },
+      restoringArchive,
+    );
+    if (isApConversation)
+      await this.hydrateTimelineFromProvider(record.id, {
+        force: true,
+        broadcast: options?.broadcastTimeline,
+      });
   }
 
   private assertResumedWorkerHandle(
@@ -5740,6 +5762,10 @@ export class AgentManager {
     });
   }
 
+  async syncProviderEvents(agentId: string): Promise<void> {
+    await this.drainSessionEvents(agentId);
+  }
+
   /**
    * Provider mutations may synchronously emit config events that are processed through the
    * asynchronous session queue. Apply those events before committing the mutation's explicit
@@ -5952,10 +5978,13 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     broadcast: boolean,
     broadcastTimeline: boolean,
+    history:
+      | AsyncIterable<AgentStreamEvent>
+      | Iterable<AgentStreamEvent> = agent.session.streamHistory(),
   ): Promise<void> {
     const historyEntries: ProviderHistoryEntry[] = [];
     const providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[] = [];
-    for await (const rawEvent of agent.session.streamHistory()) {
+    for await (const rawEvent of history) {
       const event = limitAgentStreamEventContent(rawEvent);
       if (event.type === "provider_subagent") {
         providerSubagentEvents.push(event);
@@ -6012,11 +6041,10 @@ export class AgentManager {
       return null;
     }
     const { event } = entry;
-    const row = this.recordTimeline(
-      agent.id,
-      event.item,
-      event.timestamp ? { timestamp: event.timestamp } : undefined,
-    );
+    const row = this.recordTimeline(agent.id, event.item, {
+      timestamp: event.timestamp,
+      ...(agent.provider === AP_CONVERSATION_PROVIDER ? { turnId: event.turnId } : {}),
+    });
     return { event, row };
   }
 
@@ -6125,6 +6153,20 @@ export class AgentManager {
     event: AgentStreamEvent,
     options?: HandleStreamEventOptions,
   ): Promise<boolean> {
+    if (event.type === "provider_history_replaced") {
+      await this.forceHydrateTimelineFromLegacyProviderHistory(
+        agent,
+        false,
+        false,
+        event.rows.map((row) => ({ type: "timeline", provider: event.provider, ...row })),
+      );
+      this.dispatch({
+        type: "timeline_replacement",
+        agentId: agent.id,
+        epoch: this.timelineStore.getEpoch(agent.id),
+      });
+      return true;
+    }
     event = limitAgentStreamEventContent(event);
     const identified = attachManagedTurnIdentity(agent, event, options?.fromHistory === true);
     event = identified.event;
