@@ -5,6 +5,7 @@ import pino from "pino";
 import { expect, test, vi } from "vitest";
 import { CentralWorkerHosts } from "./logical-hosts.js";
 import type { PaseoAdmission, PaseoWorkerSnapshot } from "./paseo-admission.js";
+import { AdmissionError } from "./paseo-admission.js";
 
 const a = "ctr-00000000000a";
 const b = "ctr-00000000000b";
@@ -256,16 +257,14 @@ test("conversation capability can recover on the same Host and a lone discovery 
   const conversation = { conversationId: "c", definitionId: "profile" };
   let lists = 0;
   let revisionPublished = false;
-  let failedOnce = false;
+  let failures = 0;
   const cp = controlPlane(async (_target, suffix) => {
     if (suffix === "/definitions") return { status: 200, output: { definitions: [] } };
     expect(suffix).toBe("");
     lists++;
     if (!revisionPublished) return { status: 200, output: { conversations: [] } };
-    if (!failedOnce) {
-      failedOnce = true;
-      return { status: 503, output: {} };
-    }
+    if (failures++ === 0) throw new AdmissionError("temporarily_unavailable");
+    if (failures === 2) return { status: 503, output: {} };
     return { status: 200, output: { conversations: [conversation] } };
   });
   const hosts = new CentralWorkerHosts(cp.client, home, pino({ level: "silent" }));
@@ -308,7 +307,7 @@ test("conversation capability can recover on the same Host and a lone discovery 
     revisionPublished = true;
     await cp.publish(5, { [a]: { ...connected(a), agentConversationsRevision: 1 } });
     await firstObserved.promise;
-    expect(lists - previousLists).toBe(2);
+    expect(lists - previousLists).toBe(3);
     expect(changes).toEqual(["c"]);
     expect((await host.agents.listAll()).map((record) => record.persistence?.sessionId)).toEqual([
       "c",

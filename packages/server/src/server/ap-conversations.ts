@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AdmissionError } from "./paseo-admission.js";
 export const AP_CONVERSATION_PROVIDER = "ap-custom";
 
 export type ApConversationTransport = (
@@ -53,6 +54,13 @@ export class ApConversationError extends Error {
     if (status === 404) message = "AP conversation or Run not found";
     super(message);
   }
+}
+
+export function isApConversationUnavailable(error: unknown): boolean {
+  return (
+    (error instanceof ApConversationError && error.status === 503) ||
+    (error instanceof AdmissionError && error.code === "temporarily_unavailable")
+  );
 }
 
 export class ApConversations {

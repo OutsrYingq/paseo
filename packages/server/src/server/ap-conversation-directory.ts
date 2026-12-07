@@ -5,7 +5,7 @@ import type { Logger } from "pino";
 import {
   AP_CONVERSATION_PROVIDER,
   type ApConversation,
-  ApConversationError,
+  isApConversationUnavailable,
   type ApConversations,
 } from "./ap-conversations.js";
 import type { StoredAgentRecord } from "./agent/agent-storage.js";
@@ -78,7 +78,7 @@ export class ApConversationDirectory {
           }
           if (registered) this.reconciledRevision = requestedRevision;
         } catch (error) {
-          if (!(error instanceof ApConversationError) || error.status !== 503) throw error;
+          if (!isApConversationUnavailable(error)) throw error;
           this.dirty = true;
           await delay(750, undefined, { signal: this.host.signal, ref: false });
         }

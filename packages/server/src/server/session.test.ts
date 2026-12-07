@@ -50,7 +50,7 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
-import { WorkerAuthority, workerAdmission } from "./paseo-admission.js";
+import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
@@ -2859,7 +2859,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
           return { status: 409, output: {} };
         }
         if (suffix === "/c") {
-          if (++snapshotAttempts === 1) return { status: 503, output: {} };
+          if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
           return {
             status: 200,
             output: {
@@ -2883,7 +2883,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
                   runId: observedRunId,
                   type: "run",
                   id: observedRunId,
-                  status: "succeeded",
+                  status: "failed",
                 },
               ]
             : [];
@@ -2935,7 +2935,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     const fetch = () =>
       request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch" });
     await fetch();
-    const send = (id: string, behavior: "steer" | "interrupt", socket = source) =>
+    const send = (id: string, behavior: "steer" | "interrupt" | "queue", socket = source) =>
       request(
         {
           type: "send_agent_message_request",
@@ -2951,11 +2951,13 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(messages.at(-1)).toMatchObject({
       payload: { accepted: false, error: expect.stringContaining("conflicts") },
     });
-    await send("interrupt", "interrupt");
+    for (const behavior of ["queue", "interrupt"] as const) {
+      await send(behavior, behavior);
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining(behavior) },
+      });
+    }
     expect(writes).toEqual([]);
-    expect(messages.at(-1)).toMatchObject({
-      payload: { accepted: false, error: expect.stringContaining("interrupt") },
-    });
     activeRunId = "r2";
     await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
     expect(messages.at(-1)).toMatchObject({
@@ -2969,6 +2971,9 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
     expect(snapshotAttempts).toBe(2);
     await fetch();
+    expect(messages.at(-1)).toMatchObject({
+      payload: { agent: { status: "error", activeTurn: null } },
+    });
     await send("steer", "steer");
     expect(writes.at(-1)).toBe("/c/runs/r1/steer");
     await send("idle", "steer");

@@ -3,7 +3,7 @@ import {
   DaemonClient as PublicDaemonClient,
   type WebSocketLike,
 } from "@getpaseo/client/internal/daemon-client";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
@@ -19,6 +19,7 @@ import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixtur
 import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
 import { PaseoAdmissionClient } from "./paseo-admission.js";
 import { loadPersistedConfig } from "./persisted-config.js";
+import { Session } from "./session.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -765,5 +766,148 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
       await cp.close();
       await rm(root, { recursive: true, force: true });
     }
+  }
+}, 30_000);
+
+test("AP directory evidence is socket-local and a sent frame can precede rendering", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-ap-socket-"));
+  const cp = await createPaseoAdmissionFixture(root);
+  const listenerTLSDirectory = join(root, "listener");
+  const delivered = vi.spyOn(Session.prototype, "recordDeliveredAgentState");
+  const sockets: WebSocket[] = [];
+  const clients: PublicDaemonClient[] = [];
+  const writes: string[] = [];
+  let daemon: TestPaseoDaemon | undefined;
+  let activeRunId = "r1";
+  const conversation = { conversationId: "c", definitionId: "profile" };
+  try {
+    await cp.workerCertificate(listenerTLSDirectory, "workerops");
+    await Promise.all([
+      copyFile(join(listenerTLSDirectory, "server.pem"), join(listenerTLSDirectory, "tls.crt")),
+      copyFile(join(listenerTLSDirectory, "server.key"), join(listenerTLSDirectory, "tls.key")),
+    ]);
+    const ca = await readFile(join(listenerTLSDirectory, "ca.pem"));
+    const password = randomUUID();
+    cp.workers.set("a.test", {
+      workerId: "ctr-00000000000a",
+      serverId: "srv_00000000000a",
+      password,
+      workerProviders: ["omp"],
+      target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
+      conversations: (suffix, method) => {
+        if (method === "POST") {
+          writes.push(suffix);
+          return suffix === `/c/runs/${activeRunId}/cancel`
+            ? { status: 200, output: { status: "accepted" } }
+            : { status: 409, output: {} };
+        }
+        if (suffix === "") return { status: 200, output: { conversations: [conversation] } };
+        if (suffix === "/definitions") return { status: 200, output: { definitions: [] } };
+        if (suffix === "/c") {
+          return {
+            status: 200,
+            output: {
+              ...conversation,
+              activeRunId,
+              cursor: 0,
+              snapshotCursor: 0,
+              runs: [],
+              events: [],
+            },
+          };
+        }
+        if (activeRunId === "r2" && suffix === "/c/events?after=0") {
+          return {
+            status: 200,
+            output: {
+              cursor: 2,
+              events: [
+                { type: "run", seq: 1, id: "r1", runId: "r1", status: "succeeded" },
+                { type: "run", seq: 2, id: "r2", runId: "r2", status: "running" },
+              ],
+            },
+          };
+        }
+        const cursor = Number(new URLSearchParams(suffix.split("?")[1]).get("after"));
+        return { status: 200, output: { cursor, events: [] } };
+      },
+    });
+    daemon = await createTestPaseoDaemon({
+      paseoAdmission: { ...cp.config, listenerTLSDirectory },
+      paseoHomeRoot: root,
+      staticDir: root,
+      cleanup: false,
+    });
+    for (let i = 0; i < 2; i++) {
+      const client = new PublicDaemonClient({
+        url: `wss://127.0.0.1:${daemon.port}/ws`,
+        clientId: "two-sockets",
+        appVersion: "0.19.2",
+        password,
+        reconnect: { enabled: false },
+        webSocketFactory: (url, options) => {
+          const socket = new WebSocket(url, options?.protocols, {
+            ca,
+            servername: "workerops.test",
+            headers: { ...options?.headers, Host: "a.test" },
+          });
+          sockets.push(socket);
+          return socket as unknown as WebSocketLike;
+        },
+      });
+      clients.push(client);
+      await client.connect();
+    }
+    const [first, second] = clients as [PublicDaemonClient, PublicDaemonClient];
+    const list = { scope: "active", includeBackground: true } as const;
+    await expect.poll(async () => (await first.fetchAgents(list)).entries.length).toBe(1);
+    const [
+      {
+        agent: { id },
+      },
+    ] = (await first.fetchAgents(list)).entries;
+    expect((await first.fetchAgentTimeline(id)).agent?.activeTurn?.turnId).toBe("r1");
+    await expect(second.cancelAgent(id)).rejects.toThrow("conflicts");
+    expect(writes).toEqual([]);
+
+    expect((await second.fetchAgents(list)).entries[0]?.agent.activeTurn?.turnId).toBe("r1");
+    activeRunId = "r2";
+    await expect(second.cancelAgent(id)).rejects.toThrow("conflicts");
+    expect((await second.fetchAgentTimeline(id)).agent?.activeTurn?.turnId).toBe("r2");
+    await expect(first.cancelAgent(id)).rejects.toThrow("conflicts");
+    expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/cancel"]);
+
+    // Pause the client read side while keeping the same physical socket writable.
+    sockets[0]!.pause();
+    let receivedR2 = false;
+    const directory = first.fetchAgents({ ...list, requestId: "held-r2" }).then((page) => {
+      receivedR2 = true;
+      return page;
+    });
+    void directory.catch(() => {});
+    await expect
+      .poll(() =>
+        delivered.mock.calls.some(
+          ([, message]) =>
+            message.type === "fetch_agents_response" &&
+            message.payload.requestId === "held-r2" &&
+            message.payload.entries[0]?.agent.activeTurn?.turnId === "r2",
+        ),
+      )
+      .toBe(true);
+    const stop = first.cancelAgent(id);
+    void stop.catch(() => {});
+    await expect.poll(() => writes.at(-1)).toBe("/c/runs/r2/cancel");
+    expect(receivedR2).toBe(false);
+    sockets[0]!.resume();
+    await expect(stop).resolves.toBeUndefined();
+    expect((await directory).entries[0]?.agent.activeTurn?.turnId).toBe("r2");
+  } finally {
+    delivered.mockRestore();
+    for (const socket of sockets) socket.resume();
+    await Promise.allSettled(clients.map((client) => client.close()));
+    await daemon?.close();
+    await cp.close();
+    await rm(root, { recursive: true, force: true });
   }
 }, 30_000);

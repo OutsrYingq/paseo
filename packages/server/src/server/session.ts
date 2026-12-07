@@ -111,7 +111,11 @@ import {
   type DaemonConfigStore,
   type MutableDaemonConfig,
 } from "./daemon-config-store.js";
-import { AP_CONVERSATION_PROVIDER, ApConversationError } from "./ap-conversations.js";
+import {
+  AP_CONVERSATION_PROVIDER,
+  ApConversationError,
+  isApConversationUnavailable,
+} from "./ap-conversations.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
@@ -966,14 +970,27 @@ export class Session {
       case "agent_status":
         agent = message.payload.info;
         break;
+      case "fetch_agents_response":
+        for (const { agent: entry } of message.payload.entries) {
+          this.recordDeliveredApAgent(source, entry);
+        }
+        return;
       default:
         return;
     }
+    this.recordDeliveredApAgent(source, agent);
+  }
+
+  private recordDeliveredApAgent(source: object, agent: AgentSnapshotPayload | null): void {
     if (agent?.provider !== AP_CONVERSATION_PROVIDER) return;
     let runs = this.deliveredApRuns.get(source);
     if (!runs) this.deliveredApRuns.set(source, (runs = new Map()));
     if (agent.activeTurn && !agent.archivedAt) runs.set(agent.id, agent.activeTurn.turnId);
-    else if (agent.activeTurn === null && agent.status === "idle" && !agent.archivedAt)
+    else if (
+      agent.activeTurn === null &&
+      (agent.status === "idle" || agent.status === "error") &&
+      !agent.archivedAt
+    )
       runs.set(agent.id, null);
     else runs.delete(agent.id);
   }
@@ -1900,7 +1917,7 @@ export class Session {
           signal,
         });
       } catch (error) {
-        if (!(error instanceof ApConversationError) || error.status !== 503) throw error;
+        if (!isApConversationUnavailable(error)) throw error;
         await delay(750, undefined, { signal, ref: false });
       }
     }
@@ -10354,6 +10371,13 @@ export class Session {
       payload: { agentId: record.id, requestId: msg.requestId, accepted: true, error: null },
     });
   }
+
+  private assertApActiveSendBehavior(behavior: AgentMessageBehavior | undefined): void {
+    if (behavior === "queue" || behavior === "interrupt") {
+      throw new Error(`AP conversations do not support ${behavior} during an active Run`);
+    }
+  }
+
   private async operateApConversation(
     record: StoredAgentRecord,
     messageId: string,
@@ -10383,8 +10407,7 @@ export class Session {
         capture: async () => {
           if (observedRunId === undefined || (operation === "stop" && observedRunId === null))
             throw new ApConversationError(409);
-          if (observedRunId && message?.activeTurnBehavior === "interrupt")
-            throw new Error("AP conversations do not support interrupt and replace");
+          if (observedRunId) this.assertApActiveSendBehavior(message?.activeTurnBehavior);
           return observedRunId;
         },
       }),
@@ -10395,8 +10418,7 @@ export class Session {
     } else if (runId === null) {
       await api.startRun(conversationId, { messageId, input: text }, signal);
     } else {
-      if (message?.activeTurnBehavior === "interrupt")
-        throw new Error("AP conversations do not support interrupt and replace");
+      this.assertApActiveSendBehavior(message?.activeTurnBehavior);
       await api.steer(conversationId, runId, { messageId, input: text }, signal);
     }
   }
