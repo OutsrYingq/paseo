@@ -1409,7 +1409,7 @@ export class VoiceAssistantWebSocketServer {
     if (!prepared) return;
     for (const ws of prepared.sockets) {
       this.sendFrameToClient(ws, prepared.payload, prepared.bytes, () => {
-        this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+        this.recordSentJson(ws, message);
       });
     }
   }
@@ -1524,11 +1524,17 @@ export class VoiceAssistantWebSocketServer {
     if (!prepared) throw new Error("Source message delivery unavailable");
     try {
       await this.sendSocketFrame(ws, prepared.payload, prepared.bytes, true);
-      this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+      this.recordSentJson(ws, message);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
       throw err;
     }
+  }
+
+  private recordSentJson(ws: WebSocketLike, message: WSOutboundMessage): void {
+    this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+    if (message.type === "session")
+      this.sessions.get(ws)?.session.recordDeliveredAgentState(ws, message.message);
   }
 
   private sendBinaryToClient(ws: WebSocketLike, frame: Uint8Array, reportRejection = true): void {

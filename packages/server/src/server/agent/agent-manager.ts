@@ -276,6 +276,7 @@ type WorkerResumeOverrides = Pick<
 interface WorkerLoadOptions {
   purpose?: AgentResumePurpose;
   broadcastTimeline?: boolean;
+  signal?: AbortSignal;
   resumeOverrides?: WorkerResumeOverrides;
 }
 
@@ -2383,10 +2384,14 @@ export class AgentManager {
         ...(isApConversation ? { background: false } : {}),
         attention: extractAttention(record),
       },
-      { purpose, workerOverrides: options?.resumeOverrides },
+      { purpose, workerOverrides: options?.resumeOverrides, signal: options?.signal },
       restoringArchive,
     );
-    if (isApConversation) await this.hydrateTimelineFromProvider(record.id, { force: true });
+    if (isApConversation)
+      await this.hydrateTimelineFromProvider(record.id, {
+        force: true,
+        broadcast: options?.broadcastTimeline,
+      });
   }
 
   private assertResumedWorkerHandle(

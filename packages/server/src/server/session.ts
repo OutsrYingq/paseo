@@ -39,6 +39,7 @@ import { v4 as uuidv4 } from "uuid";
 import { lstat, mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
 import { basename, join, resolve, sep } from "path";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
 import { formatPluginSourceReference } from "@getpaseo/protocol/plugin-source-reference";
 import {
@@ -110,7 +111,7 @@ import {
   type DaemonConfigStore,
   type MutableDaemonConfig,
 } from "./daemon-config-store.js";
-import { AP_CONVERSATION_PROVIDER } from "./ap-conversations.js";
+import { AP_CONVERSATION_PROVIDER, ApConversationError } from "./ap-conversations.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
@@ -945,6 +946,41 @@ export class Session {
         "Unrecognized reply contract; application delivery denied",
       ),
   );
+  private readonly deliveredApRuns = new WeakMap<object, Map<string, string | null>>();
+
+  recordDeliveredAgentState(source: object, message: SessionOutboundMessage): void {
+    if (!this.workerHost) return;
+    let agent: AgentSnapshotPayload | null;
+    switch (message.type) {
+      case "agent_update":
+        if (message.payload.kind === "remove") {
+          this.deliveredApRuns.get(source)?.delete(message.payload.agentId);
+          return;
+        }
+        agent = message.payload.agent;
+        break;
+      case "fetch_agent_response":
+      case "fetch_agent_timeline_response":
+        agent = message.payload.agent;
+        break;
+      case "agent_status":
+        agent = message.payload.info;
+        break;
+      default:
+        return;
+    }
+    if (agent?.provider !== AP_CONVERSATION_PROVIDER) return;
+    let runs = this.deliveredApRuns.get(source);
+    if (!runs) this.deliveredApRuns.set(source, (runs = new Map()));
+    if (agent.activeTurn && !agent.archivedAt) runs.set(agent.id, agent.activeTurn.turnId);
+    else if (agent.activeTurn === null && agent.status === "idle" && !agent.archivedAt)
+      runs.set(agent.id, null);
+    else runs.delete(agent.id);
+  }
+
+  private deliveredApRun(source: object | undefined, agentId: string) {
+    return source ? this.deliveredApRuns.get(source)?.get(agentId) : undefined;
+  }
   private readonly browserToolsBroker: SessionOptions["browserToolsBroker"];
   private readonly createNetworkTunnelTicket: SessionOptions["createNetworkTunnelTicket"];
   private readonly clientId: string;
@@ -1838,7 +1874,7 @@ export class Session {
             !record.persistence
           )
             return;
-          await this.loadAgentForHistory(id);
+          await this.retryApTimelineLoad(id, owner.signal);
           if (!owner.signal.aborted)
             await provider.get(record.persistence.sessionId)?.follow(owner.signal);
         };
@@ -1852,6 +1888,22 @@ export class Session {
       }
     }
     return owner;
+  }
+
+  private async retryApTimelineLoad(agentId: string, signal: AbortSignal): Promise<ManagedAgent> {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        return await this.agentManager.loadWorkerAgentSession(agentId, {
+          purpose: "history",
+          broadcastTimeline: true,
+          signal,
+        });
+      } catch (error) {
+        if (!(error instanceof ApConversationError) || error.status !== 503) throw error;
+        await delay(750, undefined, { signal, ref: false });
+      }
+    }
   }
 
   // COMPAT(timelineItemCapabilities): plugin items added in v0.8.0, notifications in v0.7.2.
@@ -3181,7 +3233,7 @@ export class Session {
       this.dispatchAgentObservationMessage(msg, source) ??
       this.dispatchHubExecutionMessage(msg) ??
       this.dispatchCreationMessage(msg, source) ??
-      this.dispatchAgentLifecycleMessage(msg) ??
+      this.dispatchAgentLifecycleMessage(msg, source) ??
       this.dispatchConfigMessage(msg, source) ??
       this.dispatchCheckoutMessage(msg) ??
       this.dispatchWorkspaceLifecycleMessage(msg) ??
@@ -3742,7 +3794,10 @@ export class Session {
     }
   }
 
-  private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchAgentLifecycleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -3761,7 +3816,7 @@ export class Session {
       case "update_agent_request":
         return this.handleUpdateAgentRequest(msg.agentId, msg.name, msg.labels, msg.requestId);
       case "send_agent_message_request":
-        return this.handleSendAgentMessageRequest(msg);
+        return this.handleSendAgentMessageRequest(msg, this.deliveredApRun(source, msg.agentId));
       case "wait_for_finish_request":
         return this.handleWaitForFinish(msg.agentId, msg.requestId, msg.timeoutMs);
       case "create_agent_request":
@@ -3775,7 +3830,11 @@ export class Session {
       case "refresh_scoped_active_agent_request":
         return this.handleRefreshAgentRequest(msg);
       case "cancel_agent_request":
-        return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
+        return this.handleCancelAgentRequest(
+          msg.agentId,
+          this.deliveredApRun(source, msg.agentId),
+          msg.requestId,
+        );
       case "agent_permission_response":
         return this.handleAgentPermissionResponse(msg.agentId, msg.requestId, msg.response);
       case "clear_agent_attention":
@@ -6112,13 +6171,17 @@ export class Session {
     return snapshot;
   }
 
-  private async handleCancelAgentRequest(agentId: string, requestId?: string): Promise<void> {
+  private async handleCancelAgentRequest(
+    agentId: string,
+    observedRunId: string | null | undefined,
+    requestId?: string,
+  ): Promise<void> {
     this.sessionLogger.info({ agentId }, `Cancel request received for agent ${agentId}`);
 
     try {
       const apAgent = await this.readApConversationAgent(agentId);
       if (apAgent) {
-        await this.operateApConversation(apAgent, requestId ?? uuidv4());
+        await this.operateApConversation(apAgent, requestId ?? uuidv4(), observedRunId);
       } else {
         await cancelAgentRunCommand(
           { agentManager: this.agentManager, logger: this.sessionLogger },
@@ -10271,7 +10334,7 @@ export class Session {
   }
 
   private async readApConversationAgent(agentId: string): Promise<StoredAgentRecord | null> {
-    if (!this.logicalHost?.getWorkerRuntime()?.conversationDirectory) return null;
+    if (!this.workerHost) return null;
     const record = await this.agentStorage.get(agentId);
     return record?.provider === AP_CONVERSATION_PROVIDER ? record : null;
   }
@@ -10279,12 +10342,13 @@ export class Session {
   private async sendApConversationMessage(
     record: StoredAgentRecord,
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    observedRunId: string | null | undefined,
   ): Promise<void> {
     await this.assertWorkerAgentMessage(record.id, msg);
     if (!msg.messageId || !msg.text.trim() || msg.images?.length || msg.sessionMode) {
       throw new Error("AP conversations require an identified plain-text message");
     }
-    await this.operateApConversation(record, msg.messageId, msg.text);
+    await this.operateApConversation(record, msg.messageId, observedRunId, msg);
     this.emit({
       type: "send_agent_message_response",
       payload: { agentId: record.id, requestId: msg.requestId, accepted: true, error: null },
@@ -10293,7 +10357,8 @@ export class Session {
   private async operateApConversation(
     record: StoredAgentRecord,
     messageId: string,
-    text?: string,
+    observedRunId: string | null | undefined,
+    message?: { text: string; activeTurnBehavior?: AgentMessageBehavior },
   ): Promise<void> {
     const host = this.logicalHost!;
     const runtime = host.getWorkerRuntime()!;
@@ -10302,32 +10367,43 @@ export class Session {
     requireWorkerWorkspacePath(
       record.workspaceId ? await host.workspaces.get(record.workspaceId) : null,
     );
-    const api = runtime.conversationDirectory!.api;
+    const api = runtime.conversationDirectory?.api;
+    if (!api) throw new Error("AP conversations are currently unavailable");
+    const text = message?.text;
     const signal = AbortSignal.any([host.signal, this.delivery.requestSignal]);
     const operation = text === undefined ? "stop" : "send";
-    // Read the target once at admission. Retransmission reuses the stored target,
-    // even if AP committed the operation but the response was lost.
+    // The connection's observation is captured before the request yields. A receipt
+    // keeps that binding even when the sender reconnects or receives a newer snapshot.
     const runId = await host.admitSend(JSON.stringify([record.id, operation, messageId]), () =>
       runtime.messageReceipts.bindConversationRun({
         agentId: record.id,
         messageId,
         operation,
         text,
-        capture: async () => (await api.head(conversationId, signal)).activeRunId ?? null,
+        capture: async () => {
+          if (observedRunId === undefined || (operation === "stop" && observedRunId === null))
+            throw new ApConversationError(409);
+          if (observedRunId && message?.activeTurnBehavior === "interrupt")
+            throw new Error("AP conversations do not support interrupt and replace");
+          return observedRunId;
+        },
       }),
     );
     if (text === undefined) {
-      if (runId === null) throw new Error("AP conversation has no active Run to stop");
+      if (runId === null) throw new ApConversationError(409);
       await api.cancel(conversationId, runId, messageId, signal);
     } else if (runId === null) {
       await api.startRun(conversationId, { messageId, input: text }, signal);
     } else {
+      if (message?.activeTurnBehavior === "interrupt")
+        throw new Error("AP conversations do not support interrupt and replace");
       await api.steer(conversationId, runId, { messageId, input: text }, signal);
     }
   }
 
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    observedRunId: string | null | undefined,
   ): Promise<void> {
     const resolved = await this.resolveAgentIdentifier(msg.agentId);
     if (!resolved.ok) {
@@ -10347,7 +10423,7 @@ export class Session {
       const agentId = resolved.agentId;
       const apAgent = await this.readApConversationAgent(agentId);
       if (apAgent) {
-        await this.sendApConversationMessage(apAgent, msg);
+        await this.sendApConversationMessage(apAgent, msg, observedRunId);
         return;
       }
       if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);

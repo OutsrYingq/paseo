@@ -294,10 +294,7 @@ export class PaseoAdmissionClient {
 }
 
 export function sameWorkerTarget(
-  a: Pick<
-    PaseoAdmission,
-    "workerId" | "serverId" | "target" | "workerProviders" | "agentConversationsVersion"
-  >,
+  a: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">,
   b: PaseoAdmission,
 ): boolean {
   return (
@@ -306,7 +303,6 @@ export function sameWorkerTarget(
     a.target.podUid === b.target.podUid &&
     a.target.url === b.target.url &&
     a.target.tlsServerName === b.target.tlsServerName &&
-    a.agentConversationsVersion === b.agentConversationsVersion &&
     a.workerProviders.includes("codex") === b.workerProviders.includes("codex") &&
     a.workerProviders.includes("omp") === b.workerProviders.includes("omp")
   );

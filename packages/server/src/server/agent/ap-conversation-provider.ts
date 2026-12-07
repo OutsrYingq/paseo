@@ -13,7 +13,6 @@ import type {
   AgentClient,
   AgentPermissionRequest,
   AgentPermissionResponse,
-  AgentPersistenceHandle,
   AgentStreamEvent,
   AgentTimelineItem,
   FetchCatalogOptions,
@@ -81,9 +80,12 @@ export class ApConversationProvider implements AgentClient {
     throw new Error("Start an AP conversation with a definition, workspace, and initial message");
   }
 
-  async resumeSession(handle: AgentPersistenceHandle): Promise<AgentSession> {
-    const snapshot = await this.api.snapshot(handle.sessionId, this.signal);
-    this.signal.throwIfAborted();
+  async resumeSession(
+    ...[handle, , , options]: Parameters<AgentClient["resumeSession"]>
+  ): Promise<AgentSession> {
+    const signal = options?.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal;
+    const snapshot = await this.api.snapshot(handle.sessionId, signal);
+    signal.throwIfAborted();
     const session = new ApConversationSession(this.api, snapshot, this.signal, this.logger, () => {
       if (this.sessions.get(handle.sessionId) === session) this.sessions.delete(handle.sessionId);
     });

@@ -152,6 +152,7 @@ export class LogicalHost {
       terminalUrl?: string;
       workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
       conversations?: ApConversationTransport;
+      conversationsAvailable?: boolean;
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -222,6 +223,7 @@ export class LogicalHost {
         worker.providers,
         this.logger,
         worker.conversations,
+        worker.conversationsAvailable,
       );
       this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
@@ -465,11 +467,7 @@ interface WorkerGeneration {
   host: LogicalHost;
   version: PaseoObservationVersion;
   revision: number;
-  target: Pick<
-    PaseoAdmission,
-    "workerId" | "serverId" | "target" | "workerProviders" | "agentConversationsVersion"
-  >;
-  agentConversationsRevision?: number;
+  target: Pick<PaseoAdmission, "workerId" | "serverId" | "target" | "workerProviders">;
   closing?: Promise<void>;
 }
 
@@ -570,15 +568,15 @@ export class CentralWorkerHosts {
     state: PaseoWorkerSnapshot["workers"][string],
     reconnected: boolean,
   ): void {
-    if (state.state !== "connected") return;
     if (
-      !reconnected &&
-      generation.agentConversationsRevision === state.agentConversationsRevision
-    ) {
-      return;
-    }
-    generation.agentConversationsRevision = state.agentConversationsRevision;
-    generation.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
+      state.state === "connected" &&
+      (reconnected || state.agentConversationsRevision !== undefined)
+    )
+      generation.host
+        .getWorkerRuntime()
+        ?.conversationDirectory?.reconcile(
+          reconnected ? undefined : state.agentConversationsRevision,
+        );
   }
 
   private schedulePurgeDiscovery(): void {
@@ -736,6 +734,9 @@ export class CentralWorkerHosts {
             prior.host.restoreCodexActivity();
           }
           prior.host.skillsAvailable = admission.workerSkillsVersion === "1";
+          prior.host
+            .getWorkerRuntime()
+            ?.setConversationsAvailable(admission.agentConversationsVersion === "1");
         }
         prior.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
         return {
@@ -753,7 +754,6 @@ export class CentralWorkerHosts {
           serverId: admission.serverId,
           target: admission.target,
           workerProviders: admission.workerProviders,
-          agentConversationsVersion: admission.agentConversationsVersion,
         },
         host: new LogicalHost(
           { scope, serverId: admission.serverId, hostname: authority },
@@ -764,17 +764,11 @@ export class CentralWorkerHosts {
             providers: admission.workerProviders,
             terminalUrl: admission.terminalUrl,
             workerSkillsVersion: admission.workerSkillsVersion,
-            conversations:
-              admission.agentConversationsVersion === "1" &&
-              admission.workerProviders.includes("omp")
-                ? (suffix, operationSignal, payload) =>
-                    this.client.requestAgentConversations(
-                      admission,
-                      suffix,
-                      operationSignal,
-                      payload,
-                    )
-                : undefined,
+            conversations: admission.workerProviders.includes("omp")
+              ? (suffix, operationSignal, payload) =>
+                  this.client.requestAgentConversations(admission, suffix, operationSignal, payload)
+              : undefined,
+            conversationsAvailable: admission.agentConversationsVersion === "1",
           },
           () => this.retire(scope, generation),
           this.workerSends,

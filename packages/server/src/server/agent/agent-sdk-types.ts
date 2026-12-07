@@ -738,6 +738,8 @@ export type AgentResumePurpose = "interactive" | "history";
 export interface AgentResumeSessionOptions {
   /** Defaults to interactive. History loading may be read-only for archived native sessions. */
   purpose?: AgentResumePurpose;
+  /** Cancels a request-owned resume when the provider supports it. */
+  signal?: AbortSignal;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
   /** Explicit changes requested by a Worker Host caller, subject to native validation. */

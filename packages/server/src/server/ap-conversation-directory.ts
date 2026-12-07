@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AgentProfile } from "@getpaseo/protocol/agent-profile";
 import type { Logger } from "pino";
 import {
   AP_CONVERSATION_PROVIDER,
   type ApConversation,
+  ApConversationError,
   type ApConversations,
 } from "./ap-conversations.js";
 import type { StoredAgentRecord } from "./agent/agent-storage.js";
@@ -25,6 +27,8 @@ function conversationAgentId(conversationId: string) {
 export class ApConversationDirectory {
   private listing?: Promise<void>;
   private dirty = false;
+  private revision?: number;
+  private reconciledRevision?: number;
   private mutations = Promise.resolve();
 
   constructor(
@@ -44,23 +48,39 @@ export class ApConversationDirectory {
     }));
   }
 
-  reconcile() {
+  reconcile(revision?: number) {
+    if (
+      revision !== undefined &&
+      revision === this.revision &&
+      (this.listing || (!this.dirty && revision === this.reconciledRevision))
+    )
+      return;
+    this.revision = revision;
     this.dirty = true;
     if (this.listing || this.host.signal.aborted) return;
     const listing = (async () => {
       while (this.dirty && !this.host.signal.aborted) {
         this.dirty = false;
-        const conversations = await this.api.list(this.host.signal);
-        for (const conversation of conversations) {
-          this.host.signal.throwIfAborted();
-          await this.register(conversation).catch((err) => {
-            if (!this.host.signal.aborted) {
-              this.logger.warn(
-                { err, conversationId: conversation.conversationId },
-                "Could not register AP conversation",
-              );
-            }
-          });
+        const requestedRevision = this.revision;
+        try {
+          const conversations = await this.api.list(this.host.signal);
+          let registered = true;
+          for (const conversation of conversations) {
+            this.host.signal.throwIfAborted();
+            await this.register(conversation).catch((err: unknown) => {
+              registered = false;
+              if (!this.host.signal.aborted)
+                this.logger.warn(
+                  { err, conversationId: conversation.conversationId },
+                  "Could not register AP conversation",
+                );
+            });
+          }
+          if (registered) this.reconciledRevision = requestedRevision;
+        } catch (error) {
+          if (!(error instanceof ApConversationError) || error.status !== 503) throw error;
+          this.dirty = true;
+          await delay(750, undefined, { signal: this.host.signal, ref: false });
         }
       }
     })();
@@ -72,7 +92,7 @@ export class ApConversationDirectory {
       })
       .finally(() => {
         this.listing = undefined;
-        if (this.dirty) this.reconcile();
+        if (this.dirty) this.reconcile(this.revision);
       });
   }
 
