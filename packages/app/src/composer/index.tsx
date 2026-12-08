@@ -2120,16 +2120,18 @@ function ComposerContentImpl({
 
   const handleEditQueuedMessage = useCallback(
     (id: string) => {
-      const result = editQueuedComposerMessage({
+      editQueuedComposerMessage({
         agentId,
         messageId: id,
         queue: queueWriter,
+        draft: {
+          replaceText: replaceUserInput,
+          setAttachments: setSelectedAttachments,
+          retry: draftRetry,
+        },
       });
-      if (!result) return;
-      replaceUserInput(result.text);
-      setSelectedAttachments(result.attachments);
     },
-    [agentId, queueWriter, replaceUserInput, setSelectedAttachments],
+    [agentId, draftRetry, queueWriter, replaceUserInput, setSelectedAttachments],
   );
 
   const handleSendQueuedNow = useCallback(

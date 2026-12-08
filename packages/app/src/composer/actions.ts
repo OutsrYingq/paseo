@@ -22,6 +22,7 @@ import {
 } from "@/composer/attachments/submit";
 import { createUserMessage, generateMessageId, type UserMessageItem } from "@/types/stream";
 import type { MessageSubmissionRejectionOutcome } from "@/composer/submission/model";
+import type { ComposerDraftRetry } from "@/composer/submit";
 import type { PickedImageAttachmentInput } from "@/hooks/image-attachment-picker";
 import { i18n } from "@/i18n/i18next";
 
@@ -220,9 +221,11 @@ function isUnknownMessageDelivery(error: unknown): boolean {
 
 export async function dispatchComposerAgentMessage(
   input: DispatchComposerAgentMessageInput,
-): Promise<void> {
+): Promise<"already-delivered" | "submitted"> {
   let options = input.delivery?.retry;
-  if (options && input.submission.hasCanonical?.(input.agentId, options.messageId)) return;
+  if (options && input.submission.hasCanonical?.(input.agentId, options.messageId)) {
+    return "already-delivered";
+  }
   const wirePayload = splitComposerAttachmentsForSubmit(input.attachments, {
     format: input.attachmentSubmitFormat,
   });
@@ -256,12 +259,13 @@ export async function dispatchComposerAgentMessage(
   } catch (error) {
     const outcome = input.submission.reject(input.agentId, clientMessageId);
     if (options && isUnknownMessageDelivery(error)) {
-      if (outcome === "accepted") return;
+      if (outcome === "accepted") return "submitted";
       input.delivery?.onUnknown(options);
     }
     throw error;
   }
   input.submission.accept(input.agentId, clientMessageId);
+  return "submitted";
 }
 
 export interface QueueComposerMessageInput {
@@ -299,18 +303,16 @@ export interface EditQueuedComposerMessageInput {
   agentId: string;
   messageId: string;
   queue: QueueWriter;
+  draft: {
+    replaceText: (text: string) => void;
+    setAttachments: (attachments: UserComposerAttachment[]) => void;
+    retry?: ComposerDraftRetry<ComposerAttachment>;
+  };
 }
 
-export interface EditQueuedComposerMessageResult {
-  text: string;
-  attachments: UserComposerAttachment[];
-}
-
-export function editQueuedComposerMessage(
-  input: EditQueuedComposerMessageInput,
-): EditQueuedComposerMessageResult | null {
+export function editQueuedComposerMessage(input: EditQueuedComposerMessageInput): void {
   const item = input.queue.read(input.agentId).find((q) => q.id === input.messageId);
-  if (!item) return null;
+  if (!item) return;
   input.queue.write((prev) => {
     const next = new Map(prev);
     next.set(
@@ -319,10 +321,12 @@ export function editQueuedComposerMessage(
     );
     return next;
   });
-  return {
-    text: item.text,
-    attachments: userAttachmentsOnly(item.attachments),
-  };
+  const attachments = userAttachmentsOnly(item.attachments);
+  input.draft.replaceText(item.text);
+  input.draft.setAttachments(attachments);
+  // Restoring the editor runs its normal mutation handlers. Hand over the old
+  // delivery only afterwards, so the next real edit invalidates it as usual.
+  if (item.retry) input.draft.retry?.remember(item.retry, item.text, attachments);
 }
 
 export interface SendQueuedComposerMessageNowInput {
@@ -333,12 +337,13 @@ export interface SendQueuedComposerMessageNowInput {
     text: string;
     attachments: ComposerAttachment[];
     delivery: ComposerDeliveryAttempt;
-  }) => Promise<void>;
+  }) => Promise<"already-delivered" | "submitted" | void>;
   failedToSendMessage?: string;
 }
 
 export type SendQueuedComposerMessageNowResult =
   | { status: "missing" }
+  | { status: "already-delivered" }
   | { status: "submitted" }
   | { status: "failed"; errorMessage: string };
 
@@ -357,12 +362,12 @@ export async function sendQueuedComposerMessageNow(
   });
   let retry = item.retry;
   try {
-    await input.submitMessage({
+    const status = await input.submitMessage({
       text: item.text,
       attachments: item.attachments,
       delivery: { retry, onUnknown: (options) => (retry = options) },
     });
-    return { status: "submitted" };
+    return { status: status ?? "submitted" };
   } catch (error) {
     input.queue.write((prev) => {
       const next = new Map(prev);

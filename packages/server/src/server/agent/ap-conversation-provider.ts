@@ -160,17 +160,24 @@ function timelineItem(
         message: `AP Run ${event.runId} · ${event.status ?? "accepted"}${event.revision === undefined ? "" : ` · revision ${event.revision}`}`,
       };
     case "tool": {
+      const status = toolStatus(event.status);
+      const name = event.toolName ?? "Tool";
+      if (status === "running" && runStatus === "unknown")
+        return {
+          type: "notification",
+          level: "info",
+          message: `${name} (${event.id}): result unknown`,
+        };
       const base = {
         type: "tool_call" as const,
         callId: event.id,
-        name: event.toolName ?? "Tool",
+        name,
         detail: {
           type: "unknown" as const,
           input: event.input ?? null,
           output: event.output ?? null,
         },
       };
-      const status = toolStatus(event.status);
       if (status === "failed") return { ...base, status, error: event.text ?? "Tool failed" };
       if (status === "running" && isTerminal(runStatus))
         return { ...base, status: "failed", error: "Tool interrupted; result unknown" };

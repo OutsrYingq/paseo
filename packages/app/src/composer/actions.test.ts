@@ -487,8 +487,8 @@ describe("dispatchComposerAgentMessage", () => {
         queueMessage: () => {
           throw new Error("Unexpected queue");
         },
-        submitMessage: ({ message, attachments, delivery }) =>
-          dispatchComposerAgentMessage({
+        submitMessage: async ({ message, attachments, delivery }) => {
+          await dispatchComposerAgentMessage({
             client,
             agentId,
             activeTurnBehavior: behavior,
@@ -496,7 +496,8 @@ describe("dispatchComposerAgentMessage", () => {
             attachments,
             delivery,
             submission: stream,
-          }),
+          });
+        },
         clearDraft: () => {
           text = "";
         },
@@ -885,16 +886,18 @@ describe("queueComposerMessage", () => {
 });
 
 describe("editQueuedComposerMessage", () => {
-  it("returns null and leaves the queue untouched when the message id is missing", () => {
+  it("does not touch the draft or queue when the message id is missing", () => {
     const queue = createFakeQueue(
       new Map([["agent", [{ id: "other", text: "other", attachments: [] }]]]),
     );
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue });
-    expect(result).toBeNull();
+    const draft = { replaceText: vi.fn(), setAttachments: vi.fn() };
+    editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue, draft });
+    expect(draft.replaceText).not.toHaveBeenCalled();
+    expect(draft.setAttachments).not.toHaveBeenCalled();
     expect(queue.state.get("agent")).toHaveLength(1);
   });
 
-  it("returns the text and only user attachments, removing the queued entry", () => {
+  it("restores the text and only user attachments, removing the queued entry", () => {
     const review = reviewWorkspaceAttachment("Queued snapshot.");
     const image = imageWithId("img-queued-edit");
     const queue = createFakeQueue(
@@ -912,13 +915,65 @@ describe("editQueuedComposerMessage", () => {
       ]),
     );
 
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue });
-    expect(result).toEqual({
-      text: "queued draft",
-      attachments: [{ kind: "image", metadata: image }],
-    });
+    const draft = { replaceText: vi.fn(), setAttachments: vi.fn() };
+    editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue, draft });
+    expect(draft.replaceText).toHaveBeenCalledWith("queued draft");
+    expect(draft.setAttachments).toHaveBeenCalledWith([{ kind: "image", metadata: image }]);
     expect(queue.state.get("agent")).toEqual([]);
   });
+
+  it.each(["unconfirmed", "canonical", "edited"] as const)(
+    "restores an uncertain queue entry and handles its %s resend",
+    async (state) => {
+      const queue = createFakeQueue();
+      const retry = {
+        messageId: "original-send",
+        activeTurnBehavior: "steer" as const,
+        attachments: [],
+      };
+      const item = queueComposerMessage({
+        agentId: "agent",
+        text: "retry me",
+        attachments: [],
+        retry,
+        queue,
+      }).queued!;
+      const draftRetry = new ComposerDraftRetry<ComposerAttachment>();
+      let text = "";
+      const draft = {
+        replaceText: (next: string) => {
+          text = next;
+          draftRetry.invalidate();
+        },
+        setAttachments: () => draftRetry.invalidate(),
+        retry: draftRetry,
+      };
+      editQueuedComposerMessage({ agentId: "agent", messageId: item.id, queue, draft });
+      expect(text).toBe("retry me");
+      if (state === "edited") {
+        draft.replaceText("different text");
+        draft.replaceText("retry me");
+      }
+      const client = createFakeSendClient();
+      const submission = createFakeStream();
+      submission.hasCanonical = (agentId, id) =>
+        state === "canonical" && agentId === "agent" && id === retry.messageId;
+      const result = await dispatchComposerAgentMessage({
+        client,
+        agentId: "agent",
+        text,
+        attachments: [],
+        submission,
+        delivery: { retry: draftRetry.take(text, []), onUnknown: vi.fn() },
+      });
+      const canonical = state === "canonical";
+      expect(result).toBe(canonical ? "already-delivered" : "submitted");
+      expect(client.calls.map((call) => call.options.messageId === retry.messageId)).toEqual(
+        canonical ? [] : [state === "unconfirmed"],
+      );
+      expect(submission.tail.get("agent") ?? []).toHaveLength(canonical ? 0 : 1);
+    },
+  );
 });
 
 describe("sendQueuedComposerMessageNow", () => {

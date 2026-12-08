@@ -189,100 +189,123 @@ test.each([
   }
 });
 
-test("AP tool rows survive live and history serialization, including an interrupted Run", async () => {
-  const owner = new AbortController();
-  const logger = pino({ level: "silent" });
-  const runId = "run";
-  const initial = {
-    conversationId: "conversation",
-    definitionId: "reports",
-    activeRunId: runId,
-    cursor: 0,
-    snapshotCursor: 0,
-    runs: [],
-    events: [],
-  };
-  const toolBase = { type: "tool" as const, runId, toolName: "save_report" };
-  const tools = [
-    { ...toolBase, seq: 1, id: "open", status: "running" },
-    { ...toolBase, seq: 2, id: "done", status: "completed" },
-    { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Report failed" },
-  ];
-  const terminal = { seq: 4, runId, type: "run", id: runId, status: "cancelled" };
-  let drained = false;
-  const api = new ApConversations(async (suffix) => {
-    if (suffix === "/conversation/events?after=0")
-      return { status: 200, output: { cursor: 3, events: tools } };
-    if (suffix === "/conversation/events?after=3")
-      return {
-        status: 200,
-        output: drained ? { cursor: 4, events: [terminal] } : { cursor: 3, events: [] },
-      };
-    expect(suffix).toBe("/conversation/events?after=4");
-    return { status: 200, output: { cursor: 4, events: [] } };
-  });
-  const session = new ApConversationSession(api, initial, owner.signal, logger, () => {});
-  const streamed: AgentStreamEvent[] = [];
-  session.subscribe((event) => streamed.push(event));
-  const expected = tools.map((tool) => ({
-    type: "tool_call",
-    name: "save_report",
-    callId: tool.id,
-    status: tool.status,
-    detail: { type: "unknown", input: null, output: null },
-    error: tool.text ?? null,
-  }));
-  try {
-    await session.refresh(owner.signal);
-    expect(
-      streamed.filter((event) => event.type === "timeline").map(serializeAgentStreamEvent),
-    ).toEqual(
-      expected.map((item) => ({ type: "timeline", provider: "ap-custom", turnId: runId, item })),
-    );
-    expect(await Array.fromAsync(readToolHistory(session))).toEqual(expected);
-
-    const interrupted = {
-      ...expected[0],
-      status: "failed",
-      error: "Tool interrupted; result unknown",
+test.each(["cancelled", "unknown"])(
+  "AP tool rows survive live and history serialization when a Run ends as %s",
+  async (runStatus) => {
+    const owner = new AbortController();
+    const logger = pino({ level: "silent" });
+    const runId = "run";
+    const initial = {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: runId,
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
     };
-    drained = true;
-    await session.refresh(owner.signal);
-    const replacement = streamed.find((event) => event.type === "provider_history_replaced");
-    expect(replacement?.rows.filter((row) => row.item.type === "tool_call")).toEqual(
-      [interrupted, ...expected.slice(1)].map((item) => ({ turnId: runId, item })),
-    );
-
-    // A reconnect can learn the terminal status from the snapshot's Run summary.
-    const reopened = new ApConversationSession(
-      api,
-      {
-        ...initial,
-        activeRunId: undefined,
-        cursor: 4,
-        snapshotCursor: 4,
-        events: tools,
-        runs: [{ runId, status: terminal.status }],
-      },
-      owner.signal,
-      logger,
-      () => {},
-    );
+    const toolBase = { type: "tool" as const, runId, toolName: "save_report" };
+    const tools = [
+      { ...toolBase, seq: 1, id: "open", status: "running" },
+      { ...toolBase, seq: 2, id: "done", status: "completed" },
+      { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Report failed" },
+    ];
+    const terminal = { seq: 4, runId, type: "run", id: runId, status: runStatus };
+    let drained = false;
+    const api = new ApConversations(async (suffix) => {
+      if (suffix === "/conversation/events?after=0")
+        return { status: 200, output: { cursor: 3, events: tools } };
+      if (suffix === "/conversation/events?after=3")
+        return {
+          status: 200,
+          output: drained ? { cursor: 4, events: [terminal] } : { cursor: 3, events: [] },
+        };
+      expect(suffix).toBe("/conversation/events?after=4");
+      return { status: 200, output: { cursor: 4, events: [] } };
+    });
+    const session = new ApConversationSession(api, initial, owner.signal, logger, () => {});
+    const streamed: AgentStreamEvent[] = [];
+    session.subscribe((event) => streamed.push(event));
+    const expected = tools.map((tool) => ({
+      type: "tool_call",
+      name: "save_report",
+      callId: tool.id,
+      status: tool.status,
+      detail: { type: "unknown", input: null, output: null },
+      error: tool.text ?? null,
+    }));
     try {
-      const history = await Array.fromAsync(readToolHistory(reopened));
-      expect(history).toEqual([interrupted, ...expected.slice(1)]);
-    } finally {
-      await reopened.close();
-    }
-  } finally {
-    await session.close();
-  }
-});
+      await session.refresh(owner.signal);
+      expect(
+        streamed.filter((event) => event.type === "timeline").map(serializeAgentStreamEvent),
+      ).toEqual(
+        expected.map((item) => ({ type: "timeline", provider: "ap-custom", turnId: runId, item })),
+      );
+      expect(await Array.fromAsync(readHistoryItems(session))).toEqual(expected);
 
-async function* readToolHistory(session: ApConversationSession) {
+      const unresolvedTool =
+        runStatus === "unknown"
+          ? { type: "notification", level: "info", message: "save_report (open): result unknown" }
+          : { ...expected[0], status: "failed", error: "Tool interrupted; result unknown" };
+      const afterTerminal = [
+        unresolvedTool,
+        ...expected.slice(1),
+        {
+          type: "notification",
+          level: runStatus === "unknown" ? "error" : "info",
+          message: `AP Run ${runId} · ${runStatus}`,
+        },
+      ];
+      drained = true;
+      await session.refresh(owner.signal);
+      const replacement = streamed.find((event) => event.type === "provider_history_replaced");
+      expect(
+        replacement?.rows.map((row) =>
+          serializeAgentStreamEvent({
+            type: "timeline",
+            provider: "ap-custom",
+            ...row,
+          }),
+        ),
+      ).toEqual(
+        afterTerminal.map((item) => ({
+          type: "timeline",
+          provider: "ap-custom",
+          turnId: runId,
+          item,
+        })),
+      );
+
+      // A reconnect can learn the terminal status from the snapshot's Run summary.
+      const reopened = new ApConversationSession(
+        api,
+        {
+          ...initial,
+          activeRunId: undefined,
+          cursor: 4,
+          snapshotCursor: 4,
+          events: tools,
+          runs: [{ runId, status: terminal.status }],
+        },
+        owner.signal,
+        logger,
+        () => {},
+      );
+      try {
+        expect(await Array.fromAsync(readHistoryItems(reopened))).toEqual(afterTerminal);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await session.close();
+    }
+  },
+);
+
+async function* readHistoryItems(session: ApConversationSession) {
   let index = 0;
   for await (const event of session.streamHistory()) {
-    if (event.type !== "timeline" || event.item.type !== "tool_call") continue;
+    if (event.type !== "timeline") continue;
     const row = AgentTimelineEntryPayloadSchema.parse(
       JSON.parse(
         JSON.stringify({
