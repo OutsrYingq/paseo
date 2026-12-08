@@ -226,6 +226,7 @@ export class PaseoAdmissionClient {
       signal,
       { "x-ap-pod-uid": target.target.podUid },
       16 * 1024 * 1024,
+      payload !== undefined,
     );
   }
 
@@ -243,6 +244,7 @@ export class PaseoAdmissionClient {
     parent: AbortSignal | undefined,
     headers: Record<string, string>,
     maxBytes = MAX_RESPONSE_BYTES,
+    conversationWrite = false,
   ): Promise<{ status: number | undefined; output: unknown }> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
@@ -282,6 +284,10 @@ export class PaseoAdmissionClient {
       }
       output = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
     } catch (error) {
+      if (conversationWrite && status !== undefined) {
+        parent?.throwIfAborted();
+        return { status, output: undefined };
+      }
       if (error instanceof AdmissionError) throw error;
       // Once CP sent a rejection, a malformed body remains a rejection.
       const unavailable =

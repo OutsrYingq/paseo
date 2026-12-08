@@ -1,7 +1,12 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { AttachmentMetadata, WorkspaceFileComposerAttachment } from "@/attachments/types";
+import type {
+  AttachmentMetadata,
+  ComposerAttachment,
+  WorkspaceFileComposerAttachment,
+} from "@/attachments/types";
+import { ComposerDraftRetry } from "@/composer/submit";
 import { appendWorkspaceFileAttachment } from "@/attachments/workspace-file";
 import {
   garbageCollectAttachments,
@@ -273,6 +278,18 @@ async function migrateAllLegacyDrafts(): Promise<void> {
   }
 }
 
+// Prepared sends belong to the live draft, not a mounted editor or persisted UI storage.
+const deliveryByDraftKey = new Map<string, ComposerDraftRetry<ComposerAttachment>>();
+
+export function getDraftDelivery(draftKey: string): ComposerDraftRetry<ComposerAttachment> {
+  let delivery = deliveryByDraftKey.get(draftKey);
+  if (!delivery) {
+    delivery = new ComposerDraftRetry();
+    deliveryByDraftKey.set(draftKey, delivery);
+  }
+  return delivery;
+}
+
 export const useDraftStore = create<DraftStore>()(
   persist(
     (set, get) => ({
@@ -327,6 +344,7 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       saveDraftInput: ({ draftKey, draft }) => {
+        deliveryByDraftKey.get(draftKey)?.invalidate();
         set((state) => {
           const existing = state.drafts[draftKey];
           return {
@@ -358,6 +376,7 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       replaceDraftText: ({ draftKey, text }) => {
+        deliveryByDraftKey.get(draftKey)?.invalidate();
         get().editDraftText({ draftKey, text });
         set((state) => ({
           textReplacementRequestByDraftKey: {
@@ -368,6 +387,7 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       markDraftLifecycle: ({ draftKey, lifecycle }) => {
+        if (lifecycle !== "active") deliveryByDraftKey.get(draftKey)?.invalidate();
         set((state) => {
           const existing = state.drafts[draftKey];
           if (!existing || existing.lifecycle === lifecycle) {
@@ -389,6 +409,7 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       clearDraftInput: ({ draftKey, lifecycle }) => {
+        deliveryByDraftKey.get(draftKey)?.invalidate();
         set((state) => {
           const existing = state.drafts[draftKey];
           if (!existing) {
@@ -436,6 +457,7 @@ export const useDraftStore = create<DraftStore>()(
 
       attachWorkspaceFile: async ({ draftKey, attachment }) => {
         await get().hydrateDraftInput({ draftKey });
+        deliveryByDraftKey.get(draftKey)?.invalidate();
         set((state) => {
           const existing = state.drafts[draftKey];
           const draft = toDraftInputIfReady(existing) ?? { text: "", attachments: [] };

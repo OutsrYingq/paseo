@@ -29,6 +29,7 @@ export interface QueuedComposerMessage {
   id: string;
   text: string;
   attachments: ComposerAttachment[];
+  retry?: ComposerDeliveryOptions;
 }
 
 export interface AttachmentPersister {
@@ -81,6 +82,7 @@ export interface ComposerCancelClient {
 }
 
 export interface MessageSubmissionWriter {
+  hasCanonical?: (agentId: string, clientMessageId: string) => boolean;
   begin: (agentId: string, message: UserMessageItem) => void;
   accept: (agentId: string, clientMessageId: string) => void;
   reject: (agentId: string, clientMessageId: string) => MessageSubmissionRejectionOutcome;
@@ -219,10 +221,11 @@ function isUnknownMessageDelivery(error: unknown): boolean {
 export async function dispatchComposerAgentMessage(
   input: DispatchComposerAgentMessageInput,
 ): Promise<void> {
+  let options = input.delivery?.retry;
+  if (options && input.submission.hasCanonical?.(input.agentId, options.messageId)) return;
   const wirePayload = splitComposerAttachmentsForSubmit(input.attachments, {
     format: input.attachmentSubmitFormat,
   });
-  let options = input.delivery?.retry;
   const clientMessageId = options?.messageId ?? generateMessageId();
   const activeTurnBehavior = options ? options.activeTurnBehavior : input.activeTurnBehavior;
   const userMessage = createUserMessage({
@@ -265,6 +268,7 @@ export interface QueueComposerMessageInput {
   agentId: string;
   text: string;
   attachments: ComposerAttachment[];
+  retry?: ComposerDeliveryOptions;
   queue: QueueWriter;
 }
 
@@ -281,6 +285,7 @@ export function queueComposerMessage(input: QueueComposerMessageInput): QueueCom
     id: generateMessageId(),
     text: trimmed,
     attachments: input.attachments,
+    ...(input.retry ? { retry: input.retry } : {}),
   };
   input.queue.write((prev) => {
     const next = new Map(prev);
@@ -324,7 +329,11 @@ export interface SendQueuedComposerMessageNowInput {
   agentId: string;
   messageId: string;
   queue: QueueWriter;
-  submitMessage: (input: { text: string; attachments: ComposerAttachment[] }) => Promise<void>;
+  submitMessage: (input: {
+    text: string;
+    attachments: ComposerAttachment[];
+    delivery: ComposerDeliveryAttempt;
+  }) => Promise<void>;
   failedToSendMessage?: string;
 }
 
@@ -346,13 +355,21 @@ export async function sendQueuedComposerMessageNow(
     );
     return next;
   });
+  let retry = item.retry;
   try {
-    await input.submitMessage({ text: item.text, attachments: item.attachments });
+    await input.submitMessage({
+      text: item.text,
+      attachments: item.attachments,
+      delivery: { retry, onUnknown: (options) => (retry = options) },
+    });
     return { status: "submitted" };
   } catch (error) {
     input.queue.write((prev) => {
       const next = new Map(prev);
-      next.set(input.agentId, [item, ...(prev.get(input.agentId) ?? [])]);
+      next.set(input.agentId, [
+        { ...item, ...(retry ? { retry } : {}) },
+        ...(prev.get(input.agentId) ?? []),
+      ]);
       return next;
     });
     return {

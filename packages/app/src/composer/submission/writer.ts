@@ -2,9 +2,24 @@ import type { MessageSubmissionWriter } from "@/composer/actions";
 import { useSessionStore } from "@/stores/session-store";
 import {
   appendSubmittedUserMessage,
+  isUnreconciledLocalUserMessage,
+  type StreamItem,
   removeSubmittedUserMessage,
   type UserMessageItem,
 } from "@/types/stream";
+
+function hasCanonicalMessage(serverId: string, agentId: string, clientMessageId: string): boolean {
+  const session = useSessionStore.getState().sessions[serverId];
+  if (!session) return false;
+  const isCanonical = (item: StreamItem) =>
+    item.kind === "user_message" &&
+    item.clientMessageId === clientMessageId &&
+    !isUnreconciledLocalUserMessage(item);
+  return (
+    session.agentStreamHead.get(agentId)?.some(isCanonical) === true ||
+    session.agentStreamTail.get(agentId)?.some(isCanonical) === true
+  );
+}
 
 function appendUntrackedSubmission(serverId: string, agentId: string, message: UserMessageItem) {
   const session = useSessionStore.getState().sessions[serverId];
@@ -36,6 +51,7 @@ function removeUntrackedSubmission(
 
 function createUntrackedMessageSubmissionWriter(serverId: string): MessageSubmissionWriter {
   return {
+    hasCanonical: (agentId, messageId) => hasCanonicalMessage(serverId, agentId, messageId),
     begin: (agentId, message) => appendUntrackedSubmission(serverId, agentId, message),
     accept: () => undefined,
     reject: (agentId, clientMessageId) => {
@@ -54,6 +70,7 @@ export function createMessageSubmissionWriter(serverId: string): MessageSubmissi
     return createUntrackedMessageSubmissionWriter(serverId);
   }
   return {
+    hasCanonical: (agentId, messageId) => hasCanonicalMessage(serverId, agentId, messageId),
     begin: (agentId, message) =>
       useSessionStore.getState().beginAgentMessageSubmission(serverId, agentId, message),
     accept: (agentId, clientMessageId) =>

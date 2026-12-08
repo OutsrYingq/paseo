@@ -7,7 +7,7 @@ export class ComposerDraftRetry<TAttachment> {
   private pending?: {
     options: ComposerDeliveryOptions;
     text: string;
-    attachments: readonly TAttachment[];
+    attachmentSnapshot: string;
   };
   revision = 0;
 
@@ -19,17 +19,13 @@ export class ComposerDraftRetry<TAttachment> {
   take(text: string, attachments: readonly TAttachment[]): ComposerDeliveryOptions | undefined {
     const pending = this.pending;
     this.invalidate();
-    if (
-      pending?.text === text &&
-      pending.attachments.length === attachments.length &&
-      attachments.every((attachment, index) => attachment === pending.attachments[index])
-    ) {
+    if (pending?.text === text && pending.attachmentSnapshot === JSON.stringify(attachments)) {
       return pending.options;
     }
   }
 
   remember(options: ComposerDeliveryOptions, text: string, attachments: readonly TAttachment[]) {
-    this.pending = { options, text, attachments };
+    this.pending = { options, text, attachmentSnapshot: JSON.stringify(attachments) };
   }
 }
 

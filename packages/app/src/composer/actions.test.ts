@@ -947,8 +947,8 @@ describe("sendQueuedComposerMessageNow", () => {
       agentId: "agent",
       messageId: "msg-1",
       queue,
-      submitMessage: async (input) => {
-        submitted.push(input);
+      submitMessage: async ({ text, attachments }) => {
+        submitted.push({ text, attachments });
       },
     });
     expect(result).toEqual({ status: "submitted" });
@@ -979,6 +979,57 @@ describe("sendQueuedComposerMessageNow", () => {
     expect(result).toEqual({ status: "failed", errorMessage: "network down" });
     const state = queue.state.get("agent");
     expect(state?.map((m) => m.id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it.each([
+    { name: "first queue dispatch", retry: undefined },
+    {
+      name: "transferred draft",
+      retry: {
+        messageId: "unconfirmed",
+        activeTurnBehavior: "interrupt" as const,
+        attachments: [],
+      },
+    },
+  ])("replays the original wire send after uncertain queue delivery: $name", async ({ retry }) => {
+    const queue = createFakeQueue();
+    const item = queueComposerMessage({
+      agentId: "agent",
+      text: "continue",
+      attachments: [],
+      retry,
+      queue,
+    }).queued!;
+    const submission = createFakeStream();
+    const send = (client: ComposerSendClient) =>
+      sendQueuedComposerMessageNow({
+        agentId: "agent",
+        queue,
+        messageId: item.id,
+        submitMessage: ({ text, attachments, delivery }) =>
+          dispatchComposerAgentMessage({
+            client,
+            agentId: "agent",
+            text,
+            attachments,
+            delivery,
+            submission,
+            activeTurnBehavior: "steer",
+          }),
+      });
+    const unavailable = createFakeSendClient({
+      rejection: new DaemonConnectionError("No response", "DAEMON_REQUEST_TIMEOUT"),
+    });
+    await expect(send(unavailable)).resolves.toEqual({
+      status: "failed",
+      errorMessage: "No response",
+    });
+    expect(unavailable.calls[0]?.options).toMatchObject(retry ?? { activeTurnBehavior: "steer" });
+
+    const accepted = createFakeSendClient();
+    await expect(send(accepted)).resolves.toEqual({ status: "submitted" });
+    expect(accepted.calls[0]?.options).toEqual(unavailable.calls[0]?.options);
+    expect(queue.read("agent")).toEqual([]);
   });
 });
 

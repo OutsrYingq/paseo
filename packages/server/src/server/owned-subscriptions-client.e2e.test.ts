@@ -18,6 +18,7 @@ import { parseStoredAgentRecord } from "./agent/agent-storage.js";
 import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
 import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
 import { PaseoAdmissionClient } from "./paseo-admission.js";
+import { ApConversations } from "./ap-conversations.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import { Session } from "./session.js";
 import {
@@ -187,6 +188,35 @@ test("a restored public SDK timeline leaves missed history to the consumer", asy
     await observer.close();
     await actor.close();
     await daemon.close();
+  }
+});
+
+test("a missing accepted Run receipt is uncertain while an HTTP conflict stays a rejection", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-ap-receipt-"));
+  const cp = await createPaseoAdmissionFixture(root);
+  try {
+    let status = 202;
+    const worker = {
+      workerId: "ctr-00000000000a",
+      serverId: "srv_00000000000a",
+      password: randomUUID(),
+      workerProviders: ["omp"] as const,
+      target: { url: "wss://worker.test/v1/process", podUid: "a", tlsServerName: "worker.test" },
+      conversations: () => ({ status, output: { toJSON: () => undefined } }),
+    };
+    cp.workers.set("a.test", worker);
+    const client = await PaseoAdmissionClient.create(cp.config);
+    const api = new ApConversations((suffix, signal, payload) =>
+      client.requestAgentConversations(worker, suffix, signal, payload),
+    );
+    const send = () =>
+      api.startRun("c", { input: "hello", messageId: "m" }, new AbortController().signal);
+    await expect(send()).rejects.toThrow("operation outcome is unknown");
+    status = 409;
+    await expect(send()).rejects.toThrow("conflicts with its current state");
+  } finally {
+    await cp.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

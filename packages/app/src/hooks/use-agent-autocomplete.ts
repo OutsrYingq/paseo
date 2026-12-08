@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import type { AutocompleteOption, AutocompleteStatus } from "@/components/ui/autocomplete";
 import { findHighlightRanges } from "@/components/ui/highlighted-text-segments";
 import {
+  useAgentCommandContext,
   useAutocompleteCommands,
   type AgentSlashCommand,
   type DraftCommandConfig,
@@ -12,7 +13,6 @@ import {
 } from "@/agent-commands";
 import { orderAutocompleteOptions } from "@/components/ui/autocomplete-utils";
 import { useAutocomplete } from "./use-autocomplete";
-import { useSessionStore } from "@/stores/session-store";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { pluginDisplayName, usePluginList } from "@/plugins/plugin-list";
@@ -440,17 +440,14 @@ function useLoadingRevealed(isMenuOpen: boolean): boolean {
 /** The names command rows and status rows show: the provider's label and each plugin's name. */
 function useCommandSourceNames(input: {
   serverId: string;
-  agentId: string;
+  agentProvider?: string;
   draftConfig: DraftCommandConfig | undefined;
   cwd: string;
   isCommandMenuOpen: boolean;
   commandsState: CommandsState;
   pluginCommandCount: number;
 }): { providerLabel: string | null; pluginNames: ReadonlyMap<string, string> } {
-  const agentProvider = useSessionStore(
-    (state) => state.sessions[input.serverId]?.agents?.get(input.agentId)?.provider,
-  );
-  const provider = input.draftConfig?.provider ?? agentProvider;
+  const provider = input.draftConfig?.provider ?? input.agentProvider;
   // Only a loading or error row names the provider; only plugin rows need plugin names.
   const { entries: providerEntries } = useProvidersSnapshot(input.serverId, {
     cwd: input.cwd,
@@ -511,9 +508,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
     pluginClientSlashCommands = [],
   } = input;
 
-  const agentProvider = useSessionStore(
-    (state) => state.sessions[serverId]?.agents?.get(agentId)?.provider,
-  );
+  const { provider: agentProvider, cwd: agentCwd } = useAgentCommandContext(serverId, agentId);
   const { isDraftContext, queryDraftConfig, canListCommands, leadingOnly } = useMemo(
     () => resolveDraftCommandContext(draft, agentProvider),
     [draft, agentProvider],
@@ -550,14 +545,11 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
 
   const canLoadCommands = resolveCanLoadCommands({ serverId, agentId, isDraftContext });
 
-  const agentCwd = useSessionStore(
-    (state) => state.sessions[serverId]?.agents?.get(agentId)?.cwd ?? "",
-  );
   const autocompleteCwd = useMemo(() => {
     if (isDraftContext) {
       return queryDraftConfig?.cwd ?? "";
     }
-    return agentCwd.trim();
+    return agentCwd?.trim() ?? "";
   }, [agentCwd, isDraftContext, queryDraftConfig]);
 
   const client = useHostRuntimeClient(serverId);
@@ -589,7 +581,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
     !(isCommandMenuOpen && commandsState === "loading" && !isLoadingRevealed);
   const { providerLabel, pluginNames } = useCommandSourceNames({
     serverId,
-    agentId,
+    agentProvider,
     draftConfig: queryDraftConfig,
     cwd: autocompleteCwd,
     isCommandMenuOpen,

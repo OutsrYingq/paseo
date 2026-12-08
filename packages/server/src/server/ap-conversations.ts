@@ -118,7 +118,10 @@ export class ApConversations {
       const result = await this.request(suffix, signal, payload);
       signal.throwIfAborted();
       if (result.status !== status) throw new ApConversationError(result.status);
-      return schema.parse(result.output);
+      const parsed = schema.safeParse(result.output);
+      if (parsed.success) return parsed.data;
+      if (payload !== undefined) throw new ApConversationError(undefined);
+      throw parsed.error;
     } catch (error) {
       signal.throwIfAborted();
       // The transport could have lost the acknowledgement after AP committed
@@ -163,8 +166,7 @@ export class ApConversations {
       202,
       payload,
     );
-    if (result.conversationId !== conversationId)
-      throw new Error("AP returned a different conversation");
+    if (result.conversationId !== conversationId) throw new ApConversationError(undefined);
     return result;
   }
 

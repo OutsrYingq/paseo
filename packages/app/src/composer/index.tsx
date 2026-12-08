@@ -136,7 +136,7 @@ import { resolveActiveSendBehavior } from "./input/state";
 import { useKeyboardActionHandler } from "@/hooks/use-keyboard-action-handler";
 import type { KeyboardActionDefinition } from "@/keyboard/keyboard-action-dispatcher";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
-import { ComposerDraftRetry, submitAgentInput } from "@/composer/submit";
+import { submitAgentInput } from "@/composer/submit";
 import { ComposerRecall } from "@/composer/recall";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { ComposerKeyboardScopeProvider, useComposerKeyboardScope } from "@/composer/keyboard-scope";
@@ -186,7 +186,8 @@ import { readClipboardImage } from "./clipboard-image";
 import { normalizeNativePastedImages, type NativePastedFile } from "./native-pasted-image";
 import { PluginResourceAttachmentPill, usePluginAttachmentPicker } from "@/plugins";
 import { resolveClientSlashCommand, type ClientSlashCommand } from "@/client-slash-commands";
-import { isUnreconciledLocalUserMessage, type StreamItem } from "@/types/stream";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { getDraftDelivery, useDraftStore } from "@/stores/draft-store";
 import {
   appendWorkspaceFileAttachment,
   getWorkspaceFileAttachmentKey,
@@ -1371,25 +1372,15 @@ function ComposerContentImpl({
   const { finePointer: hasFinePointer } = usePointerCapabilities();
   const isDesktopLayout = resolveIsDesktopWebBreakpoint(isCompactLayout);
   const messagePlaceholder = resolveMessagePlaceholder(inputMode, isDesktopLayout, t, placeholder);
-  const { retry: draftRetry } = useMemo(
-    () => ({
-      serverId,
-      agentId,
-      workspaceId,
-      cwd,
-      textSource,
-      replacementKey: textReplacement.key,
-      retry: new ComposerDraftRetry<ComposerAttachment>(),
-    }),
-    [serverId, agentId, workspaceId, cwd, textSource, textReplacement.key],
-  );
-  const currentDraftRetry = useRef(draftRetry);
-  currentDraftRetry.current = draftRetry;
+  const draftKey = onSubmitMessage ? undefined : buildDraftStoreKey({ serverId, agentId });
+  const draftRetry = draftKey ? getDraftDelivery(draftKey) : undefined;
+  const currentTextSource = useRef(textSource);
+  currentTextSource.current = textSource;
   // Desktop publishes draft text after paint; invalidate from the live edit,
   // not from the later store update for the text restored after a failed send.
   const setUserInput = useCallback(
     (text: string) => {
-      draftRetry.invalidate();
+      draftRetry?.invalidate();
       onChangeText(text);
     },
     [draftRetry, onChangeText],
@@ -1411,7 +1402,7 @@ function ComposerContentImpl({
   });
   const setSelectedAttachments = useCallback(
     (updater: AttachmentListUpdater) => {
-      draftRetry.invalidate();
+      draftRetry?.invalidate();
       onChangeAttachments(updater);
     },
     [draftRetry, onChangeAttachments],
@@ -1716,19 +1707,6 @@ function ComposerContentImpl({
         return;
       }
       const session = useSessionStore.getState().sessions[serverId];
-      const retryId = delivery?.retry?.messageId;
-      if (retryId && session) {
-        const isCanonicalRetry = (item: StreamItem) =>
-          item.kind === "user_message" &&
-          item.clientMessageId === retryId &&
-          !isUnreconciledLocalUserMessage(item);
-        if (
-          session.agentStreamHead.get(agentId)?.some(isCanonicalRetry) ||
-          session.agentStreamTail.get(agentId)?.some(isCanonicalRetry)
-        ) {
-          return;
-        }
-      }
       if (!client) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
@@ -1801,6 +1779,7 @@ function ComposerContentImpl({
         agentId,
         text: queuedMessage,
         attachments: queuedAttachments,
+        retry: draftRetry?.take(queuedMessage.trim(), queuedAttachments),
         queue: queueWriter,
       });
       if (!result.queued) return;
@@ -1813,6 +1792,7 @@ function ComposerContentImpl({
     [
       agentId,
       clearSentAttachments,
+      draftRetry,
       queueWriter,
       resetSuppression,
       setSelectedAttachments,
@@ -1837,7 +1817,7 @@ function ComposerContentImpl({
         // Parent-managed submits are still valid submit paths even when the
         // transport is disconnected, because the parent decides the failure mode.
         canSubmit: Boolean(agentId || onSubmitMessage),
-        retry: onSubmitMessage ? undefined : draftRetry,
+        retry: draftRetry,
         queueMessage: ({ message: queuedText, attachments: queuedAttachments }) => {
           queueMessage(queuedText, queuedAttachments);
         },
@@ -1853,13 +1833,19 @@ function ComposerContentImpl({
         },
         clearDraft,
         setUserInput: (text) => {
-          if (currentDraftRetry.current === draftRetry) replaceUserInput(text);
+          if (currentTextSource.current === textSource && messageInputRef.current) {
+            replaceUserInput(text);
+          } else if (draftKey) {
+            useDraftStore.getState().replaceDraftText({ draftKey, text });
+          } else if (currentTextSource.current === textSource) {
+            replaceUserInput(text);
+          }
         },
         setAttachments: (nextAttachments) => {
           setSelectedAttachments(composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments));
         },
         setSendError: (message) => {
-          if (currentDraftRetry.current === draftRetry) setSendError(message);
+          if (currentTextSource.current === textSource) setSendError(message);
         },
         setIsProcessing,
         onSubmitError: (error) => {
@@ -1878,6 +1864,7 @@ function ComposerContentImpl({
       beginSubmit,
       clearDraft,
       completeSubmit,
+      draftKey,
       draftRetry,
       hasExternalContent,
       isAgentRunning,
@@ -1887,6 +1874,7 @@ function ComposerContentImpl({
       replaceUserInput,
       submitBehavior,
       submitMessage,
+      textSource,
       t,
     ],
   );
@@ -2059,7 +2047,7 @@ function ComposerContentImpl({
 
   const handleRemoveAttachment = useCallback(
     (index: number) => {
-      draftRetry.invalidate();
+      draftRetry?.invalidate();
       forgeAutoAttachRef.current?.markForgeAttachmentRemoved(selectedAttachments[index]);
       const didRemoveWorkspaceAttachment = removeAttachment({
         selectedAttachments,
@@ -2152,8 +2140,8 @@ function ComposerContentImpl({
         agentId,
         messageId: id,
         queue: queueWriter,
-        submitMessage: ({ text, attachments: queuedAttachments }) =>
-          submitMessage(text, queuedAttachments),
+        submitMessage: ({ text, attachments: queuedAttachments, delivery }) =>
+          submitMessage(text, queuedAttachments, delivery),
         failedToSendMessage: t("composer.errors.failedToSend"),
       });
       if (result.status === "failed") {

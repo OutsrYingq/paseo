@@ -124,7 +124,23 @@ function permissionResolution(event: ApConversationEvent): AgentPermissionRespon
     };
 }
 
-function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined {
+function toolStatus(status: string | undefined) {
+  switch (status) {
+    case "failed":
+    case "completed":
+      return status;
+    case "cancelled":
+    case "canceled":
+      return "canceled";
+    default:
+      return "running";
+  }
+}
+
+function timelineItem(
+  event: ApConversationEvent,
+  runStatus: string | undefined,
+): AgentTimelineItem | undefined {
   switch (event.type) {
     case "user":
       return {
@@ -148,14 +164,17 @@ function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined
         type: "tool_call" as const,
         callId: event.id,
         name: event.toolName ?? "Tool",
-        detail: { type: "unknown" as const, input: event.input, output: event.output },
+        detail: {
+          type: "unknown" as const,
+          input: event.input ?? null,
+          output: event.output ?? null,
+        },
       };
-      if (event.status === "failed")
-        return { ...base, status: "failed", error: event.text ?? "Tool failed" };
-      if (event.status === "completed") return { ...base, status: "completed", error: null };
-      if (event.status === "cancelled" || event.status === "canceled")
-        return { ...base, status: "canceled", error: null };
-      return { ...base, status: "running", error: null };
+      const status = toolStatus(event.status);
+      if (status === "failed") return { ...base, status, error: event.text ?? "Tool failed" };
+      if (status === "running" && isTerminal(runStatus))
+        return { ...base, status: "failed", error: "Tool interrupted; result unknown" };
+      return { ...base, status, error: null };
     }
     default:
       return undefined;
@@ -170,6 +189,7 @@ export class ApConversationSession implements AgentSession {
   private readonly signal: AbortSignal;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly rows = new Map<string, ApConversationEvent>();
+  private readonly openTools = new Map<string, Set<string>>();
   private readonly pending = new Map<string, ApConversationEvent>();
   private readonly runs = new Map<string, { status: string; revision?: string | number }>();
   private usage?: AgentUsage;
@@ -195,6 +215,7 @@ export class ApConversationSession implements AgentSession {
 
   private load(snapshot: ApConversationSnapshot) {
     this.rows.clear();
+    this.openTools.clear();
     this.lastNonUserRow = undefined;
     this.pending.clear();
     this.runs.clear();
@@ -218,6 +239,7 @@ export class ApConversationSession implements AgentSession {
           ...(event.revision === undefined ? {} : { revision: event.revision }),
         });
       if (isTerminal(event.status)) {
+        this.openTools.delete(event.runId);
         if (this.active === event.runId) this.active = undefined;
         for (const [id, permission] of this.pending)
           if (permission.runId === event.runId) this.pending.delete(id);
@@ -234,11 +256,23 @@ export class ApConversationSession implements AgentSession {
       // Usage-only snapshots share the assistant identity but must not create empty bubbles.
       if (!event.text) return;
     }
+    if (event.type === "tool") this.trackOpenTool(event);
     const key = JSON.stringify([event.runId, event.type, event.id]);
     const previous = this.rows.get(key);
     if (!previous && event.type !== "user") this.lastNonUserRow = key;
     this.rows.set(key, event);
     return previous;
+  }
+
+  private trackOpenTool(event: ApConversationEvent) {
+    const { runId, id, status } = event;
+    let calls = this.openTools.get(runId);
+    if (toolStatus(status) === "running" && !isTerminal(this.runs.get(runId)?.status)) {
+      if (!calls) this.openTools.set(runId, (calls = new Set()));
+      calls.add(id);
+    } else if (calls?.delete(id) && calls.size === 0) {
+      this.openTools.delete(runId);
+    }
   }
 
   private applyUsage({
@@ -307,7 +341,7 @@ export class ApConversationSession implements AgentSession {
 
   private *timelineRows() {
     for (const event of this.rows.values()) {
-      const item = timelineItem(event);
+      const item = timelineItem(event, this.runs.get(event.runId)?.status);
       if (item) yield { item, turnId: event.runId };
     }
   }
@@ -395,17 +429,20 @@ export class ApConversationSession implements AgentSession {
     let replace = false;
     const added: AgentStreamEvent[] = [];
     for (const event of page.events) {
+      if (event.type === "run" && isTerminal(event.status) && this.openTools.has(event.runId))
+        replace = true;
       const previous = this.apply(event);
-      const item = timelineItem(event);
+      const runStatus = this.runs.get(event.runId)?.status;
+      const item = timelineItem(event, runStatus);
       if (!item) {
-        if (previous && timelineItem(previous)) replace = true;
+        if (previous && timelineItem(previous, runStatus)) replace = true;
         continue;
       }
       if (!previous) {
         added.push({ type: "timeline", provider, turnId: event.runId, item });
         continue;
       }
-      if (isDeepStrictEqual(timelineItem(previous), item)) continue;
+      if (isDeepStrictEqual(timelineItem(previous, runStatus), item)) continue;
       if (
         item.type === "assistant_message" &&
         previous.text !== undefined &&
