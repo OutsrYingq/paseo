@@ -1,4 +1,5 @@
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
+import type { ModelUsageObserver } from "../../model-usage/observation.js";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive, validateProviderOptions } from "../provider-options.js";
 import { CodexBackgroundInventory } from "./codex/background-inventory.js";
@@ -373,6 +374,7 @@ interface CodexAppServerProcessPort {
 
 interface CodexAppServerAgentDeps {
   appServerProcess?: CodexAppServerProcessPort;
+  observeModelUsage?: ModelUsageObserver;
   workerBridge?: { launch: (input: WorkerLaunch) => NativeRpcProcess; startupKey: string };
   environment?: Record<string, string>;
   runtimeSettings?: ProviderRuntimeSettings;
@@ -1215,6 +1217,24 @@ export function toAgentUsage(tokenUsage: unknown): AgentUsage | undefined {
     ...(contextWindowUsedTokens !== undefined ? { contextWindowUsedTokens } : {}),
   };
 }
+
+const CodexUsageTokens = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const CodexMeteredUsage = z.object({
+  total: z.object({ totalTokens: CodexUsageTokens }),
+  last: z.object({
+    totalTokens: CodexUsageTokens,
+    inputTokens: CodexUsageTokens,
+    outputTokens: CodexUsageTokens,
+    cachedInputTokens: CodexUsageTokens.optional(),
+    cacheWriteInputTokens: CodexUsageTokens.optional(),
+  }),
+});
+
+const CodexUsageModelReroute = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  toModel: z.string().min(1),
+});
 
 function extractUserText(content: unknown): string | null {
   if (!Array.isArray(content)) return null;
@@ -2889,6 +2909,7 @@ type ParsedCodexNotification =
   | { kind: "turn_started"; turnId: string; threadId: string | null }
   | {
       kind: "turn_completed";
+      turnId: string | null;
       status: string;
       errorMessage: string | null;
       threadId: string | null;
@@ -2907,7 +2928,12 @@ type ParsedCodexNotification =
       threadId: string | null;
     }
   | { kind: "diff_updated"; diff: string; threadId: string | null }
-  | { kind: "token_usage_updated"; tokenUsage: unknown; threadId: string | null }
+  | {
+      kind: "token_usage_updated";
+      tokenUsage: unknown;
+      threadId: string | null;
+      nativeTurnId: unknown;
+    }
   | { kind: "rate_limits_updated"; rateLimits: unknown; threadId: null }
   | { kind: "agent_message_delta"; itemId: string; delta: string; threadId: string | null }
   | { kind: "reasoning_delta"; itemId: string; delta: string; threadId: string | null }
@@ -3076,6 +3102,7 @@ const CodexNotificationSchema = z.union([
     .transform(
       ({ params }): ParsedCodexNotification => ({
         kind: "turn_completed",
+        turnId: params.turn.id ?? null,
         status: params.turn.status,
         errorMessage: params.turn.error?.message ?? null,
         threadId: params.threadId ?? null,
@@ -3163,6 +3190,7 @@ const CodexNotificationSchema = z.union([
         kind: "token_usage_updated",
         tokenUsage: params.tokenUsage,
         threadId: params.threadId ?? null,
+        nativeTurnId: params.turnId,
       }),
     ),
   z.object({ method: z.literal("thread/tokenUsage/updated"), params: z.unknown() }).transform(
@@ -3530,6 +3558,7 @@ const CodexNotificationSchema = z.union([
     .transform(
       ({ params }): ParsedCodexNotification => ({
         kind: "turn_completed",
+        turnId: null,
         status: "interrupted",
         errorMessage: null,
         threadId: getCodexEventThreadId(params),
@@ -3550,6 +3579,7 @@ const CodexNotificationSchema = z.union([
     .transform(
       ({ params }): ParsedCodexNotification => ({
         kind: "turn_completed",
+        turnId: null,
         status: "completed",
         errorMessage: null,
         threadId: getCodexEventThreadId(params),
@@ -3984,6 +4014,9 @@ export class CodexAppServerAgentSession implements AgentSession {
   private warnedInvalidNotificationPayloads = new Set<string>();
   private warnedIncompleteEditToolCallIds = new Set<string>();
   private latestUsage: AgentUsage | undefined;
+  private modelUsageTurn: { threadId: string; model: string; nativeTurnId: string | null } | null =
+    null;
+  private modelUsageWatermark: { threadId: string; totalTokens: number } | null = null;
   private latestPlanResult: { callId: string; text: string; turnId: string | null } | null = null;
   private readonly userMessageTurnIndexes = new Map<string, number>();
   private readonly userMessageTurnIds: string[] = [];
@@ -4275,6 +4308,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         error: error.message,
       });
     }
+    this.modelUsageTurn = null;
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
@@ -5136,9 +5170,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (pendingStart.cancelRequested) {
         throw new AgentTurnStartCanceledError();
       }
+      this.startModelUsageTurn(turnStart.params);
       await this.client.request("turn/start", turnStart.params, TURN_START_TIMEOUT_MS);
       return { turnId };
     } catch (error) {
+      this.modelUsageTurn = null;
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
       this.activeForegroundTurnId = null;
@@ -5813,6 +5849,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (!isCodexAlreadyIdleInterrupt(error)) {
         throw error;
       }
+      this.modelUsageTurn = null;
       this.activeForegroundTurnId = null;
       this.activeClientMessageId = null;
       this.currentTurnId = null;
@@ -6026,6 +6063,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.background.stop();
     const client = this.client;
     this.connectionState = "disconnected";
+    this.modelUsageTurn = null;
+    this.modelUsageWatermark = null;
     this.currentTurnId = null;
     if (client) {
       await client.dispose();
@@ -6423,6 +6462,17 @@ export class CodexAppServerAgentSession implements AgentSession {
         });
       }
       return;
+    }
+    if (method === "model/rerouted" && this.modelUsageTurn) {
+      const reroute = CodexUsageModelReroute.safeParse(params);
+      const turn = this.modelUsageTurn;
+      if (
+        reroute.success &&
+        reroute.data.threadId === turn.threadId &&
+        reroute.data.turnId === turn.nativeTurnId
+      ) {
+        turn.model = reroute.data.toModel;
+      }
     }
     const parsed = CodexNotificationSchema.parse({ method, params });
     this.traceParsedNotification(method, params, parsed);
@@ -7164,6 +7214,12 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.markCurrentThreadSaved(parsed.threadId);
     this.currentTurnId = parsed.turnId;
+    if (
+      this.modelUsageTurn?.nativeTurnId === null &&
+      parsed.threadId === this.modelUsageTurn.threadId
+    ) {
+      this.modelUsageTurn.nativeTurnId = parsed.turnId;
+    }
     const pendingIdentification = this.pendingForegroundTurnIdentification;
     if (
       pendingIdentification &&
@@ -7201,6 +7257,13 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
       this.emitSubAgentActivityUpdate(subAgentCallId, status);
       return;
+    }
+    if (
+      this.modelUsageTurn &&
+      (parsed.threadId === null || parsed.threadId === this.modelUsageTurn.threadId) &&
+      (parsed.turnId === null || parsed.turnId === this.modelUsageTurn.nativeTurnId)
+    ) {
+      this.modelUsageTurn = null;
     }
     this.completePendingRootCompactions();
     // What a turn that was not interrupted leaves running, it left on purpose; no later
@@ -7362,6 +7425,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private handleTokenUsageUpdatedNotification(
     parsed: Extract<ParsedCodexNotification, { kind: "token_usage_updated" }>,
   ): void {
+    this.captureModelUsage(parsed);
     this.latestUsage = toAgentUsage(parsed.tokenUsage);
     if (this.latestUsage) {
       this.notifySubscribers({
@@ -7369,6 +7433,65 @@ export class CodexAppServerAgentSession implements AgentSession {
         provider: CODEX_PROVIDER,
         usage: this.latestUsage,
       });
+    }
+  }
+
+  private startModelUsageTurn(params: Record<string, unknown>): void {
+    if (!this.deps.observeModelUsage || !this.agentId || !this.currentThreadId) return;
+    const mode = toObjectRecord(params.collaborationMode);
+    const model = toObjectRecord(mode?.settings)?.model ?? params.model;
+    if (typeof model === "string" && model) {
+      this.modelUsageTurn = { threadId: this.currentThreadId, model, nativeTurnId: null };
+    }
+  }
+
+  private captureModelUsage(
+    parsed: Extract<ParsedCodexNotification, { kind: "token_usage_updated" }>,
+  ): void {
+    const observe = this.deps.observeModelUsage;
+    const turn = this.modelUsageTurn;
+    const agentId = this.agentId;
+    if (
+      !observe ||
+      !agentId ||
+      !turn?.nativeTurnId ||
+      parsed.threadId !== turn.threadId ||
+      parsed.nativeTurnId !== turn.nativeTurnId
+    ) {
+      return;
+    }
+    const result = CodexMeteredUsage.safeParse(parsed.tokenUsage);
+    if (!result.success) return;
+    const { last, total } = result.data;
+    // Codex's Responses input count includes cache writes; the shared count excludes them.
+    const inputTokens = last.inputTokens - (last.cacheWriteInputTokens ?? 0);
+    if (last.totalTokens > total.totalTokens || inputTokens < (last.cachedInputTokens ?? 0)) {
+      return;
+    }
+    // Codex can emit synthetic context-window updates with no actual input or output.
+    if (
+      !last.totalTokens ||
+      !(last.inputTokens || last.outputTokens || last.cacheWriteInputTokens)
+    ) {
+      return;
+    }
+    const previous = this.modelUsageWatermark;
+    if (previous?.threadId === turn.threadId && total.totalTokens <= previous.totalTokens) return;
+    this.modelUsageWatermark = { threadId: turn.threadId, totalTokens: total.totalTokens };
+
+    try {
+      observe({
+        agentId,
+        model: turn.model,
+        // The thread notification has no per-request status; the turn's outcome may differ.
+        outcome: "unknown",
+        inputTokens,
+        outputTokens: last.outputTokens,
+        cacheReadTokens: last.cachedInputTokens,
+        cacheWriteTokens: last.cacheWriteInputTokens,
+      });
+    } catch (error) {
+      this.logger.warn({ err: error }, "Codex model usage observer failed");
     }
   }
 

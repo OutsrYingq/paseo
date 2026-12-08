@@ -18,6 +18,7 @@ import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
 import { DaemonConfigStore } from "./daemon-config-store.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
+import type { ModelUsageRegistry } from "./model-usage/registry.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import {
   comparePaseoObservations,
@@ -153,6 +154,7 @@ export class LogicalHost {
       workerSkillsVersion?: PaseoAdmission["workerSkillsVersion"];
       conversations?: ApConversationTransport;
       conversationsAvailable?: boolean;
+      modelUsage?: ModelUsageRegistry;
     },
     private readonly onIdle?: () => void,
     readonly workerSends = new WorkerSendQueue(),
@@ -224,6 +226,7 @@ export class LogicalHost {
         this.logger,
         worker.conversations,
         worker.conversationsAvailable,
+        worker.modelUsage,
       );
       this.workspaceGit = new WorkerWorkspaceGit(this);
       this.workspaceOrganization = new WorkerWorkspaceOrganization({
@@ -495,6 +498,7 @@ export class CentralWorkerHosts {
     >,
     private readonly home: string,
     private readonly logger: Logger,
+    private readonly modelUsage?: ModelUsageRegistry,
   ) {
     this.stateWatch = this.watchWorkerStates();
   }
@@ -762,6 +766,7 @@ export class CentralWorkerHosts {
           {
             target: this.client.bridgeTarget(admission),
             providers: admission.workerProviders,
+            modelUsage: this.modelUsage,
             terminalUrl: admission.terminalUrl,
             workerSkillsVersion: admission.workerSkillsVersion,
             conversations: admission.workerProviders.includes("omp")

@@ -199,10 +199,14 @@ function createProviderWithFakeAppServer(
   options?: {
     runtimeSettings?: ConstructorParameters<typeof CodexAppServerAgentClient>[1];
     customProvider?: { id: string; label: string; extends: string };
+    observeModelUsage?: NonNullable<
+      ConstructorParameters<typeof CodexAppServerAgentClient>[2]
+    >["observeModelUsage"];
   },
 ): CodexAppServerAgentClient {
   const provider = new CodexAppServerAgentClient(createTestLogger(), options?.runtimeSettings, {
     customProvider: options?.customProvider,
+    observeModelUsage: options?.observeModelUsage,
     appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
   });
   const internals = castInternals<{
@@ -8439,6 +8443,86 @@ describe("Codex app-server provider", () => {
         contextWindowUsedTokens: 50000,
       },
     });
+  });
+
+  test("meters live Codex requests by cumulative usage, not by repeated last token counts", async () => {
+    const appServer = createFakeCodexAppServer();
+    const observeModelUsage = vi.fn();
+    const provider = createProviderWithFakeAppServer(appServer, { observeModelUsage });
+    const session = await provider.createSession(createConfig(), { agentId: "managed-codex" });
+    const threadId = "thread-1";
+    const notify = (method: string, params: object) => {
+      appServer.child.stdout.write(`${JSON.stringify({ method, params })}\n`);
+    };
+    const last = {
+      totalTokens: 100,
+      inputTokens: 80,
+      outputTokens: 20,
+      cachedInputTokens: 32,
+      cacheWriteInputTokens: 8,
+    };
+    const usage = (
+      totalTokens: number,
+      turnId = "metered-turn",
+      lastUsage = last,
+      usageThreadId = threadId,
+    ) => {
+      notify("thread/tokenUsage/updated", {
+        threadId: usageThreadId,
+        turnId,
+        tokenUsage: { last: lastUsage, total: { totalTokens } },
+      });
+    };
+    const complete = async (turnId: string, status: "failed" | "interrupted") => {
+      const terminal = waitForNextEvent(
+        session,
+        status === "failed" ? "turn_failed" : "turn_canceled",
+      );
+      notify("turn/completed", { threadId, turn: { id: turnId, status } });
+      await terminal;
+    };
+    try {
+      await session.startTurn("exercise model usage");
+      usage(500, "historical-turn");
+      appServer.startsTurn({ threadId, turnId: "metered-turn" });
+      usage(500, "metered-turn", last, "native-child");
+      usage(500, "metered-turn", { ...last, cachedInputTokens: 73 });
+      usage(500, "metered-turn", { ...last, outputTokens: -1 });
+      usage(5000, "metered-turn", {
+        totalTokens: 4500,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+      });
+      usage(500);
+      usage(500); // Replay of the same provider snapshot.
+      notify("model/rerouted", { threadId, turnId: "metered-turn", toModel: "rerouted-model" });
+      usage(600); // A second request with the same last counts.
+      usage(500); // Out-of-order replay after the watermark advanced.
+      await complete("metered-turn", "failed");
+
+      await session.startTurn("exercise watermark across turns");
+      appServer.startsTurn({ threadId, turnId: "next-turn" });
+      usage(600, "next-turn");
+      await complete("next-turn", "interrupted");
+
+      const expected = {
+        agentId: "managed-codex",
+        outcome: "unknown",
+        inputTokens: 72,
+        outputTokens: 20,
+        cacheReadTokens: 32,
+        cacheWriteTokens: 8,
+      };
+      expect(observeModelUsage.mock.calls).toEqual([
+        [{ ...expected, model: "gpt-5.4" }],
+        [{ ...expected, model: "rerouted-model" }],
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
   });
 
   test("streams Codex assistant message deltas and does not replay completed text", async () => {

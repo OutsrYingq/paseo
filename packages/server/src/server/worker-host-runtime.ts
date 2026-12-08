@@ -19,6 +19,7 @@ import { WorkerBrowserGrants } from "./browser-tools/worker-grants.js";
 import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
+import type { ModelUsageRegistry } from "./model-usage/registry.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
@@ -36,6 +37,7 @@ export function createWorkerHostRuntime(
   logger: Logger,
   conversationTransport?: ApConversationTransport,
   conversationsAvailable = false,
+  modelUsage?: ModelUsageRegistry,
 ) {
   const processes = new Set<WorkerBridgeProcess>();
   const browserGrants = new WorkerBrowserGrants(host);
@@ -67,10 +69,15 @@ export function createWorkerHostRuntime(
     ...(installedProviders.includes("codex") && {
       codex: new CodexAppServerAgentClient(logger, undefined, {
         workerBridge: { launch, startupKey: `worker:${host.home}` },
+        observeModelUsage: modelUsage?.observer(host.identity.scope, "codex"),
       }),
     }),
     ...(installedProviders.includes("omp") && {
-      omp: new OmpAgentClient({ logger, launchWorker: launch }),
+      omp: new OmpAgentClient({
+        logger,
+        launchWorker: launch,
+        observeModelUsage: modelUsage?.observer(host.identity.scope, "omp"),
+      }),
     }),
   };
   const registerConversationProvider = () => {

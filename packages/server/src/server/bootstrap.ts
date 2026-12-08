@@ -1,3 +1,4 @@
+import { createModelUsageEndpoint } from "./model-usage/endpoint.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
@@ -593,12 +594,16 @@ export async function createPaseoDaemon(
   const hostMachineKindReady = config.paseoAdmission ? Promise.resolve() : primeHostMachineKind();
   configureGitProcessPolicy(config.git ?? resolveGitProcessPolicy({ env: process.env }));
   const logger = rootLogger.child({ module: "bootstrap" });
+  const modelUsage = config.paseoAdmission
+    ? createModelUsageEndpoint(process.env.PASEO_MODEL_METRICS_PORT)
+    : undefined;
   const logicalHosts =
     config.paseoAdmission &&
     new CentralWorkerHosts(
       await PaseoAdmissionClient.create(config.paseoAdmission),
       config.paseoHome,
       logger,
+      modelUsage?.registry,
     );
   if (!logicalHosts) {
     const obsoleteTimelineDirectory = path.join(config.paseoHome, "agent-timelines");
@@ -1910,6 +1915,7 @@ export async function createPaseoDaemon(
       }
 
       // Start main HTTP server
+      await modelUsage?.start();
       await new Promise<void>((resolve, reject) => {
         const onError = (err: Error) => {
           httpServer.off("listening", onListening);
@@ -2098,6 +2104,7 @@ export async function createPaseoDaemon(
         scriptHealthMonitor.start();
       }
     } catch (error) {
+      await modelUsage?.close();
       localCredential = null;
       if (!logicalHosts) await deleteLocalCredential(config.paseoHome);
       unsubscribePluginProviders();
@@ -2117,6 +2124,7 @@ export async function createPaseoDaemon(
   };
 
   const closeLogicalHosts = async () => {
+    await modelUsage?.close();
     await logicalHosts?.close();
   };
 
