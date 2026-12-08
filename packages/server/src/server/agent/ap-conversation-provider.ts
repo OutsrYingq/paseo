@@ -374,7 +374,7 @@ export class ApConversationSession implements AgentSession {
       provider,
       kind: "tool",
       name: event.toolName ?? "Tool",
-      detail: { type: "unknown", input: event.input, output: event.output },
+      detail: { type: "unknown", input: event.input ?? null, output: event.output ?? null },
     };
   }
   getPendingPermissions() {

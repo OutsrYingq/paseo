@@ -4,6 +4,7 @@
 
 - AgentPlatform Worker Hosts with conversation support expose AP definitions as Profiles, register API conversations in a background workspace, and let Desktop read and continue them with its standard chat controls.
 - AP conversation controls bind to the Run sent to that connection. Discovery and active chat subscriptions recover from temporary AP unavailability.
+- Show AgentPlatform `save_report` approval requests in the standard Desktop permission card when opening a conversation or receiving a live request.
 
 ## 0.18.2 - 2026-11-30
 
