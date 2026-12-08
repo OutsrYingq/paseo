@@ -10,7 +10,28 @@ export type ApConversationTransport = (
 
 const Id = z.string().min(1);
 const Cursor = z.number().int().nonnegative();
-const Definition = z.object({ definitionId: Id, model: Id, title: z.string().optional() });
+const Command = z.object({
+  name: Id,
+  description: z.string().optional(),
+  argumentHint: z.string().optional(),
+  kind: z.enum(["command", "skill"]).optional(),
+});
+const Definition = z.object({
+  definitionId: Id,
+  model: Id,
+  title: z.string().optional(),
+  commands: z.array(Command).optional(),
+});
+const TokenCount = Cursor.optional();
+const Usage = z.object({
+  inputTokens: TokenCount,
+  outputTokens: TokenCount,
+  cacheReadTokens: TokenCount,
+  cacheWriteTokens: TokenCount,
+  contextWindowUsedTokens: TokenCount,
+  contextWindowMaxTokens: TokenCount,
+  thinkingLevel: Id.optional(),
+});
 const Conversation = z.object({ conversationId: Id, definitionId: Id, workspaceId: Id.optional() });
 const Run = z.object({
   runId: Id,
@@ -26,6 +47,7 @@ const Event = Run.omit({ status: true }).extend({
   toolName: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
+  usage: Usage.optional(),
 });
 const Page = z.object({ cursor: Cursor, events: z.array(Event) });
 const Snapshot = Conversation.extend({
@@ -48,11 +70,31 @@ function segment(value: string): string {
 }
 
 export class ApConversationError extends Error {
-  constructor(readonly status: number | undefined) {
-    let message = "AP conversation request failed";
-    if (status === 409) message = "AP conversation operation conflicts with its current state";
-    if (status === 404) message = "AP conversation or Run not found";
-    super(message);
+  constructor(
+    readonly status: number | undefined,
+    detail?: string,
+  ) {
+    super(detail ?? ApConversationError.messageForStatus(status));
+  }
+
+  private static messageForStatus(status: number | undefined) {
+    switch (status) {
+      case 400:
+        return "AP conversation request was rejected as invalid";
+      case 401:
+      case 403:
+        return "AP conversation request was not authorized";
+      case 404:
+        return "AP conversation or Run not found";
+      case 409:
+        return "AP conversation operation conflicts with its current state";
+      case 503:
+        return "AP conversations are temporarily unavailable";
+      case undefined:
+        return "No response from AP; the operation outcome is unknown";
+      default:
+        return `AP conversation request failed (HTTP ${status})`;
+    }
   }
 }
 
@@ -72,10 +114,24 @@ export class ApConversations {
     status = 200,
     payload?: object,
   ): Promise<T> {
-    const result = await this.request(suffix, signal, payload);
-    signal.throwIfAborted();
-    if (result.status !== status) throw new ApConversationError(result.status);
-    return schema.parse(result.output);
+    try {
+      const result = await this.request(suffix, signal, payload);
+      signal.throwIfAborted();
+      if (result.status !== status) throw new ApConversationError(result.status);
+      return schema.parse(result.output);
+    } catch (error) {
+      signal.throwIfAborted();
+      // The transport could have lost the acknowledgement after AP committed
+      // the operation. Do not imply rejection or switch to a different Run.
+      if (
+        payload !== undefined &&
+        error instanceof AdmissionError &&
+        error.code === "temporarily_unavailable"
+      ) {
+        throw new ApConversationError(undefined);
+      }
+      throw error;
+    }
   }
 
   async definitions(signal: AbortSignal) {

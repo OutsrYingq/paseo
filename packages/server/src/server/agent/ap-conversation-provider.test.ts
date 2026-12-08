@@ -5,6 +5,7 @@ import { ApConversations, type ApConversationEvent } from "../ap-conversations.j
 import { serializeAgentStreamEvent } from "../messages.js";
 import { ApConversationSession } from "./ap-conversation-provider.js";
 import type { AgentStreamEvent } from "./agent-sdk-types.js";
+import { AdmissionError } from "../paseo-admission.js";
 
 const pendingReport: ApConversationEvent = {
   type: "permission",
@@ -71,3 +72,98 @@ test.each(["snapshot", "live"] as const)(
     }
   },
 );
+
+test("AP usage-only updates do not create empty bubbles or advertise reasoning traces", async () => {
+  const owner = new AbortController();
+  const assistant = { type: "assistant", id: "answer", runId: "run" } as const;
+  const first = {
+    ...assistant,
+    seq: 1,
+    text: "",
+    usage: { thinkingLevel: "high", contextWindowMaxTokens: 200_000 },
+  };
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix) => ({
+      status: 200,
+      output: {
+        cursor: 4,
+        events:
+          suffix === "/conversation/events?after=1"
+            ? [
+                { ...assistant, seq: 2, text: "Hello" },
+                { ...assistant, seq: 3, text: "Hello world" },
+                {
+                  ...assistant,
+                  seq: 4,
+                  text: "Hello world",
+                  usage: {
+                    inputTokens: 12,
+                    outputTokens: 3,
+                    cacheReadTokens: 4,
+                    cacheWriteTokens: 5,
+                    contextWindowUsedTokens: 15,
+                    contextWindowMaxTokens: 200_000,
+                  },
+                },
+              ]
+            : [],
+      },
+    })),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 1,
+      snapshotCursor: 1,
+      runs: [],
+      events: [first],
+    },
+    owner.signal,
+    pino({ level: "silent" }),
+    () => {},
+  );
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  try {
+    expect(session.capabilities.supportsReasoningStream).toBe(false);
+    expect(await session.getRuntimeInfo()).toMatchObject({ thinkingOptionId: "high" });
+    expect(await session.streamHistory().next()).toMatchObject({ done: true });
+    expect(events).toContainEqual({
+      type: "session_metrics_updated",
+      provider: "ap-custom",
+      metrics: [{ label: "Thinking effort", value: "high" }],
+    });
+    await session.refresh(owner.signal);
+    expect(events.flatMap((event) => (event.type === "timeline" ? [event.item] : []))).toEqual([
+      { type: "assistant_message", messageId: "answer", text: "Hello" },
+      { type: "assistant_message", messageId: "answer", text: " world" },
+    ]);
+    expect(events).toContainEqual({
+      type: "usage_updated",
+      provider: "ap-custom",
+      usage: {
+        inputTokens: 12,
+        outputTokens: 3,
+        cachedInputTokens: 4,
+        contextWindowUsedTokens: 15,
+        contextWindowMaxTokens: 200_000,
+      },
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test("AP control calls distinguish provider errors from ambiguous no-response outcomes", async () => {
+  const signal = new AbortController().signal;
+  const api = new ApConversations(async (suffix) => {
+    if (suffix.endsWith("/steer")) return { status: 500, output: {} };
+    throw new AdmissionError("temporarily_unavailable");
+  });
+  await expect(
+    api.steer("conversation", "run", { input: "please adjust", messageId: "steer" }, signal),
+  ).rejects.toThrow("HTTP 500");
+  await expect(api.cancel("conversation", "run", "stop", signal)).rejects.toThrow(
+    "operation outcome is unknown",
+  );
+});

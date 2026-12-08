@@ -2858,6 +2858,23 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
           }
           return { status: 409, output: {} };
         }
+        if (suffix === "/definitions") {
+          return {
+            status: 200,
+            output: {
+              definitions: [
+                {
+                  definitionId: "profile",
+                  model: "test",
+                  commands: [
+                    { name: "compact", kind: "command" },
+                    { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+                  ],
+                },
+              ],
+            },
+          };
+        }
         if (suffix === "/c") {
           if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
           return {
@@ -2916,6 +2933,18 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       conversationId: "c",
       definitionId: "profile",
     });
+    await request({ type: "list_commands_request", agentId, requestId: "commands" });
+    expect(messages.at(-1)).toMatchObject({
+      type: "list_commands_response",
+      payload: {
+        commands: [
+          { name: "compact", kind: "command", description: "", argumentHint: "" },
+          { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+        ],
+        error: null,
+      },
+    });
+    expect(snapshotAttempts).toBe(0);
     await request({
       type: "agent.timeline.set_subscription.request",
       agentIds: [agentId],
@@ -2958,6 +2987,18 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       });
     }
     expect(writes).toEqual([]);
+    await request({
+      type: "send_agent_message_request",
+      agentId,
+      requestId: "active-command",
+      messageId: "active-command",
+      text: "/skill:daily today",
+      activeTurnBehavior: "steer",
+    });
+    expect(messages.at(-1)).toMatchObject({
+      payload: { accepted: false, error: expect.stringContaining("idle conversation") },
+    });
+    expect(writes).toEqual([]);
     activeRunId = "r2";
     await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
     expect(messages.at(-1)).toMatchObject({
@@ -2974,6 +3015,12 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(messages.at(-1)).toMatchObject({
       payload: { agent: { status: "error", activeTurn: null } },
     });
+    await request({ type: "cancel_agent_request", agentId, requestId: "idle-stop" });
+    expect(messages.at(-1)).toMatchObject({
+      type: "cancel_agent_response",
+      payload: { error: null },
+    });
+    expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
     await send("steer", "steer");
     expect(writes.at(-1)).toBe("/c/runs/r1/steer");
     await send("idle", "steer");

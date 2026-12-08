@@ -8,6 +8,7 @@ import {
   isApConversationUnavailable,
   type ApConversations,
 } from "./ap-conversations.js";
+import type { AgentSlashCommand } from "./agent/agent-sdk-types.js";
 import type { StoredAgentRecord } from "./agent/agent-storage.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
@@ -30,6 +31,7 @@ export class ApConversationDirectory {
   private revision?: number;
   private reconciledRevision?: number;
   private mutations = Promise.resolve();
+  private lastProfiles?: AgentProfile[];
 
   constructor(
     readonly api: ApConversations,
@@ -38,13 +40,36 @@ export class ApConversationDirectory {
   ) {}
 
   async profiles(signal: AbortSignal): Promise<AgentProfile[]> {
+    try {
+      const definitions = await this.api.definitions(AbortSignal.any([this.host.signal, signal]));
+      const profiles = definitions.map(({ definitionId, model, title }) => ({
+        id: `${AP_CONVERSATION_PROVIDER}:${definitionId}`,
+        name: title ?? definitionId,
+        provider: AP_CONVERSATION_PROVIDER,
+        model,
+        options: { definitionId },
+      }));
+      this.lastProfiles = profiles;
+      return profiles;
+    } catch (err) {
+      signal.throwIfAborted();
+      this.host.signal.throwIfAborted();
+      if (!this.lastProfiles || !isApConversationUnavailable(err)) throw err;
+      this.logger.warn({ err }, "Could not refresh AP agent profiles; retaining last observation");
+      return this.lastProfiles;
+    }
+  }
+
+  async listCommands(definitionId: string, signal: AbortSignal): Promise<AgentSlashCommand[]> {
     const definitions = await this.api.definitions(AbortSignal.any([this.host.signal, signal]));
-    return definitions.map(({ definitionId, model, title }) => ({
-      id: `${AP_CONVERSATION_PROVIDER}:${definitionId}`,
-      name: title ?? definitionId,
-      provider: AP_CONVERSATION_PROVIDER,
-      model,
-      options: { definitionId },
+    const commands = definitions.find(
+      (definition) => definition.definitionId === definitionId,
+    )?.commands;
+    return (commands ?? []).map(({ name, description = "", argumentHint = "", kind }) => ({
+      name,
+      description,
+      argumentHint,
+      kind,
     }));
   }
 
