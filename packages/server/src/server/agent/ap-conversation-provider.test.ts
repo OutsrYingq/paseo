@@ -1,4 +1,7 @@
-import { AgentPermissionRequestPayloadSchema } from "@getpaseo/protocol/messages";
+import {
+  AgentPermissionRequestPayloadSchema,
+  SessionOutboundMessageSchema,
+} from "@getpaseo/protocol/messages";
 import pino from "pino";
 import { expect, test } from "vitest";
 import { ApConversations, type ApConversationEvent } from "../ap-conversations.js";
@@ -72,6 +75,118 @@ test.each(["snapshot", "live"] as const)(
     }
   },
 );
+
+test.each([
+  { arrival: "live", decision: "allow" },
+  { arrival: "live", decision: "deny" },
+  { arrival: "live", decision: undefined },
+  { arrival: "snapshot", decision: "allow" },
+  { arrival: "snapshot", decision: "deny" },
+  { arrival: "snapshot", decision: undefined },
+])("AP permission decision $decision via $arrival", async ({ arrival, decision }) => {
+  const owner = new AbortController();
+  const terminal: ApConversationEvent = {
+    type: "run",
+    id: pendingReport.runId,
+    runId: pendingReport.runId,
+    seq: 2,
+    status: "failed",
+  };
+  const events = [terminal];
+  if (decision) {
+    events.push({
+      ...pendingReport,
+      seq: 3,
+      status: "resolved",
+      output: { decision, reason: decision === "deny" ? "expired" : "operator_decision" },
+    });
+  }
+  const cursor = events.at(-1)!.seq;
+  const initial = {
+    conversationId: "conversation",
+    definitionId: "reports",
+    activeRunId: pendingReport.runId,
+    cursor: 1,
+    snapshotCursor: 1,
+    runs: [],
+    events: [pendingReport],
+  };
+  const snapshot = {
+    ...initial,
+    activeRunId: undefined,
+    cursor,
+    snapshotCursor: cursor,
+    events: [pendingReport, ...events],
+  };
+  const api = new ApConversations(async (suffix) => {
+    if (suffix === "/conversation") return { status: 200, output: snapshot };
+    if (suffix === "/conversation/events?after=1") {
+      if (arrival === "snapshot") return { status: 409, output: {} };
+      return { status: 200, output: { cursor, events } };
+    }
+    expect(suffix).toBe(`/conversation/events?after=${cursor}`);
+    return { status: 200, output: { cursor, events: [] } };
+  });
+  const logger = pino({ level: "silent" });
+  const session = new ApConversationSession(api, initial, owner.signal, logger, () => {});
+  const streamed: AgentStreamEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  try {
+    expect(session.getPendingPermissions()).toEqual([reportApproval]);
+    await session.refresh(owner.signal);
+    expect(session.getPendingPermissions()).toEqual([]);
+    const resolved = streamed.filter((event) => event.type === "permission_resolved");
+    if (decision) {
+      const resolution =
+        decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: "expired" };
+      expect(resolved.map(serializeAgentStreamEvent)).toEqual([
+        {
+          type: "permission_resolved",
+          provider: "ap-custom",
+          requestId: reportApproval.id,
+          resolution,
+        },
+      ]);
+      const feed = {
+        type: "agent_permission_resolved",
+        payload: {
+          agentId: "agent",
+          requestId: reportApproval.id,
+          resolution: resolved[0]?.resolution,
+        },
+      };
+      expect(SessionOutboundMessageSchema.parse(feed)).toEqual({
+        ...feed,
+        payload: { ...feed.payload, resolution },
+      });
+    } else {
+      expect(resolved).toEqual([]);
+      const withdrawn = streamed.filter((event) => event.type === "provider_permission_withdrawn");
+      expect(withdrawn).toEqual([
+        {
+          type: "provider_permission_withdrawn",
+          provider: "ap-custom",
+          requestId: reportApproval.id,
+          turnId: pendingReport.runId,
+        },
+      ]);
+      expect(withdrawn.map(serializeAgentStreamEvent)).toEqual([null]);
+    }
+
+    const reopened = new ApConversationSession(api, snapshot, owner.signal, logger, () => {});
+    try {
+      const replayed: AgentStreamEvent[] = [];
+      reopened.subscribe((event) => replayed.push(event));
+      await reopened.refresh(owner.signal);
+      expect(reopened.getPendingPermissions()).toEqual([]);
+      expect(replayed).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await session.close();
+  }
+});
 
 test("AP usage-only updates do not create empty bubbles or advertise reasoning traces", async () => {
   const owner = new AbortController();

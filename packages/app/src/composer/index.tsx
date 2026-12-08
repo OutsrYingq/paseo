@@ -101,6 +101,7 @@ import {
   toggleForgeAttachmentFromPicker,
   uploadFileAttachments,
   type AttachmentPersister,
+  type ComposerDeliveryAttempt,
   type QueueWriter,
   type QueuedComposerMessage,
 } from "@/composer/actions";
@@ -135,7 +136,7 @@ import { resolveActiveSendBehavior } from "./input/state";
 import { useKeyboardActionHandler } from "@/hooks/use-keyboard-action-handler";
 import type { KeyboardActionDefinition } from "@/keyboard/keyboard-action-dispatcher";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
-import { submitAgentInput } from "@/composer/submit";
+import { ComposerDraftRetry, submitAgentInput } from "@/composer/submit";
 import { ComposerRecall } from "@/composer/recall";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { ComposerKeyboardScopeProvider, useComposerKeyboardScope } from "@/composer/keyboard-scope";
@@ -185,6 +186,7 @@ import { readClipboardImage } from "./clipboard-image";
 import { normalizeNativePastedImages, type NativePastedFile } from "./native-pasted-image";
 import { PluginResourceAttachmentPill, usePluginAttachmentPicker } from "@/plugins";
 import { resolveClientSlashCommand, type ClientSlashCommand } from "@/client-slash-commands";
+import { isUnreconciledLocalUserMessage, type StreamItem } from "@/types/stream";
 import {
   appendWorkspaceFileAttachment,
   getWorkspaceFileAttachmentKey,
@@ -1369,7 +1371,29 @@ function ComposerContentImpl({
   const { finePointer: hasFinePointer } = usePointerCapabilities();
   const isDesktopLayout = resolveIsDesktopWebBreakpoint(isCompactLayout);
   const messagePlaceholder = resolveMessagePlaceholder(inputMode, isDesktopLayout, t, placeholder);
-  const setUserInput = onChangeText;
+  const { retry: draftRetry } = useMemo(
+    () => ({
+      serverId,
+      agentId,
+      workspaceId,
+      cwd,
+      textSource,
+      replacementKey: textReplacement.key,
+      retry: new ComposerDraftRetry<ComposerAttachment>(),
+    }),
+    [serverId, agentId, workspaceId, cwd, textSource, textReplacement.key],
+  );
+  const currentDraftRetry = useRef(draftRetry);
+  currentDraftRetry.current = draftRetry;
+  // Desktop publishes draft text after paint; invalidate from the live edit,
+  // not from the later store update for the text restored after a failed send.
+  const setUserInput = useCallback(
+    (text: string) => {
+      draftRetry.invalidate();
+      onChangeText(text);
+    },
+    [draftRetry, onChangeText],
+  );
   const workspaceAttachments = useWorkspaceAttachmentsForScopes(attachmentScopeKeys);
   const {
     selectedAttachments,
@@ -1385,7 +1409,13 @@ function ComposerContentImpl({
     workspaceAttachments,
     onOpenWorkspaceAttachment,
   });
-  const setSelectedAttachments = onChangeAttachments;
+  const setSelectedAttachments = useCallback(
+    (updater: AttachmentListUpdater) => {
+      draftRetry.invalidate();
+      onChangeAttachments(updater);
+    },
+    [draftRetry, onChangeAttachments],
+  );
   const checkoutStatusQuery = useCheckoutStatusQuery({ serverId, cwd });
   const supportsForgeSearch = useSessionStore(
     (state) => state.sessions[serverId]?.serverInfo?.features?.forgeSearch === true,
@@ -1464,22 +1494,22 @@ function ComposerContentImpl({
         messageInputRef.current.replaceText(text, selection);
         return;
       }
-      onChangeText(text);
+      setUserInput(text);
     },
-    [onChangeText],
+    [setUserInput],
   );
 
   const insertUserInput = useCallback(
     (text: string) => {
       const input = messageInputRef.current;
       if (!input) {
-        onChangeText(textSource.getSnapshot() + text);
+        setUserInput(textSource.getSnapshot() + text);
         return;
       }
       const inserted = insertAtSelection(input.getInputSnapshot(), text);
       input.replaceText(inserted.text, inserted.selection);
     },
-    [onChangeText, textSource],
+    [setUserInput, textSource],
   );
   const isInputLive = useIsInputLive(messageInputRef);
   const isPanelActive = useRetainedPanelActive();
@@ -1617,17 +1647,6 @@ function ComposerContentImpl({
 
   const { pickImages } = useImageAttachmentPicker();
   const { pickFiles } = useFilePicker();
-  const agentIdRef = useRef(agentId);
-  const sendAgentMessageRef = useRef<
-    | ((
-        agentId: string,
-        text: string,
-        attachments: ComposerAttachment[],
-        activeTurnBehavior: "interrupt" | "steer",
-      ) => Promise<void>)
-    | null
-  >(null);
-  const onSubmitMessageRef = useRef(onSubmitMessage);
 
   const addImages = useCallback(
     (images: ImageAttachment[]) => {
@@ -1686,64 +1705,64 @@ function ComposerContentImpl({
   }, [focusInput, onFocusInput]);
 
   const submitMessage = useCallback(
-    async (text: string, submitAttachments: ComposerAttachment[]) => {
+    async (
+      text: string,
+      submitAttachments: ComposerAttachment[],
+      delivery?: ComposerDeliveryAttempt,
+    ) => {
       onMessageSent?.();
-      if (onSubmitMessageRef.current) {
-        await onSubmitMessageRef.current({ text, attachments: submitAttachments, cwd });
+      if (onSubmitMessage) {
+        await onSubmitMessage({ text, attachments: submitAttachments, cwd });
         return;
       }
-      if (!sendAgentMessageRef.current) {
-        throw new Error(t("workspace.terminal.hostDisconnected"));
+      const session = useSessionStore.getState().sessions[serverId];
+      const retryId = delivery?.retry?.messageId;
+      if (retryId && session) {
+        const isCanonicalRetry = (item: StreamItem) =>
+          item.kind === "user_message" &&
+          item.clientMessageId === retryId &&
+          !isUnreconciledLocalUserMessage(item);
+        if (
+          session.agentStreamHead.get(agentId)?.some(isCanonicalRetry) ||
+          session.agentStreamTail.get(agentId)?.some(isCanonicalRetry)
+        ) {
+          return;
+        }
       }
-      await sendAgentMessageRef.current(
-        agentIdRef.current,
-        text,
-        submitAttachments,
-        appSettings.sendBehavior === "steer" ? "steer" : "interrupt",
-      );
-    },
-    [appSettings.sendBehavior, cwd, onMessageSent, t],
-  );
-
-  useEffect(() => {
-    agentIdRef.current = agentId;
-  }, [agentId]);
-
-  useEffect(() => {
-    sendAgentMessageRef.current = async (
-      targetAgentId: string,
-      text: string,
-      sendAttachments: ComposerAttachment[],
-      activeTurnBehavior: "interrupt" | "steer",
-    ) => {
       if (!client) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
       await dispatchComposerAgentMessage({
         client,
-        agentId: targetAgentId,
+        agentId,
         text,
-        attachments: sendAttachments,
+        attachments: submitAttachments,
+        delivery,
         attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({
           supportsForgeAttachments: supportsForgeSearch,
         }),
         submission: createMessageSubmissionWriter(serverId),
-        activeTurnBehavior,
+        activeTurnBehavior: appSettings.sendBehavior === "steer" ? "steer" : "interrupt",
         activeTurnId:
-          activeTurnBehavior === "steer"
-            ? (selectAgentTurnPresentation(
-                useSessionStore.getState().sessions[serverId],
-                targetAgentId,
-              ).turnId ?? undefined)
+          appSettings.sendBehavior === "steer"
+            ? (selectAgentTurnPresentation(session, agentId).turnId ?? undefined)
             : undefined,
       });
       onAttentionPromptSend?.();
-    };
-  }, [appSettings.sendBehavior, client, onAttentionPromptSend, serverId, supportsForgeSearch, t]);
-
-  useEffect(() => {
-    onSubmitMessageRef.current = onSubmitMessage;
-  }, [onSubmitMessage]);
+    },
+    [
+      agentId,
+      appSettings.sendBehavior,
+      client,
+      cwd,
+      onAttentionPromptSend,
+      onMessageSent,
+      onSubmitMessage,
+      serverId,
+      supportsForgeSearch,
+      t,
+    ],
+  );
 
   const hasActiveTurn = useSessionStore(
     (state) => selectAgentTurnPresentation(state.sessions[serverId], agentId).isActive,
@@ -1817,22 +1836,31 @@ function ComposerContentImpl({
         isAgentRunning,
         // Parent-managed submits are still valid submit paths even when the
         // transport is disconnected, because the parent decides the failure mode.
-        canSubmit: Boolean(sendAgentMessageRef.current || onSubmitMessageRef.current),
+        canSubmit: Boolean(agentId || onSubmitMessage),
+        retry: onSubmitMessage ? undefined : draftRetry,
         queueMessage: ({ message: queuedText, attachments: queuedAttachments }) => {
           queueMessage(queuedText, queuedAttachments);
         },
-        submitMessage: async ({ message: submitText, attachments: submitAttachments }) => {
+        submitMessage: async ({
+          message: submitText,
+          attachments: submitAttachments,
+          delivery,
+        }) => {
           if (submitBehavior !== "preserve-and-lock") {
             beginSubmit(submitAttachments);
           }
-          await submitMessage(submitText, submitAttachments);
+          await submitMessage(submitText, submitAttachments, delivery);
         },
         clearDraft,
-        setUserInput: replaceUserInput,
+        setUserInput: (text) => {
+          if (currentDraftRetry.current === draftRetry) replaceUserInput(text);
+        },
         setAttachments: (nextAttachments) => {
           setSelectedAttachments(composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments));
         },
-        setSendError,
+        setSendError: (message) => {
+          if (currentDraftRetry.current === draftRetry) setSendError(message);
+        },
         setIsProcessing,
         onSubmitError: (error) => {
           console.error("[AgentInput] Failed to send message:", error);
@@ -1845,13 +1873,16 @@ function ComposerContentImpl({
       });
     },
     [
+      agentId,
       allowEmptySubmit,
       beginSubmit,
       clearDraft,
       completeSubmit,
+      draftRetry,
       hasExternalContent,
       isAgentRunning,
       queueMessage,
+      onSubmitMessage,
       setSelectedAttachments,
       replaceUserInput,
       submitBehavior,
@@ -2028,6 +2059,7 @@ function ComposerContentImpl({
 
   const handleRemoveAttachment = useCallback(
     (index: number) => {
+      draftRetry.invalidate();
       forgeAutoAttachRef.current?.markForgeAttachmentRemoved(selectedAttachments[index]);
       const didRemoveWorkspaceAttachment = removeAttachment({
         selectedAttachments,
@@ -2040,7 +2072,7 @@ function ComposerContentImpl({
         removeComposerAttachmentAtIndex({ attachments: prev, index, deleteAttachments }),
       );
     },
-    [removeAttachment, selectedAttachments, setSelectedAttachments],
+    [draftRetry, removeAttachment, selectedAttachments, setSelectedAttachments],
   );
 
   const handleOpenAttachment = useCallback(
@@ -2058,7 +2090,7 @@ function ComposerContentImpl({
   );
 
   const handleCancelAgent = useCallback(() => {
-    const targetAgentId = agentIdRef.current;
+    const targetAgentId = agentId;
     const cancellation = cancelComposerAgent({
       client,
       agentId: targetAgentId,
@@ -2079,7 +2111,7 @@ function ComposerContentImpl({
         getHostRuntimeStore().settleAgentCancellation(serverId, targetAgentId, requestId);
       });
     messageInputRef.current?.focus();
-  }, [client, isAgentRunning, isCancellingAgent, isConnected, serverId]);
+  }, [agentId, client, isAgentRunning, isCancellingAgent, isConnected, serverId]);
 
   const focusMessageInputForKeyboardAction = useCallback(() => {
     focusMessageInputWithPlatformStrategy(messageInputRef);
@@ -2114,7 +2146,7 @@ function ComposerContentImpl({
 
   const handleSendQueuedNow = useCallback(
     async (id: string) => {
-      if (!sendAgentMessageRef.current && !onSubmitMessageRef.current) return;
+      if (!agentId && !onSubmitMessage) return;
       // Reuse the regular send path; server-side send atomically interrupts any active run.
       const result = await sendQueuedComposerMessageNow({
         agentId,
@@ -2128,7 +2160,7 @@ function ComposerContentImpl({
         setSendError(result.errorMessage);
       }
     },
-    [agentId, queueWriter, submitMessage, t],
+    [agentId, onSubmitMessage, queueWriter, submitMessage, t],
   );
 
   const handleQueue = useCallback(

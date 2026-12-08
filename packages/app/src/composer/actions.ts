@@ -1,3 +1,4 @@
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type { SelectedFile } from "@/attachments/selected-file";
 import { prepareImageAttachmentsForSend } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
@@ -66,6 +67,13 @@ export interface ComposerSendClient {
     error: string | null;
   }>;
   getLastServerInfoMessage: () => { features?: { uploadedImageAttachments?: boolean } } | null;
+}
+
+export type ComposerDeliveryOptions = Parameters<ComposerSendClient["sendAgentMessage"]>[2];
+
+export interface ComposerDeliveryAttempt {
+  retry?: ComposerDeliveryOptions;
+  onUnknown: (options: ComposerDeliveryOptions) => void;
 }
 
 export interface ComposerCancelClient {
@@ -193,6 +201,19 @@ export interface DispatchComposerAgentMessageInput {
   submission: MessageSubmissionWriter;
   activeTurnBehavior?: ActiveTurnBehavior;
   activeTurnId?: string;
+  delivery?: ComposerDeliveryAttempt;
+}
+
+function isUnknownMessageDelivery(error: unknown): boolean {
+  if (error instanceof DaemonConnectionError) {
+    return error.outcome === "unknown" || error.code === "DAEMON_REQUEST_TIMEOUT";
+  }
+  // Daemon rejections carry no structured outcome in the send RPC's error field.
+  return (
+    error instanceof Error &&
+    (error.message === "No response from AP; the operation outcome is unknown" ||
+      error.message === "agent_request_outcome_unknown")
+  );
 }
 
 export async function dispatchComposerAgentMessage(
@@ -201,36 +222,43 @@ export async function dispatchComposerAgentMessage(
   const wirePayload = splitComposerAttachmentsForSubmit(input.attachments, {
     format: input.attachmentSubmitFormat,
   });
-  const clientMessageId = generateMessageId();
+  let options = input.delivery?.retry;
+  const clientMessageId = options?.messageId ?? generateMessageId();
+  const activeTurnBehavior = options ? options.activeTurnBehavior : input.activeTurnBehavior;
   const userMessage = createUserMessage({
     clientMessageId,
     text: input.text,
     timestamp: new Date(),
     images: wirePayload.images,
     attachments: wirePayload.attachments,
-    ...(input.activeTurnBehavior === "steer" && input.activeTurnId
-      ? { turnId: input.activeTurnId }
-      : {}),
+    ...(activeTurnBehavior === "steer" && input.activeTurnId ? { turnId: input.activeTurnId } : {}),
   });
   input.submission.begin(input.agentId, userMessage);
   try {
-    const imagePayload = input.uploadImages
-      ? { attachments: await input.uploadImages(wirePayload.images) }
-      : await prepareImageAttachmentsForSend({
-          client: input.client,
-          images: wirePayload.images,
-        });
-    await input.client.sendAgentMessage(input.agentId, input.text, {
-      messageId: clientMessageId,
-      ...(input.activeTurnBehavior ? { activeTurnBehavior: input.activeTurnBehavior } : {}),
-      ...(imagePayload.images ? { images: imagePayload.images } : {}),
-      attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
-    });
-    input.submission.accept(input.agentId, clientMessageId);
+    if (!options) {
+      const imagePayload = input.uploadImages
+        ? { attachments: await input.uploadImages(wirePayload.images) }
+        : await prepareImageAttachmentsForSend({
+            client: input.client,
+            images: wirePayload.images,
+          });
+      options = {
+        messageId: clientMessageId,
+        ...(activeTurnBehavior ? { activeTurnBehavior } : {}),
+        ...(imagePayload.images ? { images: imagePayload.images } : {}),
+        attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
+      };
+    }
+    await input.client.sendAgentMessage(input.agentId, input.text, options);
   } catch (error) {
-    input.submission.reject(input.agentId, clientMessageId);
+    const outcome = input.submission.reject(input.agentId, clientMessageId);
+    if (options && isUnknownMessageDelivery(error)) {
+      if (outcome === "accepted") return;
+      input.delivery?.onUnknown(options);
+    }
     throw error;
   }
+  input.submission.accept(input.agentId, clientMessageId);
 }
 
 export interface QueueComposerMessageInput {

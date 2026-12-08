@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
+import { ComposerDraftRetry, submitAgentInput } from "@/composer/submit";
 import type {
   AgentAttachment,
   ForgeSearchItem,
@@ -459,6 +461,84 @@ describe("pickAndPersistImages", () => {
 });
 
 describe("dispatchComposerAgentMessage", () => {
+  it.each([
+    new DaemonConnectionError("Response timed out", "DAEMON_REQUEST_TIMEOUT"),
+    new DaemonConnectionError("Connection lost after send", "DAEMON_CONNECTION_LOST", {
+      outcome: "unknown",
+    }),
+    new Error("No response from AP; the operation outcome is unknown"),
+    new Error("agent_request_outcome_unknown"),
+  ])("retries an unchanged draft after uncertain delivery: $message", async (error) => {
+    const draft = new ComposerDraftRetry<ComposerAttachment>();
+    const stream = createFakeStream();
+    let text = "review the patch";
+    const submit = (
+      client: ComposerSendClient,
+      agentId = "agent",
+      retry = draft,
+      behavior: "steer" | "interrupt" = "steer",
+    ) =>
+      submitAgentInput<ComposerAttachment>({
+        message: text,
+        attachments: [],
+        isAgentRunning: false,
+        canSubmit: true,
+        retry,
+        queueMessage: () => {
+          throw new Error("Unexpected queue");
+        },
+        submitMessage: ({ message, attachments, delivery }) =>
+          dispatchComposerAgentMessage({
+            client,
+            agentId,
+            activeTurnBehavior: behavior,
+            text: message,
+            attachments,
+            delivery,
+            submission: stream,
+          }),
+        clearDraft: () => {
+          text = "";
+        },
+        setUserInput: (next) => {
+          text = next;
+          retry.invalidate();
+        },
+        setAttachments: vi.fn(),
+        setSendError: vi.fn(),
+        setIsProcessing: vi.fn(),
+      });
+
+    const failed = createFakeSendClient({ rejection: error });
+    await expect(submit(failed)).resolves.toBe("failed");
+    expect(text).toBe("review the patch");
+    const original = failed.calls[0]!.options.messageId;
+
+    const otherAgent = createFakeSendClient({ rejection: error });
+    await expect(submit(otherAgent, "other-agent", new ComposerDraftRetry())).resolves.toBe(
+      "failed",
+    );
+    expect(otherAgent.calls[0]!.options.messageId).not.toBe(original);
+
+    await expect(submit(failed)).resolves.toBe("failed");
+    expect(failed.calls[1]!.options.messageId).toBe(original);
+
+    const accepted = createFakeSendClient();
+    await expect(submit(accepted, "agent", draft, "interrupt")).resolves.toBe("submitted");
+    expect(accepted.calls[0]!.options).toEqual(failed.calls[0]!.options);
+
+    // A deliberate new send can have identical content once the first one settled.
+    text = "review the patch";
+    await expect(submit(failed)).resolves.toBe("failed");
+    const newId = failed.calls[2]!.options.messageId;
+    expect(newId).not.toBe(original);
+
+    // Editing and undoing returns to the same text, but not to the same draft attempt.
+    draft.invalidate();
+    await expect(submit(accepted)).resolves.toBe("submitted");
+    expect(accepted.calls[1]!.options.messageId).not.toBe(newId);
+  });
+
   it("forwards the configured active-turn intent without provider capability checks", async () => {
     const client = createFakeSendClient();
     const stream = createFakeStream();
@@ -507,6 +587,7 @@ describe("dispatchComposerAgentMessage", () => {
     const rejection = new Error("Host rejected prompt");
     const client = createFakeSendClient({ rejection });
     const stream = createFakeStream();
+    const onUnknown = vi.fn();
 
     await expect(
       dispatchComposerAgentMessage({
@@ -516,11 +597,13 @@ describe("dispatchComposerAgentMessage", () => {
         attachments: [],
         uploadImages: passthroughUploadImages,
         submission: stream,
+        delivery: { onUnknown },
       }),
     ).rejects.toBe(rejection);
 
     expect(stream.head.get("agent")).toEqual([]);
     expect(stream.tail.get("agent") ?? []).toEqual([]);
+    expect(onUnknown).not.toHaveBeenCalled();
   });
 
   it("rolls back an already-running force send when its RPC fails", async () => {

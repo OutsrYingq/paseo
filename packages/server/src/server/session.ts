@@ -10434,6 +10434,8 @@ export class Session {
     const text = message?.text;
     const signal = AbortSignal.any([host.signal, this.delivery.requestSignal]);
     const operation = text === undefined ? "stop" : "send";
+    const conflictMessage =
+      "AP conversation state conflicts with this request; open its timeline and try again";
     // The connection's observation is captured before the request yields. A receipt
     // keeps that binding even when the sender reconnects or receives a newer snapshot.
     const runId = await host.admitSend(JSON.stringify([record.id, operation, messageId]), () =>
@@ -10443,18 +10445,15 @@ export class Session {
         operation,
         text,
         capture: async () => {
-          if (observedRunId === undefined)
-            throw new ApConversationError(
-              409,
-              "AP conversation state conflicts with this request; open its timeline and try again",
-            );
+          if (observedRunId === undefined || (operation === "stop" && observedRunId === null))
+            throw new ApConversationError(409, conflictMessage);
           if (observedRunId) this.assertApActiveSendBehavior(message?.activeTurnBehavior);
           return observedRunId;
         },
       }),
     );
     if (text === undefined) {
-      if (runId === null) return;
+      if (runId === null) throw new ApConversationError(409, conflictMessage);
       await api.cancel(conversationId, runId, messageId, signal);
     } else if (runId === null) {
       await api.startRun(conversationId, { messageId, input: text }, signal);

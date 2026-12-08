@@ -109,6 +109,21 @@ function permissionId(event: ApConversationEvent) {
   return JSON.stringify([event.runId, event.id]);
 }
 
+function permissionResolution(event: ApConversationEvent): AgentPermissionResponse | undefined {
+  if (event.type !== "permission" || event.status !== "resolved") return;
+  // CP persists the Run host's decision in the resolved event's output.
+  const output = event.output;
+  if (!output || typeof output !== "object" || !("decision" in output)) return;
+  if (output.decision === "allow") return { behavior: "allow" };
+  if (output.decision === "deny")
+    return {
+      behavior: "deny",
+      ...("reason" in output && typeof output.reason === "string"
+        ? { message: output.reason }
+        : {}),
+    };
+}
+
 function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined {
   switch (event.type) {
     case "user":
@@ -306,15 +321,22 @@ export class ApConversationSession implements AgentSession {
     const usage = this.usage;
     const cacheWriteTokens = this.cacheWriteTokens;
     const thinkingLevel = this.thinkingLevel;
+    let events: ApConversationEvent[];
+    let replaced = false;
     try {
       const page = await this.api.events(this.id, this.cursor, signal);
       if (page.events.length === 0) return false;
       this.applyPage(page);
+      events = page.events;
     } catch (error) {
       if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
-      this.load(await this.api.snapshot(this.id, signal));
+      const snapshot = await this.api.snapshot(this.id, signal);
+      this.load(snapshot);
+      events = snapshot.events;
+      replaced = true;
       this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
     }
+    this.emitPermissionRemovals(permissions, events, replaced);
     this.emitRunState();
     if (this.usage && !isDeepStrictEqual(usage, this.usage))
       this.emit({ type: "usage_updated", provider, usage: this.usage });
@@ -322,11 +344,11 @@ export class ApConversationSession implements AgentSession {
       this.emit({ type: "model_changed", provider, runtimeInfo: await this.getRuntimeInfo() });
     if (thinkingLevel !== this.thinkingLevel || cacheWriteTokens !== this.cacheWriteTokens)
       this.emit({ type: "session_metrics_updated", provider, metrics: this.metrics() });
-    this.emitPermissionChanges(permissions);
+    this.emitPermissionRequests(permissions);
     return true;
   }
 
-  private emitPermissionChanges(permissions: ReadonlyMap<string, ApConversationEvent>) {
+  private emitPermissionRequests(permissions: ReadonlyMap<string, ApConversationEvent>) {
     for (const event of this.pending.values()) {
       if (!permissions.has(permissionId(event)))
         this.emit({
@@ -336,14 +358,35 @@ export class ApConversationSession implements AgentSession {
           request: this.permissionRequest(event),
         });
     }
-    for (const [id, prior] of permissions) {
-      if (this.pending.has(id)) continue;
+  }
+
+  private emitPermissionRemovals(
+    permissions: ReadonlyMap<string, ApConversationEvent>,
+    events: ApConversationEvent[],
+    replaced: boolean,
+  ) {
+    const resolved = new Set<string>();
+    for (const event of events) {
+      const resolution = permissionResolution(event);
+      if (!resolution) continue;
+      const id = permissionId(event);
+      if (resolved.has(id) || this.pending.has(id) || (replaced && !permissions.has(id))) continue;
+      resolved.add(id);
       this.emit({
         type: "permission_resolved",
         provider,
+        turnId: event.runId,
+        requestId: id,
+        resolution,
+      });
+    }
+    for (const [id, prior] of permissions) {
+      if (this.pending.has(id) || resolved.has(id)) continue;
+      this.emit({
+        type: "provider_permission_withdrawn",
+        provider,
         turnId: prior.runId,
         requestId: id,
-        resolution: { behavior: "deny", message: "Permission is no longer pending" },
       });
     }
   }
@@ -414,10 +457,8 @@ export class ApConversationSession implements AgentSession {
           );
         unavailable = true;
       }
-      await delay(this.active && !unavailable ? 150 : 750, undefined, {
-        signal,
-        ref: false,
-      }).catch(() => {});
+      // Active conversations use the same CP/Kubernetes request cadence as idle ones.
+      await delay(750, undefined, { signal, ref: false }).catch(() => {});
     }
   }
 

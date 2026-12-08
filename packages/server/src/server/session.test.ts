@@ -2980,6 +2980,11 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(messages.at(-1)).toMatchObject({
       payload: { accepted: false, error: expect.stringContaining("conflicts") },
     });
+    await request({ type: "cancel_agent_request", agentId, requestId: "unknown-stop" }, other);
+    expect(messages.at(-1)).toMatchObject({
+      type: "cancel_agent_response",
+      payload: { requestId: "unknown-stop", error: expect.stringContaining("conflicts") },
+    });
     for (const behavior of ["queue", "interrupt"] as const) {
       await send(behavior, behavior);
       expect(messages.at(-1)).toMatchObject({
@@ -3015,12 +3020,21 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(messages.at(-1)).toMatchObject({
       payload: { agent: { status: "error", activeTurn: null } },
     });
+    activeRunId = "r2";
     await request({ type: "cancel_agent_request", agentId, requestId: "idle-stop" });
     expect(messages.at(-1)).toMatchObject({
       type: "cancel_agent_response",
-      payload: { error: null },
+      payload: { error: expect.stringContaining("conflicts") },
     });
     expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+    // A replay uses its original binding even though the socket's latest view is idle.
+    await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
+    expect(messages.at(-1)).toMatchObject({
+      type: "cancel_agent_response",
+      payload: { requestId: "stop", error: expect.stringContaining("conflicts") },
+    });
+    expect(writes.at(-1)).toBe("/c/runs/r1/cancel");
+    activeRunId = undefined;
     await send("steer", "steer");
     expect(writes.at(-1)).toBe("/c/runs/r1/steer");
     await send("idle", "steer");

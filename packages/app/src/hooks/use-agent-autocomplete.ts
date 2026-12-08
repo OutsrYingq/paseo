@@ -21,6 +21,7 @@ import { CLIENT_SLASH_COMMANDS, type ClientSlashCommand } from "@/client-slash-c
 import type { PluginClientSlashCommand } from "@/plugins/client-slash-commands";
 import { mergeSlashCommandSources } from "@/plugins/client-slash-commands/model";
 import {
+  AP_CONVERSATION_COMMAND_PROVIDER,
   applySlashCommandReplacement,
   filterAndRankCommandAutocompleteEntries,
   filterInlineSkillCommandEntries,
@@ -92,6 +93,7 @@ function resolveAgentAutocompleteSnapshot(input: {
   cursorIndex: number;
   activeSlashCommand: SlashCommandRange | null;
   activeFileMention: FileMentionRange | null;
+  leadingOnly: boolean;
 }): AgentAutocompleteSnapshot {
   if (!input.input) {
     return {
@@ -105,7 +107,7 @@ function resolveAgentAutocompleteSnapshot(input: {
   const cursorIndex = input.input.selection.start;
   return {
     text,
-    slashCommand: findActiveSlashCommand({ text, cursorIndex }),
+    slashCommand: findActiveSlashCommand({ text, cursorIndex, leadingOnly: input.leadingOnly }),
     fileMention: findActiveFileMention({ text, cursorIndex }),
   };
 }
@@ -469,13 +471,15 @@ function useCommandSourceNames(input: {
 
 // A draft's agentId is a draft key the daemon does not know, so a draft lists
 // commands by its config only, and not at all until that config is complete.
-function resolveDraftCommandContext(draft: DraftCommandTarget | undefined) {
+function resolveDraftCommandContext(draft: DraftCommandTarget | undefined, agentProvider?: string) {
   const queryDraftConfig = resolveDraftQueryConfig(draft);
   const isDraftContext = draft !== undefined;
   return {
     isDraftContext,
     queryDraftConfig,
     canListCommands: !isDraftContext || queryDraftConfig !== undefined,
+    // AP dispatches /skill:<name> as a command only at the start of the prompt.
+    leadingOnly: (queryDraftConfig?.provider ?? agentProvider) === AP_CONVERSATION_COMMAND_PROVIDER,
   };
 }
 
@@ -507,13 +511,22 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
     pluginClientSlashCommands = [],
   } = input;
 
+  const agentProvider = useSessionStore(
+    (state) => state.sessions[serverId]?.agents?.get(agentId)?.provider,
+  );
+  const { isDraftContext, queryDraftConfig, canListCommands, leadingOnly } = useMemo(
+    () => resolveDraftCommandContext(draft, agentProvider),
+    [draft, agentProvider],
+  );
+
   const activeSlashCommand = useMemo(
     () =>
       findActiveSlashCommand({
         text: userInput,
         cursorIndex,
+        leadingOnly,
       }),
-    [cursorIndex, userInput],
+    [cursorIndex, leadingOnly, userInput],
   );
   const showCommandAutocomplete = activeSlashCommand !== null;
   const commandFilterQuery = activeSlashCommand?.query ?? "";
@@ -535,10 +548,6 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
     return () => clearTimeout(timer);
   }, [fileFilterQuery]);
 
-  const { isDraftContext, queryDraftConfig, canListCommands } = useMemo(
-    () => resolveDraftCommandContext(draft),
-    [draft],
-  );
   const canLoadCommands = resolveCanLoadCommands({ serverId, agentId, isDraftContext });
 
   const agentCwd = useSessionStore(
@@ -695,12 +704,13 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
         cursorIndex,
         activeSlashCommand,
         activeFileMention,
+        leadingOnly,
       });
       const selectedIsCommand =
         selected.type === "client_command" ||
         selected.type === "plugin_command" ||
         selected.type === "provider_command";
-      if (snapshot && selectedIsCommand && !current.slashCommand) return;
+      if (selectedIsCommand && !current.slashCommand) return;
       if (
         selected.type === "client_command" &&
         selected.command.execution === "immediate" &&
@@ -712,11 +722,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
       }
 
       if (selectedIsCommand) {
-        if (!current.slashCommand) {
-          setUserInput(`/${selected.id} `);
-          onAutocompleteApplied?.();
-          return;
-        }
+        if (!current.slashCommand) return;
 
         const nextInput = applySlashCommandReplacement({
           text: current.text,
@@ -741,6 +747,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
       canExecuteClientSlashCommand,
       onAutocompleteApplied,
       onClientSlashCommand,
+      leadingOnly,
       setUserInput,
       userInput,
       cursorIndex,
@@ -760,6 +767,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
           findActiveSlashCommand({
             text: event.input.text,
             cursorIndex: event.input.selection.start,
+            leadingOnly,
           }),
           activeSlashCommand,
         )
@@ -768,7 +776,7 @@ export function useAgentAutocomplete(input: UseAgentAutocompleteInput): AgentAut
       }
       onSelectOption(option, event?.input);
     },
-    [activeSlashCommand, mode, onSelectOption],
+    [activeSlashCommand, leadingOnly, mode, onSelectOption],
   );
 
   const { selectedIndex, onKeyPress } = useAutocomplete({
