@@ -4714,6 +4714,90 @@ describe("HostRuntimeStore", () => {
     useSessionStore.getState().clearSession(host.serverId);
   });
 
+  it.each(["success", "failure"] as const)(
+    "skips canonical queue heads and attempts only the first unsent message on %s",
+    async (outcome) => {
+      const host = makeHost({ serverId: "srv_canonical_queue_drain" });
+      const fakeClient = new FakeDaemonClient();
+      const send = new Deferred<void>();
+      fakeClient.sendAgentMessageResponses.push(send.promise);
+      const store = new HostRuntimeStore({
+        deps: {
+          createClient: () => fakeClient as unknown as DaemonClient,
+          connectToDaemon: async () => ({
+            client: fakeClient as unknown as DaemonClient,
+            serverId: host.serverId,
+            hostname: null,
+          }),
+          getClientId: async () => "cid_canonical_queue_drain",
+        },
+      });
+      const sessionStore = useSessionStore.getState();
+      sessionStore.initializeSession(host.serverId, fakeClient as unknown as DaemonClient, 1);
+      sessionStore.updateSessionServerInfo(host.serverId, {
+        serverId: host.serverId,
+        hostname: null,
+        version: null,
+        features: { canonicalSubmittedPrompts: true },
+      });
+      const canonical = ["echo-1", "echo-2"].map((id) => ({
+        kind: "user_message" as const,
+        id,
+        messageId: id,
+        clientMessageId: id,
+        text: id,
+        timestamp: new Date(),
+      }));
+      sessionStore.setAgentStreamState(host.serverId, "agent", {
+        tail: [canonical[0]!],
+        head: [canonical[1]!],
+      });
+      const unsent = [
+        { id: "first", text: "send once", attachments: [] },
+        { id: "second", text: "wait for next idle", attachments: [] },
+      ];
+      sessionStore.setQueuedMessages(
+        host.serverId,
+        new Map([
+          [
+            "agent",
+            [
+              ...canonical.map(({ id, text }) => ({
+                id: `queue-${id}`,
+                text,
+                attachments: [],
+                retry: { messageId: id, attachments: [] },
+              })),
+              ...unsent,
+            ],
+          ],
+        ]),
+      );
+
+      store.drainQueuedAgentMessage(host.serverId, "agent");
+      store.drainQueuedAgentMessage(host.serverId, "agent");
+      try {
+        await fakeClient.waitForSentMessages(1);
+        expect(fakeClient.sentAgentMessages.map((call) => call[1])).toEqual(["send once"]);
+        if (outcome === "failure") send.reject(new Error("connection lost"));
+        else send.resolve();
+
+        await vi.waitFor(() => {
+          const session = useSessionStore.getState().sessions[host.serverId];
+          const pending = session?.messageSubmissions.get("agent") ?? [];
+          expect(pending).toHaveLength(outcome === "failure" ? 0 : 1);
+          expect(pending[0]?.rpcSettled).toBe(outcome === "failure" ? undefined : true);
+          expect(session?.queuedMessages.get("agent")).toEqual(
+            outcome === "failure" ? unsent : unsent.slice(1),
+          );
+        });
+        expect(fakeClient.sentAgentMessages.map((call) => call[1])).toEqual(["send once"]);
+      } finally {
+        useSessionStore.getState().clearSession(host.serverId);
+      }
+    },
+  );
+
   it("drains a queued message as a steer so a turn the agent just started is not interrupted", async () => {
     const host = makeHost({ serverId: "srv_steer_queue_drain" });
     const fakeClient = new FakeDaemonClient();

@@ -15,6 +15,7 @@ import type {
   AgentPermissionResponse,
   AgentStreamEvent,
   AgentTimelineItem,
+  AgentUsage,
   FetchCatalogOptions,
   ProviderRefreshContext,
 } from "./agent-sdk-types.js";
@@ -108,7 +109,38 @@ function permissionId(event: ApConversationEvent) {
   return JSON.stringify([event.runId, event.id]);
 }
 
-function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined {
+function permissionResolution(event: ApConversationEvent): AgentPermissionResponse | undefined {
+  if (event.type !== "permission" || event.status !== "resolved") return;
+  // CP persists the Run host's decision in the resolved event's output.
+  const output = event.output;
+  if (!output || typeof output !== "object" || !("decision" in output)) return;
+  if (output.decision === "allow") return { behavior: "allow" };
+  if (output.decision === "deny")
+    return {
+      behavior: "deny",
+      ...("reason" in output && typeof output.reason === "string"
+        ? { message: output.reason }
+        : {}),
+    };
+}
+
+function toolStatus(status: string | undefined) {
+  switch (status) {
+    case "failed":
+    case "completed":
+      return status;
+    case "cancelled":
+    case "canceled":
+      return "canceled";
+    default:
+      return "running";
+  }
+}
+
+function timelineItem(
+  event: ApConversationEvent,
+  runStatus: string | undefined,
+): AgentTimelineItem | undefined {
   switch (event.type) {
     case "user":
       return {
@@ -118,7 +150,9 @@ function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined
         clientMessageId: event.id,
       };
     case "assistant":
-      return { type: "assistant_message", text: event.text ?? "", messageId: event.id };
+      return event.text
+        ? { type: "assistant_message", text: event.text, messageId: event.id }
+        : undefined;
     case "run":
       return {
         type: "notification",
@@ -126,18 +160,28 @@ function timelineItem(event: ApConversationEvent): AgentTimelineItem | undefined
         message: `AP Run ${event.runId} · ${event.status ?? "accepted"}${event.revision === undefined ? "" : ` · revision ${event.revision}`}`,
       };
     case "tool": {
+      const status = toolStatus(event.status);
+      const name = event.toolName ?? "Tool";
+      if (status === "running" && runStatus === "unknown")
+        return {
+          type: "notification",
+          level: "info",
+          message: `${name} (${event.id}): result unknown`,
+        };
       const base = {
         type: "tool_call" as const,
         callId: event.id,
-        name: event.toolName ?? "Tool",
-        detail: { type: "unknown" as const, input: event.input, output: event.output },
+        name,
+        detail: {
+          type: "unknown" as const,
+          input: event.input ?? null,
+          output: event.output ?? null,
+        },
       };
-      if (event.status === "failed")
-        return { ...base, status: "failed", error: event.text ?? "Tool failed" };
-      if (event.status === "completed") return { ...base, status: "completed", error: null };
-      if (event.status === "cancelled" || event.status === "canceled")
-        return { ...base, status: "canceled", error: null };
-      return { ...base, status: "running", error: null };
+      if (status === "failed") return { ...base, status, error: event.text ?? "Tool failed" };
+      if (status === "running" && isTerminal(runStatus))
+        return { ...base, status: "failed", error: "Tool interrupted; result unknown" };
+      return { ...base, status, error: null };
     }
     default:
       return undefined;
@@ -152,8 +196,12 @@ export class ApConversationSession implements AgentSession {
   private readonly signal: AbortSignal;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly rows = new Map<string, ApConversationEvent>();
+  private readonly openTools = new Map<string, Set<string>>();
   private readonly pending = new Map<string, ApConversationEvent>();
   private readonly runs = new Map<string, { status: string; revision?: string | number }>();
+  private usage?: AgentUsage;
+  private cacheWriteTokens?: number;
+  private thinkingLevel?: string;
   private cursor = 0;
   private active: string | undefined;
   private observedActive: string | undefined;
@@ -174,9 +222,13 @@ export class ApConversationSession implements AgentSession {
 
   private load(snapshot: ApConversationSnapshot) {
     this.rows.clear();
+    this.openTools.clear();
     this.lastNonUserRow = undefined;
     this.pending.clear();
     this.runs.clear();
+    this.usage = undefined;
+    this.cacheWriteTokens = undefined;
+    this.thinkingLevel = undefined;
     for (const event of snapshot.events) this.apply(event);
     for (const run of snapshot.runs) {
       this.apply({ type: "run", id: run.runId, seq: 0, ...run });
@@ -194,6 +246,7 @@ export class ApConversationSession implements AgentSession {
           ...(event.revision === undefined ? {} : { revision: event.revision }),
         });
       if (isTerminal(event.status)) {
+        this.openTools.delete(event.runId);
         if (this.active === event.runId) this.active = undefined;
         for (const [id, permission] of this.pending)
           if (permission.runId === event.runId) this.pending.delete(id);
@@ -205,11 +258,47 @@ export class ApConversationSession implements AgentSession {
       else this.pending.delete(id);
       return;
     }
+    if (event.type === "assistant" && event.usage) {
+      this.applyUsage(event.usage);
+      // Usage-only snapshots share the assistant identity but must not create empty bubbles.
+      if (!event.text) return;
+    }
+    if (event.type === "tool") this.trackOpenTool(event);
     const key = JSON.stringify([event.runId, event.type, event.id]);
     const previous = this.rows.get(key);
     if (!previous && event.type !== "user") this.lastNonUserRow = key;
     this.rows.set(key, event);
     return previous;
+  }
+
+  private trackOpenTool(event: ApConversationEvent) {
+    const { runId, id, status } = event;
+    let calls = this.openTools.get(runId);
+    if (toolStatus(status) === "running" && !isTerminal(this.runs.get(runId)?.status)) {
+      if (!calls) this.openTools.set(runId, (calls = new Set()));
+      calls.add(id);
+    } else if (calls?.delete(id) && calls.size === 0) {
+      this.openTools.delete(runId);
+    }
+  }
+
+  private applyUsage({
+    cacheReadTokens,
+    cacheWriteTokens,
+    thinkingLevel,
+    ...usage
+  }: NonNullable<ApConversationEvent["usage"]>) {
+    if (thinkingLevel !== undefined) this.thinkingLevel = thinkingLevel;
+    if (cacheWriteTokens !== undefined) this.cacheWriteTokens = cacheWriteTokens;
+    if (
+      cacheReadTokens !== undefined ||
+      Object.values(usage).some((value) => value !== undefined)
+    ) {
+      this.usage = {
+        ...usage,
+        ...(cacheReadTokens === undefined ? {} : { cachedInputTokens: cacheReadTokens }),
+      };
+    }
   }
 
   private emit(event: AgentStreamEvent) {
@@ -237,9 +326,21 @@ export class ApConversationSession implements AgentSession {
     this.observedActive = this.active;
   }
 
+  private metrics() {
+    const metrics = [];
+    if (this.thinkingLevel !== undefined)
+      metrics.push({ label: "Thinking effort", value: this.thinkingLevel });
+    if (this.cacheWriteTokens !== undefined)
+      metrics.push({ label: "Cache write tokens", value: String(this.cacheWriteTokens) });
+    return metrics;
+  }
+
   subscribe(callback: (event: AgentStreamEvent) => void) {
     this.listeners.add(callback);
     this.emitRunState();
+    if (this.usage) callback({ type: "usage_updated", provider, usage: this.usage });
+    const metrics = this.metrics();
+    if (metrics.length) callback({ type: "session_metrics_updated", provider, metrics });
     return () => {
       this.listeners.delete(callback);
     };
@@ -247,7 +348,7 @@ export class ApConversationSession implements AgentSession {
 
   private *timelineRows() {
     for (const event of this.rows.values()) {
-      const item = timelineItem(event);
+      const item = timelineItem(event, this.runs.get(event.runId)?.status);
       if (item) yield { item, turnId: event.runId };
     }
   }
@@ -258,45 +359,37 @@ export class ApConversationSession implements AgentSession {
 
   private async update(signal: AbortSignal) {
     const permissions = new Map(this.pending);
+    const usage = this.usage;
+    const cacheWriteTokens = this.cacheWriteTokens;
+    const thinkingLevel = this.thinkingLevel;
+    let events: ApConversationEvent[];
+    let replaced = false;
     try {
       const page = await this.api.events(this.id, this.cursor, signal);
       if (page.events.length === 0) return false;
-      let replace = false;
-      const added: AgentStreamEvent[] = [];
-      for (const event of page.events) {
-        const previous = this.apply(event);
-        const item = timelineItem(event);
-        if (!item) continue;
-        if (!previous) {
-          added.push({ type: "timeline", provider, turnId: event.runId, item });
-        } else if (!isDeepStrictEqual(timelineItem(previous), item)) {
-          if (
-            item.type === "assistant_message" &&
-            previous.text !== undefined &&
-            item.text.startsWith(previous.text) &&
-            this.lastNonUserRow === JSON.stringify([event.runId, event.type, event.id])
-          ) {
-            added.push({
-              type: "timeline",
-              provider,
-              turnId: event.runId,
-              item: { ...item, text: item.text.slice(previous.text.length) },
-            });
-          } else {
-            replace = true;
-          }
-        }
-      }
-      this.cursor = page.cursor;
-      if (replace)
-        this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
-      else for (const event of added) this.emit(event);
+      this.applyPage(page);
+      events = page.events;
     } catch (error) {
       if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
-      this.load(await this.api.snapshot(this.id, signal));
+      const snapshot = await this.api.snapshot(this.id, signal);
+      this.load(snapshot);
+      events = snapshot.events;
+      replaced = true;
       this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
     }
+    this.emitPermissionRemovals(permissions, events, replaced);
     this.emitRunState();
+    if (this.usage && !isDeepStrictEqual(usage, this.usage))
+      this.emit({ type: "usage_updated", provider, usage: this.usage });
+    if (thinkingLevel !== this.thinkingLevel)
+      this.emit({ type: "model_changed", provider, runtimeInfo: await this.getRuntimeInfo() });
+    if (thinkingLevel !== this.thinkingLevel || cacheWriteTokens !== this.cacheWriteTokens)
+      this.emit({ type: "session_metrics_updated", provider, metrics: this.metrics() });
+    this.emitPermissionRequests(permissions);
+    return true;
+  }
+
+  private emitPermissionRequests(permissions: ReadonlyMap<string, ApConversationEvent>) {
     for (const event of this.pending.values()) {
       if (!permissions.has(permissionId(event)))
         this.emit({
@@ -306,17 +399,77 @@ export class ApConversationSession implements AgentSession {
           request: this.permissionRequest(event),
         });
     }
-    for (const [id, prior] of permissions) {
-      if (this.pending.has(id)) continue;
+  }
+
+  private emitPermissionRemovals(
+    permissions: ReadonlyMap<string, ApConversationEvent>,
+    events: ApConversationEvent[],
+    replaced: boolean,
+  ) {
+    const resolved = new Set<string>();
+    for (const event of events) {
+      const resolution = permissionResolution(event);
+      if (!resolution) continue;
+      const id = permissionId(event);
+      if (resolved.has(id) || this.pending.has(id) || (replaced && !permissions.has(id))) continue;
+      resolved.add(id);
       this.emit({
         type: "permission_resolved",
         provider,
-        turnId: prior.runId,
+        turnId: event.runId,
         requestId: id,
-        resolution: { behavior: "deny", message: "Permission is no longer pending" },
+        resolution,
       });
     }
-    return true;
+    for (const [id, prior] of permissions) {
+      if (this.pending.has(id) || resolved.has(id)) continue;
+      this.emit({
+        type: "provider_permission_withdrawn",
+        provider,
+        turnId: prior.runId,
+        requestId: id,
+      });
+    }
+  }
+
+  private applyPage(page: { cursor: number; events: ApConversationEvent[] }) {
+    let replace = false;
+    const added: AgentStreamEvent[] = [];
+    for (const event of page.events) {
+      if (event.type === "run" && isTerminal(event.status) && this.openTools.has(event.runId))
+        replace = true;
+      const previous = this.apply(event);
+      const runStatus = this.runs.get(event.runId)?.status;
+      const item = timelineItem(event, runStatus);
+      if (!item) {
+        if (previous && timelineItem(previous, runStatus)) replace = true;
+        continue;
+      }
+      if (!previous) {
+        added.push({ type: "timeline", provider, turnId: event.runId, item });
+        continue;
+      }
+      if (isDeepStrictEqual(timelineItem(previous, runStatus), item)) continue;
+      if (
+        item.type === "assistant_message" &&
+        previous.text !== undefined &&
+        item.text.startsWith(previous.text) &&
+        this.lastNonUserRow === JSON.stringify([event.runId, event.type, event.id])
+      ) {
+        added.push({
+          type: "timeline",
+          provider,
+          turnId: event.runId,
+          item: { ...item, text: item.text.slice(previous.text.length) },
+        });
+      } else {
+        replace = true;
+      }
+    }
+    this.cursor = page.cursor;
+    if (replace)
+      this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
+    else for (const event of added) this.emit(event);
   }
 
   async refresh(owner: AbortSignal) {
@@ -335,16 +488,20 @@ export class ApConversationSession implements AgentSession {
 
   async follow(owner: AbortSignal) {
     const signal = AbortSignal.any([owner, this.signal]);
+    let unavailable = false;
     while (!signal.aborted) {
       try {
         await this.refresh(signal);
+        unavailable = false;
       } catch (error) {
-        if (!signal.aborted)
-          this.logger.debug(
+        if (!signal.aborted && !unavailable)
+          this.logger.warn(
             { err: error, conversationId: this.id },
             "AP conversation observation interrupted",
           );
+        unavailable = true;
       }
+      // Active conversations use the same CP/Kubernetes request cadence as idle ones.
       await delay(750, undefined, { signal, ref: false }).catch(() => {});
     }
   }
@@ -354,6 +511,7 @@ export class ApConversationSession implements AgentSession {
     return {
       provider,
       sessionId: this.id,
+      thinkingOptionId: this.thinkingLevel,
       extra: latest
         ? { runId: latest[0], revision: latest[1].revision, runStatus: latest[1].status }
         : undefined,

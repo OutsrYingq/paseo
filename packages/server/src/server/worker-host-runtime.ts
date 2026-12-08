@@ -84,9 +84,6 @@ export function createWorkerHostRuntime(
     if (conversationProvider && conversationsAvailable) {
       extraProviderDefinitions[AP_CONVERSATION_PROVIDER] = conversationProvider.definition();
       extraClients[AP_CONVERSATION_PROVIDER] = conversationProvider;
-    } else {
-      delete extraProviderDefinitions[AP_CONVERSATION_PROVIDER];
-      delete extraClients[AP_CONVERSATION_PROVIDER];
     }
   };
   registerConversationProvider();
@@ -159,7 +156,9 @@ export function createWorkerHostRuntime(
       return conversationsAvailable ? conversationProvider : undefined;
     },
     setConversationsAvailable(available: boolean) {
-      if (!conversationProvider || available === conversationsAvailable) return;
+      // Capability absence on a reconnect is not a revocation. Pin discovery
+      // for this pod generation; the authenticated backend still decides each request.
+      if (!conversationProvider || conversationsAvailable || !available) return;
       conversationsAvailable = available;
       registerConversationProvider();
       const prepared = providerSnapshotManager.prepareMutableProviderConfig(

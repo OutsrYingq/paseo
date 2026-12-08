@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
+import { ComposerDraftRetry, submitAgentInput } from "@/composer/submit";
 import type {
   AgentAttachment,
   ForgeSearchItem,
@@ -459,6 +461,85 @@ describe("pickAndPersistImages", () => {
 });
 
 describe("dispatchComposerAgentMessage", () => {
+  it.each([
+    new DaemonConnectionError("Response timed out", "DAEMON_REQUEST_TIMEOUT"),
+    new DaemonConnectionError("Connection lost after send", "DAEMON_CONNECTION_LOST", {
+      outcome: "unknown",
+    }),
+    new Error("No response from AP; the operation outcome is unknown"),
+    new Error("agent_request_outcome_unknown"),
+  ])("retries an unchanged draft after uncertain delivery: $message", async (error) => {
+    const draft = new ComposerDraftRetry<ComposerAttachment>();
+    const stream = createFakeStream();
+    let text = "review the patch";
+    const submit = (
+      client: ComposerSendClient,
+      agentId = "agent",
+      retry = draft,
+      behavior: "steer" | "interrupt" = "steer",
+    ) =>
+      submitAgentInput<ComposerAttachment>({
+        message: text,
+        attachments: [],
+        isAgentRunning: false,
+        canSubmit: true,
+        retry,
+        queueMessage: () => {
+          throw new Error("Unexpected queue");
+        },
+        submitMessage: async ({ message, attachments, delivery }) => {
+          await dispatchComposerAgentMessage({
+            client,
+            agentId,
+            activeTurnBehavior: behavior,
+            text: message,
+            attachments,
+            delivery,
+            submission: stream,
+          });
+        },
+        clearDraft: () => {
+          text = "";
+        },
+        setUserInput: (next) => {
+          text = next;
+          retry.invalidate();
+        },
+        setAttachments: vi.fn(),
+        setSendError: vi.fn(),
+        setIsProcessing: vi.fn(),
+      });
+
+    const failed = createFakeSendClient({ rejection: error });
+    await expect(submit(failed)).resolves.toBe("failed");
+    expect(text).toBe("review the patch");
+    const original = failed.calls[0]!.options.messageId;
+
+    const otherAgent = createFakeSendClient({ rejection: error });
+    await expect(submit(otherAgent, "other-agent", new ComposerDraftRetry())).resolves.toBe(
+      "failed",
+    );
+    expect(otherAgent.calls[0]!.options.messageId).not.toBe(original);
+
+    await expect(submit(failed)).resolves.toBe("failed");
+    expect(failed.calls[1]!.options.messageId).toBe(original);
+
+    const accepted = createFakeSendClient();
+    await expect(submit(accepted, "agent", draft, "interrupt")).resolves.toBe("submitted");
+    expect(accepted.calls[0]!.options).toEqual(failed.calls[0]!.options);
+
+    // A deliberate new send can have identical content once the first one settled.
+    text = "review the patch";
+    await expect(submit(failed)).resolves.toBe("failed");
+    const newId = failed.calls[2]!.options.messageId;
+    expect(newId).not.toBe(original);
+
+    // Editing and undoing returns to the same text, but not to the same draft attempt.
+    draft.invalidate();
+    await expect(submit(accepted)).resolves.toBe("submitted");
+    expect(accepted.calls[1]!.options.messageId).not.toBe(newId);
+  });
+
   it("forwards the configured active-turn intent without provider capability checks", async () => {
     const client = createFakeSendClient();
     const stream = createFakeStream();
@@ -507,6 +588,7 @@ describe("dispatchComposerAgentMessage", () => {
     const rejection = new Error("Host rejected prompt");
     const client = createFakeSendClient({ rejection });
     const stream = createFakeStream();
+    const onUnknown = vi.fn();
 
     await expect(
       dispatchComposerAgentMessage({
@@ -516,11 +598,13 @@ describe("dispatchComposerAgentMessage", () => {
         attachments: [],
         uploadImages: passthroughUploadImages,
         submission: stream,
+        delivery: { onUnknown },
       }),
     ).rejects.toBe(rejection);
 
     expect(stream.head.get("agent")).toEqual([]);
     expect(stream.tail.get("agent") ?? []).toEqual([]);
+    expect(onUnknown).not.toHaveBeenCalled();
   });
 
   it("rolls back an already-running force send when its RPC fails", async () => {
@@ -802,16 +886,18 @@ describe("queueComposerMessage", () => {
 });
 
 describe("editQueuedComposerMessage", () => {
-  it("returns null and leaves the queue untouched when the message id is missing", () => {
+  it("does not touch the draft or queue when the message id is missing", () => {
     const queue = createFakeQueue(
       new Map([["agent", [{ id: "other", text: "other", attachments: [] }]]]),
     );
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue });
-    expect(result).toBeNull();
+    const draft = { replaceText: vi.fn(), setAttachments: vi.fn() };
+    editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue, draft });
+    expect(draft.replaceText).not.toHaveBeenCalled();
+    expect(draft.setAttachments).not.toHaveBeenCalled();
     expect(queue.state.get("agent")).toHaveLength(1);
   });
 
-  it("returns the text and only user attachments, removing the queued entry", () => {
+  it("restores the text and only user attachments, removing the queued entry", () => {
     const review = reviewWorkspaceAttachment("Queued snapshot.");
     const image = imageWithId("img-queued-edit");
     const queue = createFakeQueue(
@@ -829,13 +915,102 @@ describe("editQueuedComposerMessage", () => {
       ]),
     );
 
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue });
-    expect(result).toEqual({
-      text: "queued draft",
-      attachments: [{ kind: "image", metadata: image }],
-    });
+    const draft = { replaceText: vi.fn(), setAttachments: vi.fn() };
+    editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue, draft });
+    expect(draft.replaceText).toHaveBeenCalledWith("queued draft");
+    expect(draft.setAttachments).toHaveBeenCalledWith([{ kind: "image", metadata: image }]);
     expect(queue.state.get("agent")).toEqual([]);
   });
+
+  it("sends only visible attachments when editing drops a queued review", async () => {
+    const review = reviewWorkspaceAttachment("Original review.");
+    const retry = { messageId: "original", attachments: [review.attachment] };
+    const queue = createFakeQueue();
+    const item = queueComposerMessage({
+      agentId: "agent",
+      text: "review this",
+      attachments: [review],
+      retry,
+      queue,
+    }).queued!;
+    const draftRetry = new ComposerDraftRetry<ComposerAttachment>();
+    const setAttachments = vi.fn<(attachments: ComposerAttachment[]) => void>();
+    editQueuedComposerMessage({
+      agentId: "agent",
+      messageId: item.id,
+      queue,
+      draft: { replaceText: vi.fn(), setAttachments, retry: draftRetry },
+    });
+    const visible = setAttachments.mock.calls[0]![0];
+    expect(visible).toEqual([]);
+    const client = createFakeSendClient();
+    const submission = createFakeStream();
+    const optimistic = vi.spyOn(submission, "begin");
+    await dispatchComposerAgentMessage({
+      client,
+      agentId: "agent",
+      text: item.text,
+      attachments: visible,
+      submission,
+      delivery: { retry: draftRetry.take(item.text, visible), onUnknown: vi.fn() },
+    });
+    expect(optimistic.mock.calls[0]![1].attachments ?? []).toEqual(visible);
+    expect(client.calls[0]!.options.attachments).toEqual(visible);
+    expect(client.calls[0]!.options.messageId).not.toBe(retry.messageId);
+  });
+
+  it.each(["unconfirmed", "canonical", "edited"] as const)(
+    "restores an uncertain queue entry and handles its %s resend",
+    async (state) => {
+      const queue = createFakeQueue();
+      const retry = {
+        messageId: "original-send",
+        activeTurnBehavior: "steer" as const,
+        attachments: [],
+      };
+      const item = queueComposerMessage({
+        agentId: "agent",
+        text: "retry me",
+        attachments: [],
+        retry,
+        queue,
+      }).queued!;
+      const draftRetry = new ComposerDraftRetry<ComposerAttachment>();
+      let text = "";
+      const draft = {
+        replaceText: (next: string) => {
+          text = next;
+          draftRetry.invalidate();
+        },
+        setAttachments: () => draftRetry.invalidate(),
+        retry: draftRetry,
+      };
+      editQueuedComposerMessage({ agentId: "agent", messageId: item.id, queue, draft });
+      expect(text).toBe("retry me");
+      if (state === "edited") {
+        draft.replaceText("different text");
+        draft.replaceText("retry me");
+      }
+      const client = createFakeSendClient();
+      const submission = createFakeStream();
+      submission.hasCanonical = (agentId, id) =>
+        state === "canonical" && agentId === "agent" && id === retry.messageId;
+      const result = await dispatchComposerAgentMessage({
+        client,
+        agentId: "agent",
+        text,
+        attachments: [],
+        submission,
+        delivery: { retry: draftRetry.take(text, []), onUnknown: vi.fn() },
+      });
+      const canonical = state === "canonical";
+      expect(result).toBe(canonical ? "already-delivered" : "submitted");
+      expect(client.calls.map((call) => call.options.messageId === retry.messageId)).toEqual(
+        canonical ? [] : [state === "unconfirmed"],
+      );
+      expect(submission.tail.get("agent") ?? []).toHaveLength(canonical ? 0 : 1);
+    },
+  );
 });
 
 describe("sendQueuedComposerMessageNow", () => {
@@ -864,8 +1039,8 @@ describe("sendQueuedComposerMessageNow", () => {
       agentId: "agent",
       messageId: "msg-1",
       queue,
-      submitMessage: async (input) => {
-        submitted.push(input);
+      submitMessage: async ({ text, attachments }) => {
+        submitted.push({ text, attachments });
       },
     });
     expect(result).toEqual({ status: "submitted" });
@@ -896,6 +1071,57 @@ describe("sendQueuedComposerMessageNow", () => {
     expect(result).toEqual({ status: "failed", errorMessage: "network down" });
     const state = queue.state.get("agent");
     expect(state?.map((m) => m.id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it.each([
+    { name: "first queue dispatch", retry: undefined },
+    {
+      name: "transferred draft",
+      retry: {
+        messageId: "unconfirmed",
+        activeTurnBehavior: "interrupt" as const,
+        attachments: [],
+      },
+    },
+  ])("replays the original wire send after uncertain queue delivery: $name", async ({ retry }) => {
+    const queue = createFakeQueue();
+    const item = queueComposerMessage({
+      agentId: "agent",
+      text: "continue",
+      attachments: [],
+      retry,
+      queue,
+    }).queued!;
+    const submission = createFakeStream();
+    const send = (client: ComposerSendClient) =>
+      sendQueuedComposerMessageNow({
+        agentId: "agent",
+        queue,
+        messageId: item.id,
+        submitMessage: ({ text, attachments, delivery }) =>
+          dispatchComposerAgentMessage({
+            client,
+            agentId: "agent",
+            text,
+            attachments,
+            delivery,
+            submission,
+            activeTurnBehavior: "steer",
+          }),
+      });
+    const unavailable = createFakeSendClient({
+      rejection: new DaemonConnectionError("No response", "DAEMON_REQUEST_TIMEOUT"),
+    });
+    await expect(send(unavailable)).resolves.toEqual({
+      status: "failed",
+      errorMessage: "No response",
+    });
+    expect(unavailable.calls[0]?.options).toMatchObject(retry ?? { activeTurnBehavior: "steer" });
+
+    const accepted = createFakeSendClient();
+    await expect(send(accepted)).resolves.toEqual({ status: "submitted" });
+    expect(accepted.calls[0]?.options).toEqual(unavailable.calls[0]?.options);
+    expect(queue.read("agent")).toEqual([]);
   });
 });
 

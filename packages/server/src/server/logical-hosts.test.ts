@@ -258,8 +258,10 @@ test("conversation capability can recover on the same Host and a lone discovery 
   let lists = 0;
   let revisionPublished = false;
   let failures = 0;
+  let definitionsStatus = 200;
+  let definitions = [{ definitionId: "profile", model: "test" }];
   const cp = controlPlane(async (_target, suffix) => {
-    if (suffix === "/definitions") return { status: 200, output: { definitions: [] } };
+    if (suffix === "/definitions") return { status: definitionsStatus, output: { definitions } };
     expect(suffix).toBe("");
     lists++;
     if (!revisionPublished) return { status: 200, output: { conversations: [] } };
@@ -289,9 +291,19 @@ test("conversation capability can recover on the same Host and a lone discovery 
     expect((await open(2, "1")).host).toBe(host);
     expect(registered()).toBe(true);
     expect((await open(3)).host).toBe(host);
-    expect(registered()).toBe(false);
+    expect(registered()).toBe(true);
     expect((await open(4, "1")).host).toBe(host);
     expect(registered()).toBe(true);
+    const directory = host.getWorkerRuntime()!.conversationDirectory!;
+    const profiles = await directory.profiles(signal);
+    expect(profiles).toMatchObject([{ id: "ap-custom:profile", model: "test" }]);
+    definitionsStatus = 503;
+    expect(await directory.profiles(signal)).toEqual(profiles);
+    definitionsStatus = 403;
+    await expect(directory.profiles(signal)).rejects.toThrow("not authorized");
+    definitionsStatus = 200;
+    definitions = [];
+    expect(await directory.profiles(signal)).toEqual([]);
     expect(host.terminals).toBe(terminals);
     expect(host.signal.aborted).toBe(false);
 

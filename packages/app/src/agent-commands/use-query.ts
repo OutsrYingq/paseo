@@ -4,7 +4,7 @@ import { useFetchQuery } from "@/data/query";
 import { useTranslation } from "react-i18next";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { useRetainedPanelActive } from "@/components/retained-panel";
-import { useSessionStore } from "@/stores/session-store";
+import { useSessionStore, type Agent } from "@/stores/session-store";
 import { useShallow } from "zustand/shallow";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import {
@@ -69,6 +69,25 @@ interface UseAgentCommandsQueryOptions {
   draftConfig?: DraftCommandConfig;
 }
 
+export function selectAgentCommandContext(
+  session:
+    | {
+        agents: ReadonlyMap<string, Pick<Agent, "cwd" | "provider">>;
+        agentDetails: ReadonlyMap<string, Pick<Agent, "cwd" | "provider">>;
+      }
+    | undefined,
+  agentId: string,
+) {
+  const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+  return { provider: agent?.provider, cwd: agent?.cwd };
+}
+
+export function useAgentCommandContext(serverId: string, agentId: string) {
+  return useSessionStore(
+    useShallow((state) => selectAgentCommandContext(state.sessions[serverId], agentId)),
+  );
+}
+
 export function useAgentCommandsQuery({
   serverId,
   agentId,
@@ -80,14 +99,7 @@ export function useAgentCommandsQuery({
   const queryEnabled = enabled && retainedPanelActive;
   const client = useHostRuntimeClient(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
-  const { provider, cwd } = useSessionStore(
-    useShallow((state) => {
-      const agent =
-        state.sessions[serverId]?.agents?.get(agentId) ??
-        state.sessions[serverId]?.agentDetails?.get(agentId);
-      return { provider: agent?.provider, cwd: agent?.cwd };
-    }),
-  );
+  const { provider, cwd } = useAgentCommandContext(serverId, agentId);
 
   const queryClient = useQueryClient();
   const query = useFetchQuery({

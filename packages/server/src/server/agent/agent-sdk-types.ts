@@ -442,6 +442,13 @@ export type AgentStreamEvent =
       provider: AgentProvider;
       rows: Array<{ item: AgentTimelineItem; turnId: string }>;
     }
+  | {
+      /** The request is no longer actionable, but no decision was observed. */
+      type: "provider_permission_withdrawn";
+      provider: AgentProvider;
+      requestId: string;
+      turnId?: string;
+    }
   | { type: "turn_started"; provider: AgentProvider; turnId?: string }
   | {
       type: "turn_completed";

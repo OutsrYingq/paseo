@@ -26,6 +26,8 @@ const EMPTY_QUERY_SOURCE_ORDER: Record<CommandAutocompleteSource, number> = {
 
 export type SlashCommandPosition = "start" | "inline";
 
+export const AP_CONVERSATION_COMMAND_PROVIDER = "ap-custom";
+
 export interface SlashCommandRange {
   start: number;
   end: number;
@@ -36,6 +38,7 @@ export interface SlashCommandRange {
 interface FindActiveSlashCommandInput {
   text: string;
   cursorIndex: number;
+  leadingOnly?: boolean;
 }
 
 interface ApplySlashCommandReplacementInput {
@@ -117,11 +120,17 @@ export function findActiveSlashCommand(
       continue;
     }
 
+    const position =
+      slashIndex === 0 || (input.leadingOnly && !/\S/.test(beforeCursor.slice(0, slashIndex)))
+        ? "start"
+        : "inline";
+    if (input.leadingOnly && position === "inline") return null;
+
     return {
       start: slashIndex,
       end: clampedCursor,
       query,
-      position: slashIndex === 0 ? "start" : "inline",
+      position,
     };
   }
 

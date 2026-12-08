@@ -6451,6 +6451,41 @@ export class Session {
     this.sessionLogger.info("Registered push token");
   }
 
+  private async listApConversationCommands(
+    record: ManagedAgent | StoredAgentRecord | null,
+    archived: boolean,
+  ) {
+    const directory = this.logicalHost?.getWorkerRuntime()?.conversationDirectory;
+    if (
+      !directory ||
+      record?.provider !== AP_CONVERSATION_PROVIDER ||
+      record.internal ||
+      archived ||
+      !this.isProviderVisibleToClient(AP_CONVERSATION_PROVIDER)
+    ) {
+      return null;
+    }
+    const definitionId = record.config?.providerOptions?.definitionId;
+    if (typeof definitionId !== "string") {
+      throw new Error("AP conversation definition is missing");
+    }
+    return directory.listCommands(definitionId, this.delivery.requestSignal);
+  }
+
+  private listDraftCommands(
+    draftConfig: NonNullable<
+      Extract<SessionInboundMessage, { type: "list_commands_request" }>["draftConfig"]
+    >,
+  ) {
+    return this.agentManager.listDraftCommands({
+      provider: draftConfig.provider,
+      cwd: expandTilde(draftConfig.cwd),
+      ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
+      ...(draftConfig.model ? { model: draftConfig.model } : {}),
+      ...(draftConfig.thinkingOptionId ? { thinkingOptionId: draftConfig.thinkingOptionId } : {}),
+    });
+  }
+
   /**
    * Handle list commands request for an agent
    */
@@ -6466,6 +6501,17 @@ export class Session {
     try {
       const existing = this.agentManager.getAgent(agentId);
       const stored = existing ? null : await this.agentStorage.get(agentId);
+      const apCommands = await this.listApConversationCommands(
+        existing ?? stored,
+        Boolean(stored?.archivedAt),
+      );
+      if (apCommands) {
+        this.emit({
+          type: "list_commands_response",
+          payload: { agentId, commands: dedupeSlashCommands(apCommands), error: null, requestId },
+        });
+        return;
+      }
       const agent =
         (existing && (!this.workerHost || !existing.internal)) ||
         (stored && !stored.archivedAt && (!this.workerHost || !stored.internal))
@@ -6491,19 +6537,7 @@ export class Session {
       }
 
       if (!agent && draftConfig) {
-        const sessionConfig: AgentSessionConfig = {
-          provider: draftConfig.provider,
-          cwd: expandTilde(draftConfig.cwd),
-          ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
-          ...(draftConfig.model ? { model: draftConfig.model } : {}),
-          ...(draftConfig.thinkingOptionId
-            ? { thinkingOptionId: draftConfig.thinkingOptionId }
-            : {}),
-        };
-
-        const commands = dedupeSlashCommands(
-          await this.agentManager.listDraftCommands(sessionConfig),
-        );
+        const commands = dedupeSlashCommands(await this.listDraftCommands(draftConfig));
         this.emit({
           type: "list_commands_response",
           payload: {
@@ -9797,8 +9831,12 @@ export class Session {
   }
 
   private async loadAgentForTimeline(agentId: string): Promise<ManagedAgent> {
+    const previouslyLoaded = this.agentManager.getAgent(agentId)?.session;
     const snapshot = await this.loadAgentForHistory(agentId);
     if (snapshot.provider !== AP_CONVERSATION_PROVIDER || !snapshot.persistence) return snapshot;
+    // A fresh resume already hydrated the server snapshot. Don't wait for a
+    // second, serial network round trip before displaying that history.
+    if (!previouslyLoaded) return snapshot;
     const provider = this.logicalHost?.getWorkerRuntime()?.conversationProvider;
     await provider?.get(snapshot.persistence.sessionId)?.refresh(this.delivery.requestSignal);
     await this.agentManager.syncProviderEvents(agentId);
@@ -10396,6 +10434,8 @@ export class Session {
     const text = message?.text;
     const signal = AbortSignal.any([host.signal, this.delivery.requestSignal]);
     const operation = text === undefined ? "stop" : "send";
+    const conflictMessage =
+      "AP conversation state conflicts with this request; open its timeline and try again";
     // The connection's observation is captured before the request yields. A receipt
     // keeps that binding even when the sender reconnects or receives a newer snapshot.
     const runId = await host.admitSend(JSON.stringify([record.id, operation, messageId]), () =>
@@ -10406,19 +10446,22 @@ export class Session {
         text,
         capture: async () => {
           if (observedRunId === undefined || (operation === "stop" && observedRunId === null))
-            throw new ApConversationError(409);
+            throw new ApConversationError(409, conflictMessage);
           if (observedRunId) this.assertApActiveSendBehavior(message?.activeTurnBehavior);
           return observedRunId;
         },
       }),
     );
     if (text === undefined) {
-      if (runId === null) throw new ApConversationError(409);
+      if (runId === null) throw new ApConversationError(409, conflictMessage);
       await api.cancel(conversationId, runId, messageId, signal);
     } else if (runId === null) {
       await api.startRun(conversationId, { messageId, input: text }, signal);
     } else {
       this.assertApActiveSendBehavior(message?.activeTurnBehavior);
+      if (/^(?:\/compact$|\/tool:save_report(?:\s|$)|\/skill:\S+)/.test(text.trim())) {
+        throw new Error("AP conversation commands require an idle conversation");
+      }
       await api.steer(conversationId, runId, { messageId, input: text }, signal);
     }
   }

@@ -1,3 +1,4 @@
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type { SelectedFile } from "@/attachments/selected-file";
 import { prepareImageAttachmentsForSend } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
@@ -21,6 +22,7 @@ import {
 } from "@/composer/attachments/submit";
 import { createUserMessage, generateMessageId, type UserMessageItem } from "@/types/stream";
 import type { MessageSubmissionRejectionOutcome } from "@/composer/submission/model";
+import type { ComposerDraftRetry } from "@/composer/submit";
 import type { PickedImageAttachmentInput } from "@/hooks/image-attachment-picker";
 import { i18n } from "@/i18n/i18next";
 
@@ -28,6 +30,7 @@ export interface QueuedComposerMessage {
   id: string;
   text: string;
   attachments: ComposerAttachment[];
+  retry?: ComposerDeliveryOptions;
 }
 
 export interface AttachmentPersister {
@@ -68,11 +71,19 @@ export interface ComposerSendClient {
   getLastServerInfoMessage: () => { features?: { uploadedImageAttachments?: boolean } } | null;
 }
 
+export type ComposerDeliveryOptions = Parameters<ComposerSendClient["sendAgentMessage"]>[2];
+
+export interface ComposerDeliveryAttempt {
+  retry?: ComposerDeliveryOptions;
+  onUnknown: (options: ComposerDeliveryOptions) => void;
+}
+
 export interface ComposerCancelClient {
   cancelAgent: (agentId: string) => Promise<void> | void;
 }
 
 export interface MessageSubmissionWriter {
+  hasCanonical?: (agentId: string, clientMessageId: string) => boolean;
   begin: (agentId: string, message: UserMessageItem) => void;
   accept: (agentId: string, clientMessageId: string) => void;
   reject: (agentId: string, clientMessageId: string) => MessageSubmissionRejectionOutcome;
@@ -193,50 +204,75 @@ export interface DispatchComposerAgentMessageInput {
   submission: MessageSubmissionWriter;
   activeTurnBehavior?: ActiveTurnBehavior;
   activeTurnId?: string;
+  delivery?: ComposerDeliveryAttempt;
+}
+
+function isUnknownMessageDelivery(error: unknown): boolean {
+  if (error instanceof DaemonConnectionError) {
+    return error.outcome === "unknown" || error.code === "DAEMON_REQUEST_TIMEOUT";
+  }
+  // Daemon rejections carry no structured outcome in the send RPC's error field.
+  return (
+    error instanceof Error &&
+    (error.message === "No response from AP; the operation outcome is unknown" ||
+      error.message === "agent_request_outcome_unknown")
+  );
 }
 
 export async function dispatchComposerAgentMessage(
   input: DispatchComposerAgentMessageInput,
-): Promise<void> {
+): Promise<"already-delivered" | "submitted"> {
+  let options = input.delivery?.retry;
+  if (options && input.submission.hasCanonical?.(input.agentId, options.messageId)) {
+    return "already-delivered";
+  }
   const wirePayload = splitComposerAttachmentsForSubmit(input.attachments, {
     format: input.attachmentSubmitFormat,
   });
-  const clientMessageId = generateMessageId();
+  const clientMessageId = options?.messageId ?? generateMessageId();
+  const activeTurnBehavior = options ? options.activeTurnBehavior : input.activeTurnBehavior;
   const userMessage = createUserMessage({
     clientMessageId,
     text: input.text,
     timestamp: new Date(),
     images: wirePayload.images,
     attachments: wirePayload.attachments,
-    ...(input.activeTurnBehavior === "steer" && input.activeTurnId
-      ? { turnId: input.activeTurnId }
-      : {}),
+    ...(activeTurnBehavior === "steer" && input.activeTurnId ? { turnId: input.activeTurnId } : {}),
   });
   input.submission.begin(input.agentId, userMessage);
   try {
-    const imagePayload = input.uploadImages
-      ? { attachments: await input.uploadImages(wirePayload.images) }
-      : await prepareImageAttachmentsForSend({
-          client: input.client,
-          images: wirePayload.images,
-        });
-    await input.client.sendAgentMessage(input.agentId, input.text, {
-      messageId: clientMessageId,
-      ...(input.activeTurnBehavior ? { activeTurnBehavior: input.activeTurnBehavior } : {}),
-      ...(imagePayload.images ? { images: imagePayload.images } : {}),
-      attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
-    });
-    input.submission.accept(input.agentId, clientMessageId);
+    if (!options) {
+      const imagePayload = input.uploadImages
+        ? { attachments: await input.uploadImages(wirePayload.images) }
+        : await prepareImageAttachmentsForSend({
+            client: input.client,
+            images: wirePayload.images,
+          });
+      options = {
+        messageId: clientMessageId,
+        ...(activeTurnBehavior ? { activeTurnBehavior } : {}),
+        ...(imagePayload.images ? { images: imagePayload.images } : {}),
+        attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
+      };
+    }
+    await input.client.sendAgentMessage(input.agentId, input.text, options);
   } catch (error) {
-    input.submission.reject(input.agentId, clientMessageId);
+    const outcome = input.submission.reject(input.agentId, clientMessageId);
+    if (options && isUnknownMessageDelivery(error)) {
+      if (outcome === "accepted") return "submitted";
+      input.delivery?.onUnknown(options);
+    }
     throw error;
   }
+  input.submission.accept(input.agentId, clientMessageId);
+  return "submitted";
 }
 
 export interface QueueComposerMessageInput {
   agentId: string;
   text: string;
   attachments: ComposerAttachment[];
+  retry?: ComposerDeliveryOptions;
   queue: QueueWriter;
 }
 
@@ -253,6 +289,7 @@ export function queueComposerMessage(input: QueueComposerMessageInput): QueueCom
     id: generateMessageId(),
     text: trimmed,
     attachments: input.attachments,
+    ...(input.retry ? { retry: input.retry } : {}),
   };
   input.queue.write((prev) => {
     const next = new Map(prev);
@@ -266,18 +303,16 @@ export interface EditQueuedComposerMessageInput {
   agentId: string;
   messageId: string;
   queue: QueueWriter;
+  draft: {
+    replaceText: (text: string) => void;
+    setAttachments: (attachments: UserComposerAttachment[]) => void;
+    retry?: ComposerDraftRetry<ComposerAttachment>;
+  };
 }
 
-export interface EditQueuedComposerMessageResult {
-  text: string;
-  attachments: UserComposerAttachment[];
-}
-
-export function editQueuedComposerMessage(
-  input: EditQueuedComposerMessageInput,
-): EditQueuedComposerMessageResult | null {
+export function editQueuedComposerMessage(input: EditQueuedComposerMessageInput): void {
   const item = input.queue.read(input.agentId).find((q) => q.id === input.messageId);
-  if (!item) return null;
+  if (!item) return;
   input.queue.write((prev) => {
     const next = new Map(prev);
     next.set(
@@ -286,22 +321,29 @@ export function editQueuedComposerMessage(
     );
     return next;
   });
-  return {
-    text: item.text,
-    attachments: userAttachmentsOnly(item.attachments),
-  };
+  const attachments = userAttachmentsOnly(item.attachments);
+  input.draft.replaceText(item.text);
+  input.draft.setAttachments(attachments);
+  // Restoring the editor runs its normal mutation handlers. Hand over the old
+  // delivery only afterwards, so the next real edit invalidates it as usual.
+  if (item.retry) input.draft.retry?.remember(item.retry, item.text, item.attachments);
 }
 
 export interface SendQueuedComposerMessageNowInput {
   agentId: string;
   messageId: string;
   queue: QueueWriter;
-  submitMessage: (input: { text: string; attachments: ComposerAttachment[] }) => Promise<void>;
+  submitMessage: (input: {
+    text: string;
+    attachments: ComposerAttachment[];
+    delivery: ComposerDeliveryAttempt;
+  }) => Promise<"already-delivered" | "submitted" | void>;
   failedToSendMessage?: string;
 }
 
 export type SendQueuedComposerMessageNowResult =
   | { status: "missing" }
+  | { status: "already-delivered" }
   | { status: "submitted" }
   | { status: "failed"; errorMessage: string };
 
@@ -318,13 +360,21 @@ export async function sendQueuedComposerMessageNow(
     );
     return next;
   });
+  let retry = item.retry;
   try {
-    await input.submitMessage({ text: item.text, attachments: item.attachments });
-    return { status: "submitted" };
+    const status = await input.submitMessage({
+      text: item.text,
+      attachments: item.attachments,
+      delivery: { retry, onUnknown: (options) => (retry = options) },
+    });
+    return { status: status ?? "submitted" };
   } catch (error) {
     input.queue.write((prev) => {
       const next = new Map(prev);
-      next.set(input.agentId, [item, ...(prev.get(input.agentId) ?? [])]);
+      next.set(input.agentId, [
+        { ...item, ...(retry ? { retry } : {}) },
+        ...(prev.get(input.agentId) ?? []),
+      ]);
       return next;
     });
     return {

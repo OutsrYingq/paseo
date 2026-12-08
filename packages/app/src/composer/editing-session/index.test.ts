@@ -27,6 +27,21 @@ describe("composer editing session", () => {
     session.insertCommand("/ignored");
     expect(text).toBe("draft typed since publication /review /test ");
   });
+
+  it("keeps a leading-only command out of the existing draft's prose", () => {
+    const session = new ComposerEditingSession();
+    let text = "summarize the patch";
+    session.attachEditor({
+      getText: () => text,
+      replaceText: (next) => {
+        text = next;
+      },
+      focus: () => {},
+    });
+    session.insertCommand("/skill:brief", "start");
+    expect(text).toBe("/skill:brief summarize the patch");
+  });
+
   it("publishes fullscreen changes once per transition", () => {
     const session = new ComposerEditingSession();
     const changes: boolean[] = [];

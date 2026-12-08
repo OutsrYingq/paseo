@@ -1,8 +1,10 @@
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ComposerEditingSession } from "@/composer/editing-session";
+import { AP_CONVERSATION_COMMAND_PROVIDER } from "@/utils/agent-command-autocomplete";
 import { agentCommandsQueryKey } from "./cache";
 import {
+  useAgentCommandContext,
   useAgentCommandsQuery,
   type AgentSlashCommand,
   type DraftCommandConfig,
@@ -14,7 +16,7 @@ export type {
   DraftCommandTarget,
   AgentCommandsClient,
 } from "./use-query";
-export { fetchAgentCommands } from "./use-query";
+export { fetchAgentCommands, useAgentCommandContext } from "./use-query";
 
 type CommandQuery = ReturnType<typeof useAgentCommandsQuery>;
 const QueryContext = createContext<CommandQuery | null>(null);
@@ -72,6 +74,7 @@ export function AgentCommandsProvider({
 }) {
   const query = useAgentCommandsQuery({ serverId, agentId, enabled });
   const queryClient = useQueryClient();
+  const { provider } = useAgentCommandContext(serverId, agentId);
   const namesKey = JSON.stringify(
     [...new Set(query.commands.map((command) => command.name))].sort(),
   );
@@ -85,10 +88,13 @@ export function AgentCommandsProvider({
         agentCommandsQueryKey({ serverId, agentId }),
       );
       if (token.startsWith("/") && commands?.some((command) => `/${command.name}` === token)) {
-        editingSession.insertCommand(token);
+        editingSession.insertCommand(
+          token,
+          provider === AP_CONVERSATION_COMMAND_PROVIDER ? "start" : "end",
+        );
       }
     },
-    [agentId, editingSession, queryClient, serverId],
+    [agentId, editingSession, provider, queryClient, serverId],
   );
   const hints = useMemo(() => ({ names, insert }), [names, insert]);
   return (

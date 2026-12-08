@@ -48,12 +48,16 @@ export class ComposerEditingSession {
   focus() {
     this.editor?.focus();
   }
-  insertCommand(command: string) {
+  insertCommand(command: string, position: "start" | "end" = "end") {
     const editor = this.editor;
     if (!editor) return;
     const text = editor.getText();
-    const nextText = `${text}${text && !/\s$/.test(text) ? " " : ""}${command} `;
-    editor.replaceText(nextText, { start: nextText.length, end: nextText.length });
+    const nextText =
+      position === "start"
+        ? `${command} ${text}`
+        : `${text}${text && !/\s$/.test(text) ? " " : ""}${command} `;
+    const caret = position === "start" ? command.length + 1 : nextText.length;
+    editor.replaceText(nextText, { start: caret, end: caret });
     editor.focus();
   }
   /** Called by the unmounting editor; the next mount of this session takes it. */

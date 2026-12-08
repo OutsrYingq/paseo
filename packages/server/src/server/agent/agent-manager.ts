@@ -6153,6 +6153,11 @@ export class AgentManager {
     event: AgentStreamEvent,
     options?: HandleStreamEventOptions,
   ): Promise<boolean> {
+    if (event.type === "provider_permission_withdrawn") {
+      if (!agent.pendingPermissions.delete(event.requestId)) return false;
+      this.emitState(agent);
+      return true;
+    }
     if (event.type === "provider_history_replaced") {
       await this.forceHydrateTimelineFromLegacyProviderHistory(
         agent,
@@ -6219,24 +6224,43 @@ export class AgentManager {
     }
 
     if (!options?.fromHistory) {
-      if (isTurnTerminalEvent(event)) {
-        this.runs.settleTerminalRun(agent.id, eventTurnId);
-        if (isForegroundEvent) {
-          this.finalizeForegroundTurn(agent, eventTurnId);
-        } else if (terminalDisposition !== "stale" && !agent.activeForegroundTurnId) {
-          // Publish autonomous readiness only after the tracked run has settled.
-          this.emitState(agent);
-        }
-      }
-
-      if (flags.shouldDispatchEvent) {
-        this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
-      }
+      this.publishLiveStreamEvent({
+        agent,
+        event,
+        eventTurnId,
+        isForegroundEvent,
+        terminalDisposition,
+        flags,
+      });
     }
 
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
     return flags.shouldNotifyWaiters;
+  }
+
+  private publishLiveStreamEvent(params: {
+    agent: ActiveManagedAgent;
+    event: AgentStreamEvent;
+    eventTurnId: string | undefined;
+    isForegroundEvent: boolean;
+    terminalDisposition: ActiveTurnTerminalDisposition;
+    flags: StreamEventFlags;
+  }): void {
+    const { agent, event, eventTurnId, isForegroundEvent, terminalDisposition, flags } = params;
+    if (isTurnTerminalEvent(event)) {
+      this.runs.settleTerminalRun(agent.id, eventTurnId);
+      if (isForegroundEvent) {
+        this.finalizeForegroundTurn(agent, eventTurnId);
+      } else if (terminalDisposition !== "stale" && !agent.activeForegroundTurnId) {
+        // Publish autonomous readiness only after the tracked run has settled.
+        this.emitState(agent);
+      }
+    }
+
+    if (flags.shouldDispatchEvent) {
+      this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
+    }
   }
 
   private traceHandleStreamEventStart(
@@ -6747,6 +6771,8 @@ export class AgentManager {
     options: { fromHistory?: boolean } | undefined,
     message: string,
   ): void {
+    // AP resolves or withdraws permissions from CP observation, not from turn status.
+    if (provider === AP_CONVERSATION_PROVIDER) return;
     for (const [requestId] of agent.pendingPermissions) {
       agent.pendingPermissions.delete(requestId);
       if (!options?.fromHistory) {

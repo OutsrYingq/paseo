@@ -2880,56 +2880,60 @@ export class HostRuntimeStore {
   drainQueuedAgentMessage(serverId: string, agentId: string): void {
     const drainKey = `${serverId}:${agentId}`;
     if (this.queuedAgentDrainInFlight.has(drainKey)) return;
-    const store = useSessionStore.getState();
-    const session = store.sessions[serverId];
-    const queue = session?.queuedMessages.get(agentId);
-    const client = session?.client;
-    if (!client || !queue?.length || session.initializingAgents.get(agentId) === true) {
+    const session = useSessionStore.getState().sessions[serverId];
+    if (!session?.client || !session.queuedMessages.get(agentId)?.length) return;
+    this.queuedAgentDrainInFlight.add(drainKey);
+    void this.drainQueuedAgentMessageUntilSend(serverId, agentId).finally(() => {
+      this.queuedAgentDrainInFlight.delete(drainKey);
+    });
+  }
+
+  private async drainQueuedAgentMessageUntilSend(serverId: string, agentId: string): Promise<void> {
+    for (;;) {
+      const session = useSessionStore.getState().sessions[serverId];
+      const client = session?.client;
+      const next = session?.queuedMessages.get(agentId)?.[0];
+      if (!client || !next || session.initializingAgents.get(agentId) === true) return;
+      const result = await sendQueuedComposerMessageNow({
+        agentId,
+        messageId: next.id,
+        queue: {
+          read: (queuedAgentId) =>
+            useSessionStore.getState().sessions[serverId]?.queuedMessages.get(queuedAgentId) ?? [],
+          write: (update) => useSessionStore.getState().setQueuedMessages(serverId, update),
+        },
+        submitMessage: ({ text, attachments, delivery }) => {
+          const supportsForgeAttachments = session.serverInfo?.features?.forgeSearch === true;
+          return dispatchComposerAgentMessage({
+            client,
+            agentId,
+            text,
+            attachments,
+            delivery,
+            attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({
+              supportsForgeAttachments,
+            }),
+            submission: createMessageSubmissionWriter(serverId),
+            // The queue drains when the agent goes idle, but the agent can start a turn of its own
+            // in that same moment (a wake-up after background work). Steering folds the message
+            // into that turn instead of interrupting it; with no turn running, the daemon starts
+            // a normal one.
+            activeTurnBehavior: "steer",
+          });
+        },
+      });
+      // A canonical echo uses no send slot. Stop at the first actual send,
+      // whether it succeeds or has to be put back at the front of the queue.
+      if (result.status === "already-delivered") continue;
+      if (result.status === "failed") {
+        console.error("[HostRuntime] failed to drain queued agent message", {
+          serverId,
+          agentId,
+          error: result.errorMessage,
+        });
+      }
       return;
     }
-    this.queuedAgentDrainInFlight.add(drainKey);
-    const next = queue[0];
-    void sendQueuedComposerMessageNow({
-      agentId,
-      messageId: next.id,
-      queue: {
-        read: (queuedAgentId) =>
-          useSessionStore.getState().sessions[serverId]?.queuedMessages.get(queuedAgentId) ?? [],
-        write: (update) => useSessionStore.getState().setQueuedMessages(serverId, update),
-      },
-      submitMessage: async ({ text, attachments }) => {
-        const supportsForgeAttachments =
-          useSessionStore.getState().sessions[serverId]?.serverInfo?.features?.forgeSearch === true;
-        await dispatchComposerAgentMessage({
-          client,
-          agentId,
-          text,
-          attachments,
-          attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({
-            supportsForgeAttachments,
-          }),
-          submission: createMessageSubmissionWriter(serverId),
-          // The queue drains when the agent goes idle, but the agent can start a turn of its own
-          // in that same moment (a wake-up after background work). Steering folds the message
-          // into that turn instead of interrupting it; with no turn running, the daemon starts
-          // a normal one.
-          activeTurnBehavior: "steer",
-        });
-      },
-    })
-      .then((result) => {
-        if (result.status === "failed") {
-          console.error("[HostRuntime] failed to drain queued agent message", {
-            serverId,
-            agentId,
-            error: result.errorMessage,
-          });
-        }
-        return result;
-      })
-      .finally(() => {
-        this.queuedAgentDrainInFlight.delete(drainKey);
-      });
   }
 
   applyAgentTurnLiveness(

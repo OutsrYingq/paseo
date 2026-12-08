@@ -47,3 +47,18 @@ test("tracks submissions when canonical prompts are supported", () => {
 
   expect(submissionIds(CANONICAL_ONLY_SERVER_ID)).toEqual(["canonical-only-message"]);
 });
+
+test("only authoritative history counts as a delivered retry", () => {
+  initializeSession(CANONICAL_ONLY_SERVER_ID, { canonicalSubmittedPrompts: true });
+  const writer = createMessageSubmissionWriter(CANONICAL_ONLY_SERVER_ID);
+  const message = submittedMessage("retried");
+  writer.begin("agent-1", message);
+
+  expect(writer.hasCanonical?.("agent-1", "retried")).toBe(false);
+  useSessionStore.getState().setAgentStreamState(CANONICAL_ONLY_SERVER_ID, "agent-1", {
+    head: [],
+    tail: [{ ...message, messageId: "provider-id" }],
+  });
+  expect(writer.hasCanonical?.("agent-1", "retried")).toBe(true);
+  expect(writer.hasCanonical?.("other-agent", "retried")).toBe(false);
+});
