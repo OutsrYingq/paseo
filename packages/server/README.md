@@ -106,6 +106,25 @@ Currently manual testing via:
 
 More testing guidance as features are implemented.
 
+## Central model usage
+
+Set `PASEO_MODEL_METRICS_PORT` on a Central daemon to serve Prometheus counters at
+`GET /metrics` on a dedicated TCP port. The listener binds all IPv4 interfaces.
+Restrict access to the scraper with a private Service and NetworkPolicy before enabling it.
+The default configuration opens no metrics port.
+
+Select `worker_id`, `agent_id`, `runtime`, and `model` to group the counters.
+`paseo_model_calls_total` counts observed model calls by `outcome`.
+`paseo_model_tokens_total` reports `input` (including cache reads), `output`,
+`cache_read`, and `cache_write` when supplied. For cache read percentage, divide
+the summed increases of `paseo_model_cache_eligible_tokens_total{kind="read"}`
+by those with `kind="input"` over the same period and multiply by 100.
+`paseo_model_cache_eligible_calls_total` counts calls with both fields available.
+
+Central keeps counters in memory for the 10,000 most recently used label groups.
+Prometheus owns retention. Restart or eviction resets local counters, and a call
+before the first scrape of a series can be absent from a windowed `increase()`.
+
 ## License
 
 MIT

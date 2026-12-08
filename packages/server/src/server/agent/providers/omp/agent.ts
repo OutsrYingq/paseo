@@ -47,6 +47,7 @@ import {
 } from "../../agent-sdk-types.js";
 import type { AgentBackgroundWorkInput } from "../../background-work/index.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
+import type { ModelUsageObserver } from "../../../model-usage/observation.js";
 import { workerAdmission, type WorkerAuthority } from "../../../paseo-admission.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
@@ -134,6 +135,11 @@ import { OmpQuestionUi } from "./question-ui.js";
 import { mapOmpToolDetail } from "./tool-call-mapper.js";
 import { OmpUsagePoller, type OmpUsagePollScheduler } from "./usage-poller.js";
 import { ompReplyStep, ompSessionMetrics } from "./metrics.js";
+import {
+  createOmpModelUsageObserver,
+  type OmpModelCallObserver,
+  readNativeMessageId,
+} from "./model-usage.js";
 import { type MeasuredStep, measuredTurnMetrics, TurnMeter } from "../turn-metrics.js";
 import { createSessionMetricsReporter } from "../metrics.js";
 import {
@@ -160,6 +166,7 @@ export interface OmpAgentClientOptions {
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
   runtime?: OmpRuntime;
+  observeModelUsage?: ModelUsageObserver;
   launchWorker?: (launch: WorkerLaunch) => WorkerBridgeProcess;
   providerIdleScheduler?: OmpProviderIdleScheduler;
   noTurnScheduler?: OmpNoTurnScheduler;
@@ -234,6 +241,8 @@ interface OmpReplacementRuntime {
 
 interface OmpAgentSessionOptions {
   runtimeSession: OmpRuntimeSession;
+  observeModelUsage?: ModelUsageObserver;
+  agentId?: string;
   worker?: boolean;
   hostTools?: OmpHostToolRouter;
   restartRuntime: (
@@ -509,15 +518,6 @@ function buildResumeStartInput(input: {
       ...(input.resumeConfig.config.pluginAppendSystemPrompt ?? []),
     ),
   };
-}
-
-function readNativeMessageId(
-  message: OmpAgentMessage & { id?: unknown; entryId?: unknown },
-): string | undefined {
-  if (typeof message.id === "string") {
-    return message.id;
-  }
-  return typeof message.entryId === "string" ? message.entryId : undefined;
 }
 
 function withOmpCapabilities(): AgentCapabilityFlags {
@@ -798,6 +798,7 @@ export class OmpAgentSession implements AgentSession {
   private readonly usagePoller: OmpUsagePoller;
   private readonly turnMeter = new TurnMeter();
   private lastReply: MeasuredStep | null = null;
+  private readonly observeModelCall: OmpModelCallObserver | undefined;
   private readonly reportSessionMetrics = createSessionMetricsReporter((metrics) =>
     this.emit({ type: "session_metrics_updated", provider: this.provider, metrics }),
   );
@@ -829,6 +830,11 @@ export class OmpAgentSession implements AgentSession {
   constructor(options: OmpAgentSessionOptions) {
     this.runtimeSession = options.runtimeSession;
     this.worker = options.worker === true;
+    this.observeModelCall = createOmpModelUsageObserver(
+      options.observeModelUsage,
+      options.agentId,
+      options.logger,
+    );
     this.hostTools = options.hostTools;
     this.canStopBackgroundJobs = options.canStopBackgroundJobs;
     this.restartRuntime = options.restartRuntime;
@@ -2490,6 +2496,7 @@ export class OmpAgentSession implements AgentSession {
       this.activeAssistantMessageId = null;
       this.questionUi.observeMessage(event.message);
       this.observeReply(event.message);
+      this.observeModelCall?.(event.message, modelToId(this.state.model) ?? this.config.model);
       if (turnId) {
         this.activeTurnTerminalAssistantMessage = event.message;
       }
@@ -2765,6 +2772,7 @@ export class OmpAgentClient implements AgentClient {
   private readonly providerIdleScheduler?: OmpProviderIdleScheduler;
   private readonly noTurnScheduler?: OmpNoTurnScheduler;
   private readonly usagePollScheduler?: OmpUsagePollScheduler;
+  private readonly observeModelUsage?: ModelUsageObserver;
   private readonly providerIdleDeadlineMs?: number;
   private readonly runtime?: OmpRuntime;
   private readonly launchWorker?: OmpAgentClientOptions["launchWorker"];
@@ -2785,6 +2793,7 @@ export class OmpAgentClient implements AgentClient {
     this.providerIdleScheduler = options.providerIdleScheduler;
     this.noTurnScheduler = options.noTurnScheduler;
     this.usagePollScheduler = options.usagePollScheduler;
+    this.observeModelUsage = options.observeModelUsage;
     this.providerIdleDeadlineMs = options.providerIdleDeadlineMs;
     this.runtime = options.runtime;
     this.launchWorker = options.launchWorker;
@@ -2885,6 +2894,8 @@ export class OmpAgentClient implements AgentClient {
         providerIdleScheduler: this.providerIdleScheduler,
         noTurnScheduler: this.noTurnScheduler,
         usagePollScheduler: this.usagePollScheduler,
+        observeModelUsage: this.observeModelUsage,
+        agentId: launchContext?.agentId,
         providerIdleDeadlineMs: this.providerIdleDeadlineMs,
       });
     } catch (error) {
@@ -2976,6 +2987,8 @@ export class OmpAgentClient implements AgentClient {
         providerIdleScheduler: this.providerIdleScheduler,
         noTurnScheduler: this.noTurnScheduler,
         usagePollScheduler: this.usagePollScheduler,
+        observeModelUsage: this.observeModelUsage,
+        agentId: launchContext?.agentId,
         providerIdleDeadlineMs: this.providerIdleDeadlineMs,
         live: false,
       });
