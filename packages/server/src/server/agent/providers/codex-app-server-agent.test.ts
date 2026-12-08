@@ -9356,10 +9356,23 @@ describe("Codex interactive resume startup", () => {
   });
 
   test("delivers an autonomous turn that starts during resume to the first subscriber", async () => {
+    const usage = vi.fn();
     const appServer = createFakeCodexAppServer({
       "turn/interrupt": () => ({}),
       "thread/resume": () => {
         appServer.startsTurn({ threadId: "saved-thread", turnId: "autonomous-turn" });
+        const notification = {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "saved-thread",
+            turnId: "autonomous-turn",
+            tokenUsage: {
+              last: { totalTokens: 37, inputTokens: 29, outputTokens: 8, cachedInputTokens: 11 },
+              total: { totalTokens: 237 },
+            },
+          },
+        };
+        appServer.child.stdout.write(`${JSON.stringify(notification)}\n`.repeat(2));
         appServer.says({ threadId: "saved-thread", text: "Working on the goal" });
         return { thread: { id: "saved-thread" } };
       },
@@ -9370,12 +9383,28 @@ describe("Codex interactive resume startup", () => {
       { sessionId: "saved-thread" },
       createTestLogger(),
       async () => appServer.child,
+      { observeModelUsage: usage },
+      false,
+      false,
+      false,
+      "managed-goal",
     );
     try {
       await session.connect();
       const events: AgentStreamEvent[] = [];
       const unsubscribe = session.subscribe((event) => events.push(event));
       expect(events.some((event) => event.type === "turn_started")).toBe(true);
+      expect(usage.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            agentId: "managed-goal",
+            model: "gpt-5.4",
+            inputTokens: 29,
+            outputTokens: 8,
+            cacheReadTokens: 11,
+          }),
+        ],
+      ]);
       expect(
         events.some(
           (event) =>

@@ -7214,6 +7214,12 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.markCurrentThreadSaved(parsed.threadId);
     this.currentTurnId = parsed.turnId;
+    if (!this.modelUsageTurn && parsed.threadId && parsed.threadId === this.currentThreadId) {
+      // A resumed goal can start a live root turn before Paseo sends turn/start.
+      this.startModelUsageTurn({
+        model: this.restoredCollaborationMode?.model ?? this.config.model ?? "unknown",
+      });
+    }
     if (
       this.modelUsageTurn?.nativeTurnId === null &&
       parsed.threadId === this.modelUsageTurn.threadId
