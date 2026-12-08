@@ -922,6 +922,43 @@ describe("editQueuedComposerMessage", () => {
     expect(queue.state.get("agent")).toEqual([]);
   });
 
+  it("sends only visible attachments when editing drops a queued review", async () => {
+    const review = reviewWorkspaceAttachment("Original review.");
+    const retry = { messageId: "original", attachments: [review.attachment] };
+    const queue = createFakeQueue();
+    const item = queueComposerMessage({
+      agentId: "agent",
+      text: "review this",
+      attachments: [review],
+      retry,
+      queue,
+    }).queued!;
+    const draftRetry = new ComposerDraftRetry<ComposerAttachment>();
+    const setAttachments = vi.fn<(attachments: ComposerAttachment[]) => void>();
+    editQueuedComposerMessage({
+      agentId: "agent",
+      messageId: item.id,
+      queue,
+      draft: { replaceText: vi.fn(), setAttachments, retry: draftRetry },
+    });
+    const visible = setAttachments.mock.calls[0]![0];
+    expect(visible).toEqual([]);
+    const client = createFakeSendClient();
+    const submission = createFakeStream();
+    const optimistic = vi.spyOn(submission, "begin");
+    await dispatchComposerAgentMessage({
+      client,
+      agentId: "agent",
+      text: item.text,
+      attachments: visible,
+      submission,
+      delivery: { retry: draftRetry.take(item.text, visible), onUnknown: vi.fn() },
+    });
+    expect(optimistic.mock.calls[0]![1].attachments ?? []).toEqual(visible);
+    expect(client.calls[0]!.options.attachments).toEqual(visible);
+    expect(client.calls[0]!.options.messageId).not.toBe(retry.messageId);
+  });
+
   it.each(["unconfirmed", "canonical", "edited"] as const)(
     "restores an uncertain queue entry and handles its %s resend",
     async (state) => {

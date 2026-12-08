@@ -326,7 +326,7 @@ export function editQueuedComposerMessage(input: EditQueuedComposerMessageInput)
   input.draft.setAttachments(attachments);
   // Restoring the editor runs its normal mutation handlers. Hand over the old
   // delivery only afterwards, so the next real edit invalidates it as usual.
-  if (item.retry) input.draft.retry?.remember(item.retry, item.text, attachments);
+  if (item.retry) input.draft.retry?.remember(item.retry, item.text, item.attachments);
 }
 
 export interface SendQueuedComposerMessageNowInput {
