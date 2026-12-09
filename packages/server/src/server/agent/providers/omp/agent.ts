@@ -1101,13 +1101,13 @@ export class OmpAgentSession implements AgentSession {
     if (this.parseSlashCommandInput(payload.text)) return { status: "unavailable" };
     const submission = this.rememberClientMessage(options.clientMessageId ?? null, payload.text);
     this.lastProviderActivityAt = Date.now();
+    const literal = this.worker && hasWorkerDocument(prompt);
     try {
-      if (this.worker && hasWorkerDocument(prompt))
-        await this.runtimeSession.steer(payload.text, payload.images, true);
+      if (literal) await this.runtimeSession.steer(payload.text, payload.images, true);
       else await this.runtimeSession.steer(payload.text, payload.images);
     } catch (error) {
       this.forgetClientMessage(submission);
-      if (isOmpSteerTransportFailure(error)) throw error;
+      if (literal || isOmpSteerTransportFailure(error)) throw error;
       return { status: "unavailable" };
     }
     if (this.closed || this.activeTurnId !== options.expectedTurnId)

@@ -104,6 +104,23 @@ describe("attachment service", () => {
     ]);
   });
 
+  it("rejects the full inline batch if a selected image is unreadable", async () => {
+    const store = createRecordingStore();
+    __setAttachmentStoreForTests({
+      ...store,
+      async encodeBase64(input) {
+        if (input.attachment.id === "missing") throw new Error("Image no longer available");
+        return store.encodeBase64(input);
+      },
+    });
+    await expect(
+      encodeAttachmentsForSend([
+        createAttachment({ id: "valid" }),
+        createAttachment({ id: "missing" }),
+      ]),
+    ).rejects.toThrow("Image no longer available");
+  });
+
   it("does not collect an attachment persisted while garbage collection is starting", async () => {
     let releaseSave: () => void = () => undefined;
     let reportSaveStarted: () => void = () => undefined;

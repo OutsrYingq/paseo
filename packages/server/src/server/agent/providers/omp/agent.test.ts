@@ -2594,10 +2594,19 @@ test.each([false, true])(
         expect.objectContaining({ literal: true, message: doc.text }),
       );
     } else {
-      await session.startTurn([doc, image]);
+      const { turnId } = await session.startTurn([doc, image]);
       expect(prompt).toHaveBeenCalledWith(
         expect.objectContaining({ literal: true, message: doc.text, images: [image] }),
       );
+      for (const message of [
+        "Unknown command: ap_literal_steer",
+        "OMP RPC request timed out phase=ap_literal_steer elapsedMs=60000",
+      ]) {
+        runtime.latestSession().steerError = new Error(message);
+        await expect(session.steerActiveTurn?.([doc], { expectedTurnId: turnId })).rejects.toThrow(
+          message,
+        );
+      }
     }
   },
 );

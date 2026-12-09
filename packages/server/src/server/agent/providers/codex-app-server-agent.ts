@@ -1065,6 +1065,7 @@ interface CodexModel {
   description?: string;
   isDefault?: boolean;
   model?: string;
+  inputModalities?: string[];
   defaultReasoningEffort?: string;
   supportedReasoningEfforts?: CodexReasoningEffortEntry[];
   serviceTiers?: CodexServiceTier[];
@@ -1080,6 +1081,7 @@ const CodexModelListResponseSchema = z.object({
         description: z.string().optional(),
         isDefault: z.boolean().optional(),
         model: z.string().optional(),
+        inputModalities: z.array(z.string()).optional(),
         defaultReasoningEffort: z.string().optional(),
         supportedReasoningEfforts: z
           .array(
@@ -4935,7 +4937,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     hasDeveloperInstructions: boolean;
     hasCodexConfig: boolean;
   }> {
-    const input = await this.buildUserInput(prompt);
+    const model =
+      this.config.model ??
+      (this.deps.workerBridge &&
+      Array.isArray(prompt) &&
+      prompt.some((block) => block.type === "image")
+        ? (await this.resolveModelAndThinking()).model
+        : undefined);
+    const input = await this.buildUserInput(prompt, model);
     const preset = MODE_PRESETS[this.currentMode] ?? MODE_PRESETS[DEFAULT_CODEX_MODE_ID];
     const params: Record<string, unknown> = {
       threadId: this.currentThreadId,
@@ -4943,9 +4952,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
     const { approvalPolicy, sandboxPolicyType } = this.applyTurnWorkflowPolicy(params, preset);
 
-    if (this.config.model) {
-      params.model = this.config.model;
-    }
+    if (model) params.model = model;
     const thinkingOptionId = normalizeCodexThinkingOptionId(this.config.thinkingOptionId);
     if (thinkingOptionId) {
       params.effort = thinkingOptionId;
@@ -5213,7 +5220,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!this.matchesSteerAdmission({ client, threadId, nativeTurnId, foregroundTurnId })) {
       return { status: "unavailable" };
     }
-    const input = await this.buildUserInput(prompt);
+    const input = await this.buildUserInput(prompt, this.modelUsageTurn?.model);
     if (!this.matchesSteerAdmission({ client, threadId, nativeTurnId, foregroundTurnId })) {
       return { status: "unavailable" };
     }
@@ -6377,7 +6384,20 @@ export class CodexAppServerAgentSession implements AgentSession {
     return Object.keys(configured).length > 0 ? configured : null;
   }
 
-  private async buildUserInput(prompt: CodexPromptInput): Promise<CodexAppServerUserInput[]> {
+  private async buildUserInput(
+    prompt: CodexPromptInput,
+    model: string | undefined,
+  ): Promise<CodexAppServerUserInput[]> {
+    if (
+      this.deps.workerBridge &&
+      Array.isArray(prompt) &&
+      prompt.some((block) => block.type === "image")
+    ) {
+      if (!model || !codexModelFor(this.speedModels, model)?.inputModalities?.includes("image"))
+        throw new Error(
+          `Worker Codex model '${model ?? "unknown"}' does not advertise image input`,
+        );
+    }
     return codexAppServerTurnInputFromPrompt(
       prompt,
       this.logger,
@@ -7443,7 +7463,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private startModelUsageTurn(params: Record<string, unknown>): void {
-    if (!this.deps.observeModelUsage || !this.agentId || !this.currentThreadId) return;
+    if (
+      (!this.deps.workerBridge && (!this.deps.observeModelUsage || !this.agentId)) ||
+      !this.currentThreadId
+    )
+      return;
     const mode = toObjectRecord(params.collaborationMode);
     const model = toObjectRecord(mode?.settings)?.model ?? params.model;
     if (typeof model === "string" && model) {

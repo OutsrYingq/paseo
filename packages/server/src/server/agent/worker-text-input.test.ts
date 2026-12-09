@@ -29,7 +29,7 @@ async function fixture(data: Buffer, fileName = "model.ts") {
   };
 }
 test("resolves exact source bytes from this Host, never from the client path", async () => {
-  const source = "  @other.md\n/compact\r\n  ";
+  const source = "\uFEFF  @other.md\n/compact\r\n  ";
   const a = await fixture(Buffer.from(source));
   const b = await fixture(Buffer.from("other"));
   expect(await workerDocumentText(a.home, "explain", [{ ...a.file, path: b.file.path }])).toContain(

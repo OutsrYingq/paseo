@@ -57,7 +57,11 @@ export async function workerDocumentText(
       if (!stat.isFile() || stat.size !== size) throw new Error("Attachment size mismatch");
       const bytes = await handle.readFile();
       if (bytes.includes(0)) throw new Error("Binary files are not Worker text attachments");
-      parts.push(header, new TextDecoder("utf-8", { fatal: true }).decode(bytes), end);
+      parts.push(
+        header,
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+        end,
+      );
     } finally {
       await handle.close();
     }

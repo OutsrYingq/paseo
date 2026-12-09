@@ -298,7 +298,15 @@ test.runIf(candidateImage)(
         attachments: [file],
       };
       await expect(b!.createAgent(opts)).rejects.toThrow(/unavailable/i);
-      const agent = await a!.createAgent(opts);
+      const image = { mimeType: "image/png", data: "YWJj" };
+      const failed = { ...opts, model: "text-only", images: [image], idempotencyKey: randomUUID() };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(a!.createAgent(failed)).rejects.toThrow(
+          /Agent .+ was created, but its initial prompt failed:.*image input/i,
+        );
+      }
+      await expect(nativeLog(volume, "requests")).rejects.toMatchObject({ code: "ENOENT" });
+      const agent = await a!.createAgent({ ...opts, images: [image] });
       await a!.waitForFinish(agent.id, 5000);
       const replay = { attachments: [file], messageId: randomUUID() };
       await a!.sendAgentMessage(agent.id, "Again", replay);

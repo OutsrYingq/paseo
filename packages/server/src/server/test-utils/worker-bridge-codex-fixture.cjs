@@ -15,7 +15,7 @@ const heldTurns = new Map();
 fs.appendFileSync("/workspace/starts", `${uid}\n`);
 
 function startTurn({ threadId, input }) {
-  const text = input[0].text;
+  const text = input.filter((block) => block.type === "text").map((block) => block.text).join("\n");
   if (readThread(threadId).archived) throw new Error("Fixture thread is archived");
   const turn = { id: randomUUID(), status: "completed", error: null, items: [] };
   fs.appendFileSync("/workspace/requests", `${uid} ${text}\n`);
@@ -61,7 +61,17 @@ function startTurn({ threadId, input }) {
 
 const handlers = {
   initialize: () => ({ userAgent: "codex/0.150.0" }),
-  "model/list": () => ({ data: [{ id: uid, isDefault: true, defaultReasoningEffort: "medium" }] }),
+  "model/list": () => ({
+    data: [
+      {
+        id: uid,
+        isDefault: true,
+        defaultReasoningEffort: "medium",
+        inputModalities: ["text", "image"],
+      },
+      { id: "text-only", defaultReasoningEffort: "medium", inputModalities: ["text"] },
+    ],
+  }),
   "collaborationMode/list": () => ({ data: [] }),
   "skills/list": () => ({ data: [] }),
   "thread/loaded/list": () => ({ data: [] }),

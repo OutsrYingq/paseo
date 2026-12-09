@@ -103,28 +103,12 @@ export async function encodeAttachmentsForSend(
   }
 
   const store = await getAttachmentStore();
-  const encoded = await Promise.all(
-    attachments.map(async (attachment) => {
-      try {
-        const data = await store.encodeBase64({ attachment });
-        return {
-          data,
-          mimeType: attachment.mimeType,
-        };
-      } catch (error) {
-        console.error("[attachments] Failed to encode attachment for send", {
-          id: attachment.id,
-          error,
-        });
-        return null;
-      }
-    }),
+  return Promise.all(
+    attachments.map(async (attachment) => ({
+      data: await store.encodeBase64({ attachment }),
+      mimeType: attachment.mimeType,
+    })),
   );
-
-  const valid = encoded.filter(
-    (entry): entry is { data: string; mimeType: string } => entry !== null,
-  );
-  return valid.length > 0 ? valid : undefined;
 }
 
 const DEFAULT_UPLOAD_EXTENSION_BY_MIME: Record<string, string> = {

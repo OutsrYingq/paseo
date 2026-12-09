@@ -5641,8 +5641,8 @@ export class Session {
         worktreeName ? ` with worktree ${worktreeName}` : ""
       }`,
     );
+    this.validatePublicAgentWorkspaceIntent(msg);
     if (this.workerHost && (msg.attachments?.length || msg.images?.length)) {
-      this.validatePublicAgentWorkspaceIntent(msg);
       this.validateWorkerImages(config.provider, msg.images);
       if (msg.attachments?.length) {
         const text = await workerDocumentText(
@@ -5657,7 +5657,6 @@ export class Session {
       }
     }
     if (this.workerHost && config.provider === AP_CONVERSATION_PROVIDER) {
-      this.validatePublicAgentWorkspaceIntent(msg);
       return this.createApConversation(msg, onAgentReady);
     }
     return this.createNativeSessionAgent(msg, agentId, onAgentReady);
@@ -5683,7 +5682,6 @@ export class Session {
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
     try {
-      this.validatePublicAgentWorkspaceIntent(msg);
       const requestedCwd = this.workerHost ? config.cwd : resolve(config.cwd);
       const needsRequestedDirectory = Boolean(worktree) || (!msg.workspaceId && !msg.callerAgentId);
       if (needsRequestedDirectory && !(await this.filesystem.isDirectory(requestedCwd))) {
@@ -5723,40 +5721,41 @@ export class Session {
         );
       }
 
-      const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
-        {
-          agentManager: this.agentManager,
-          agentStorage: this.agentStorage,
-          logger: this.sessionLogger,
-          paseoHome: this.paseoHome,
-          worktreesRoot: this.worktreesRoot,
-          providerSnapshotManager: this.providerSnapshotManager,
-        },
-        {
-          kind: "session",
-          onAgentReady: async (agent) => {
-            createdAgentId = agent.id;
-            await onAgentReady?.(await this.buildAgentPayload(agent));
+      const { snapshot, liveSnapshot, initialPromptStarted, initialPromptError } =
+        await createAgentCommand(
+          {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            logger: this.sessionLogger,
+            paseoHome: this.paseoHome,
+            worktreesRoot: this.worktreesRoot,
+            providerSnapshotManager: this.providerSnapshotManager,
           },
-          agentId,
-          config: resolvedIntent.config,
-          workspaceId: resolvedIntent.intent.workspaceId,
-          background: resolvedIntent.background,
-          initialPrompt,
-          source: msg.callerAgentId
-            ? { kind: "agent-message", agentId: msg.callerAgentId }
-            : undefined,
-          clientMessageId,
-          outputSchema,
-          images,
-          attachments,
-          labels: resolvedIntent.intent.labels,
-          metadata: msg.metadata,
-          env,
-          provisionalTitle,
-          firstAgentContext,
-        },
-      );
+          {
+            kind: "session",
+            onAgentReady: async (agent) => {
+              createdAgentId = agent.id;
+              await onAgentReady?.(await this.buildAgentPayload(agent));
+            },
+            agentId,
+            config: resolvedIntent.config,
+            workspaceId: resolvedIntent.intent.workspaceId,
+            background: resolvedIntent.background,
+            initialPrompt,
+            source: msg.callerAgentId
+              ? { kind: "agent-message", agentId: msg.callerAgentId }
+              : undefined,
+            clientMessageId,
+            outputSchema,
+            images,
+            attachments,
+            labels: resolvedIntent.intent.labels,
+            metadata: msg.metadata,
+            env,
+            provisionalTitle,
+            firstAgentContext,
+          },
+        );
       createdAgentId = snapshot.id;
       // `snapshot` predates the initial prompt; subscribers keep the last state they receive.
       await this.agentUpdates.forwardLiveAgent(
@@ -5781,6 +5780,11 @@ export class Session {
         { agentId: snapshot.id, provider: snapshot.provider },
         "Created agent",
       );
+      if (this.workerHost && initialPromptError != null) {
+        throw new Error(
+          `Agent ${snapshot.id} was created, but its initial prompt failed: ${getErrorMessage(initialPromptError)}`,
+        );
+      }
       return { agent: await this.buildAgentPayload(liveSnapshot), initialPromptStarted };
     } catch (error) {
       await this.createAgentLifecycleDispatch.cleanupCreatedWorktreeAfterFailedAgentCreate({
