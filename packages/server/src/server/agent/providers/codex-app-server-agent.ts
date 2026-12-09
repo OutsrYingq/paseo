@@ -6384,6 +6384,19 @@ export class CodexAppServerAgentSession implements AgentSession {
     return Object.keys(configured).length > 0 ? configured : null;
   }
 
+  async validateReplacementImage(): Promise<void> {
+    if (!this.deps.workerBridge) return;
+    this.assertModelSupportsImage(
+      this.config.model ?? (await this.resolveModelAndThinking()).model,
+    );
+  }
+
+  private assertModelSupportsImage(model: string | undefined): void {
+    if (!model || !codexModelFor(this.speedModels, model)?.inputModalities?.includes("image")) {
+      throw new Error(`Worker Codex model '${model ?? "unknown"}' does not advertise image input`);
+    }
+  }
+
   private async buildUserInput(
     prompt: CodexPromptInput,
     model: string | undefined,
@@ -6393,10 +6406,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       Array.isArray(prompt) &&
       prompt.some((block) => block.type === "image")
     ) {
-      if (!model || !codexModelFor(this.speedModels, model)?.inputModalities?.includes("image"))
-        throw new Error(
-          `Worker Codex model '${model ?? "unknown"}' does not advertise image input`,
-        );
+      this.assertModelSupportsImage(model);
     }
     return codexAppServerTurnInputFromPrompt(
       prompt,

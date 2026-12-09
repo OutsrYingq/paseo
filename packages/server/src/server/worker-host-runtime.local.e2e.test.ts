@@ -315,6 +315,40 @@ test.runIf(candidateImage)(
       await expect(a!.sendAgentMessage(agent.id, "Changed", replay)).rejects.toThrow(/conflict/i);
       expect((await nativeLog(volume, "requests")).split(text)).toHaveLength(3);
       await expect(readFile(join(volume, "source.ts"))).rejects.toMatchObject({ code: "ENOENT" });
+      for (const model of ["text-only", undefined]) {
+        const held = await a!.createAgent({
+          provider: "codex",
+          workspaceId,
+          cwd: "/workspace",
+          model,
+          initialPrompt: "initial",
+        });
+        await a!.waitForFinish(held.id, 5000);
+        await a!.sendAgentMessage(held.id, "hold-for-direct");
+        const current = async () => (await a!.fetchAgentTimeline(held.id)).agent?.activeTurn;
+        const before = await current();
+        expect(before?.turnId).toBeTruthy();
+        const replace = a!.sendAgentMessage(held.id, "replacement", {
+          images: [image],
+          activeTurnBehavior: "interrupt",
+        });
+        if (model === "text-only") {
+          await expect(replace).rejects.toThrow(/image input/);
+          expect((await current())?.turnId).toBe(before?.turnId);
+          await expect(nativeLog(volume, "interrupts")).rejects.toMatchObject({ code: "ENOENT" });
+          await writeFile(join(volume, "release"), "");
+        } else {
+          await replace;
+          expect(await nativeLog(volume, "interrupts")).toMatch(/\S/);
+        }
+        expect(await a!.waitForFinish(held.id, 5000)).toMatchObject({ status: "idle" });
+        if (model === "text-only") {
+          expect(JSON.stringify(await a!.fetchAgentTimeline(held.id))).toContain(
+            ": hold-for-direct",
+          );
+          await rm(join(volume, "release"));
+        }
+      }
       const ap = await a!.createAgent({
         ...opts,
         provider: "ap-custom",

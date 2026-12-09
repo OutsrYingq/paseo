@@ -366,13 +366,13 @@ function ompModelSupportsImageInput(model: OmpModel | null | undefined): boolean
 }
 
 function assertWorkerVision(prompt: AgentPromptInput, model: OmpModel | null | undefined): void {
-  if (
-    !ompModelSupportsImageInput(model) &&
-    Array.isArray(prompt) &&
-    prompt.some((block) => block.type === "image")
-  ) {
+  if (Array.isArray(prompt) && prompt.some((block) => block.type === "image"))
+    assertImageModel(model);
+}
+
+function assertImageModel(model: OmpModel | null | undefined): void {
+  if (!ompModelSupportsImageInput(model))
     throw new Error("This Worker OMP model does not advertise image input");
-  }
 }
 
 async function renderTextOnlyImageHint(image: { data: string; mimeType: string }): Promise<string> {
@@ -980,6 +980,10 @@ export class OmpAgentSession implements AgentSession {
       reduceFinalText: ({ current, item }) =>
         item.type === "assistant_message" ? `${current}${item.text}` : current,
     });
+  }
+
+  validateReplacementImage(): void {
+    if (this.worker) assertImageModel(this.state.model);
   }
 
   async startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<StartTurnResult> {
