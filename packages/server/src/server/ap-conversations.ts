@@ -69,6 +69,28 @@ function segment(value: string): string {
   return `/${encodeURIComponent(value)}`;
 }
 
+// Match the AP Run protocol at the start of the original, untrimmed input.
+export function apRunCommand(input: string): "compact" | "skill" | "tool" | "mcp" | undefined {
+  if (!/^\/(?:compact|skill|tool|mcp)(?=$|:|\s)/u.test(input)) return;
+  if (input === "/compact") return "compact";
+  const head = /^\S+/.exec(input)![0];
+  const args = input.slice(head.length).trimStart();
+  if (/^\/skill:[a-z][a-z0-9-]{0,62}$/.test(head)) return "skill";
+  if (head === "/tool:save_report" && args) return "tool";
+  if (/^\/mcp:mcp-[0-9a-f]{24}:[A-Za-z0-9_.-]{1,128}$/.test(head)) {
+    if (!args) return "mcp";
+    if (args.startsWith("{")) {
+      try {
+        JSON.parse(args);
+        return "mcp";
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+  }
+  throw new Error("Invalid AP command. Check the command name and its argument hint.");
+}
+
 export class ApConversationError extends Error {
   constructor(
     readonly status: number | undefined,
@@ -117,7 +139,15 @@ export class ApConversations {
     try {
       const result = await this.request(suffix, signal, payload);
       signal.throwIfAborted();
-      if (result.status !== status) throw new ApConversationError(result.status);
+      if (result.status !== status) {
+        if (suffix.endsWith("/command-turns") &&
+            (result.status === 404 || result.status === 405 ||
+             (typeof result.output === "object" && result.output !== null &&
+              "code" in result.output && result.output.code === "worker_run_commands_unavailable"))) {
+          throw new ApConversationError(result.status, "MCP command unavailable on this Host. Check the conversation and update its AP control plane and Worker.");
+        }
+        throw new ApConversationError(result.status);
+      }
       const parsed = schema.safeParse(result.output);
       if (parsed.success) return parsed.data;
       if (payload !== undefined) throw new ApConversationError(undefined);
@@ -147,11 +177,12 @@ export class ApConversations {
       .conversations;
   }
 
-  start(
+  async start(
     payload: { definitionId: string; input: string; messageId: string; workspaceId: string },
     signal: AbortSignal,
   ) {
-    return this.read(Admission, signal, "", 202, payload);
+    const path = apRunCommand(payload.input) === "mcp" ? "/command-turns" : "";
+    return this.read(Admission, signal, path, 202, payload);
   }
 
   async startRun(
@@ -162,7 +193,7 @@ export class ApConversations {
     const result = await this.read(
       Admission,
       signal,
-      `${segment(conversationId)}/runs`,
+      `${segment(conversationId)}/${apRunCommand(payload.input) === "mcp" ? "command-turns" : "runs"}`,
       202,
       payload,
     );

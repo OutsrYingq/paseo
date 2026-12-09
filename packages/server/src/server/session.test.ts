@@ -2871,6 +2871,11 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
                     { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
                   ],
                 },
+                {
+                  definitionId: "other",
+                  model: "test",
+                  commands: [{ name: "tool:save_report", kind: "command" }],
+                },
               ],
             },
           };
@@ -2929,11 +2934,38 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
   const request = (message: SessionInboundMessage, socket = source) =>
     workerAdmission.run(authority, () => session.handleMessage(message, socket));
   try {
+    for (const [definitionId, names] of [
+      ["profile", ["skill:daily"]],
+      ["other", ["tool:save_report"]],
+      ["missing", []],
+    ] as const) {
+      await request({
+        type: "list_commands_request",
+        agentId: "draft",
+        requestId: "draft-commands",
+        draftConfig: { provider: "ap-custom", cwd: "/workspace", model: "test",
+          providerOptions: { definitionId } },
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "list_commands_response",
+        payload: { error: null, commands: names.map((name) => ({ name })) },
+      });
+    }
+    await request({
+      type: "list_commands_request", agentId: "draft", requestId: "no-definition",
+      draftConfig: { provider: "ap-custom", cwd: "/workspace", model: "test" },
+    });
+    expect(messages.at(-1)).toMatchObject({
+      payload: { commands: [], error: expect.stringContaining("definition is missing") },
+    });
     const { id: agentId } = await runtime.conversationDirectory!.register({
       conversationId: "c",
       definitionId: "profile",
     });
-    await request({ type: "list_commands_request", agentId, requestId: "commands" });
+    await request({
+      type: "list_commands_request", agentId, requestId: "commands",
+      draftConfig: { provider: "ap-custom", cwd: "/workspace", providerOptions: { definitionId: "other" } },
+    }, other);
     expect(messages.at(-1)).toMatchObject({
       type: "list_commands_response",
       payload: {
@@ -2971,7 +3003,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
           agentId,
           requestId: id,
           messageId: id,
-          text: "preserve my input",
+          text: "Discuss /mcp:source:lookup as ordinary text",
           activeTurnBehavior: behavior,
         },
         socket,
@@ -2992,17 +3024,28 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       });
     }
     expect(writes).toEqual([]);
-    await request({
-      type: "send_agent_message_request",
-      agentId,
-      requestId: "active-command",
-      messageId: "active-command",
-      text: "/skill:daily today",
-      activeTurnBehavior: "steer",
-    });
-    expect(messages.at(-1)).toMatchObject({
-      payload: { accepted: false, error: expect.stringContaining("idle conversation") },
-    });
+    for (const [text, expected] of [
+      ["/skill:daily today", "idle conversation"],
+      ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
+      ["/tool:save_report hello", "idle conversation"],
+      ["/mcp", "Invalid AP command"],
+      ["/mcp lookup", "Invalid AP command"],
+      ["/mcp\u2028{}", "Invalid AP command"],
+      ["/mcp:", "Invalid AP command"],
+      ["/compact ", "Invalid AP command"],
+    ]) {
+      await request({
+        type: "send_agent_message_request",
+        agentId,
+        requestId: "active-command",
+        messageId: "active-command:" + text,
+        text,
+        activeTurnBehavior: "steer",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining(expected) },
+      });
+    }
     expect(writes).toEqual([]);
     activeRunId = "r2";
     await request({ type: "cancel_agent_request", agentId, requestId: "stop" });

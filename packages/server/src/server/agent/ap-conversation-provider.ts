@@ -137,6 +137,36 @@ function toolStatus(status: string | undefined) {
   }
 }
 
+function commandFailure(event: ApConversationEvent): string {
+  if (event.status !== "failed" && event.status !== "unknown") return "";
+  switch (event.text) {
+    case "mcp_result_unknown":
+      return " · MCP tool outcome unknown. Check the remote result before sending another command.";
+    case "mcp_summary_unavailable":
+      return " · The MCP tool completed. Its result is in the tool event. The model summary is unavailable.";
+    case "worker_run_commands_unavailable":
+      return " · Update the Worker and its OMP asset before using this command.";
+    case "run_command_not_selected":
+    case "mcp_tool_not_selected":
+    case "mcp_source_unavailable":
+    case "mcp_tool_unavailable":
+      return ` · ${event.text}: this capability is unavailable. Check the current definition and enabled source.`;
+    case "unsupported_transport":
+      return " · unsupported_transport: custom agents require a managed HTTP MCP source.";
+    case "run_command_invalid":
+      return " · Invalid command arguments. Check the command's argument hint.";
+    case "mcp_approval_denied":
+    case "mcp_policy_denied":
+      return ` · ${event.text}: the MCP call was not authorized.`;
+    case "mcp_connection_failed":
+    case "mcp_call_failed":
+    case "mcp_event_unavailable":
+      return ` · ${event.text}`;
+    default:
+      return "";
+  }
+}
+
 function timelineItem(
   event: ApConversationEvent,
   runStatus: string | undefined,
@@ -157,7 +187,7 @@ function timelineItem(
       return {
         type: "notification",
         level: event.status === "failed" || event.status === "unknown" ? "error" : "info",
-        message: `AP Run ${event.runId} · ${event.status ?? "accepted"}${event.revision === undefined ? "" : ` · revision ${event.revision}`}`,
+        message: `AP Run ${event.runId} · ${event.status ?? "accepted"}${event.revision === undefined ? "" : ` · revision ${event.revision}`}${commandFailure(event)}`,
       };
     case "tool": {
       const status = toolStatus(event.status);
@@ -231,7 +261,9 @@ export class ApConversationSession implements AgentSession {
     this.thinkingLevel = undefined;
     for (const event of snapshot.events) this.apply(event);
     for (const run of snapshot.runs) {
-      this.apply({ type: "run", id: run.runId, seq: 0, ...run });
+      const recorded = this.rows.get(JSON.stringify([run.runId, "run", run.runId]));
+      this.apply({ type: "run", id: run.runId, seq: 0,
+        ...(recorded?.status === run.status ? { text: recorded.text } : {}), ...run });
     }
     this.cursor = snapshot.snapshotCursor;
     this.active = snapshot.activeRunId;
