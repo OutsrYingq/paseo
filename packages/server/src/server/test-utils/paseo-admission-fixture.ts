@@ -27,7 +27,11 @@ type Worker = Pick<
   released?: boolean;
   revision?: number;
   reachability?: "connected" | "unreachable" | "unknown";
-  conversations?: (suffix: string, method: string) => { status: number; output: object };
+  conversations?: (
+    suffix: string,
+    method: string,
+    body: string,
+  ) => { status: number; output: object };
 };
 
 export interface PaseoAdmissionFixture {
@@ -148,7 +152,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         }),
       ),
     }) + "\n";
-  server.on("request", (request, response) => {
+  server.on("request", async (request, response) => {
     const reply = (status: number, value: object) => {
       response.writeHead(status, { "content-type": "application/json" });
       response.end(JSON.stringify(value));
@@ -173,8 +177,9 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
         reply(404, { code: "unknown_worker" });
         return;
       }
-      request.resume();
-      const { status, output } = worker.conversations(suffix!, request.method!);
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const { status, output } = worker.conversations(suffix!, request.method!, body);
       reply(status, output);
       return;
     }

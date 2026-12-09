@@ -200,6 +200,149 @@ const create = (client: DaemonClient) =>
   client.createAgent({ provider: "codex", workspaceId, cwd: "/workspace" });
 
 test.runIf(candidateImage)(
+  "stock SDK uploads a source file into a Worker prompt, not its workspace",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-source-input-"));
+    const cp = await createPaseoAdmissionFixture(root);
+    const name = `paseo-document-${randomUUID()}`;
+    const volume = join(root, "state");
+    const clients: DaemonClient[] = [];
+    let daemon: TestPaseoDaemon | undefined;
+    try {
+      const script = join(root, "fixture.cjs");
+      await writeFile(script, (await readFile(fixture, "utf8")).replace(/\r\n/g, "\n"));
+      await mkdir(volume);
+      await chmod(volume, 0o777);
+      const target = await startWorker(
+        candidateImage!,
+        name,
+        "a1",
+        script,
+        join(root, "tls"),
+        volume,
+        cp,
+      );
+      daemon = await createTestPaseoDaemon({
+        paseoAdmission: cp.config,
+        paseoHomeRoot: root,
+        staticDir: root,
+        cleanup: false,
+      });
+      const conversation = {
+        conversationId: "document-conversation",
+        definitionId: "profile",
+        workspaceId,
+      };
+      const writes: { route: string; input: string }[] = [];
+      let activeRunId: string | undefined;
+      const conversations = (route: string, method: string, body: string) => {
+        if (method === "POST") {
+          writes.push({ route, input: JSON.parse(body).input });
+          if (route.endsWith("/steer")) return { status: 200, output: { status: "accepted" } };
+          return { status: 202, output: { ...conversation, runId: "r" } };
+        }
+        if (route === "/definitions")
+          return {
+            status: 200,
+            output: { definitions: [{ definitionId: "profile", model: "fixture" }] },
+          };
+        if (!route)
+          return { status: 200, output: { conversations: writes.length ? [conversation] : [] } };
+        if (route.includes("/events?")) {
+          const events =
+            activeRunId && route.includes("after=0")
+              ? [{ seq: 1, type: "run", id: "r", runId: "r", status: "running" }]
+              : [];
+          return { status: 200, output: { cursor: activeRunId ? 1 : 0, events } };
+        }
+        return {
+          status: 200,
+          output: {
+            ...conversation,
+            activeRunId,
+            runs: [{ runId: "r", status: activeRunId ? "running" : "succeeded" }],
+            events: [],
+            cursor: 0,
+            snapshotCursor: 0,
+          },
+        };
+      };
+      for (const suffix of ["a", "b"]) {
+        const password = randomUUID();
+        cp.workers.set(`${suffix}.test`, {
+          workerId: `ctr-00000000000${suffix}`,
+          serverId: `srv_00000000000${suffix}`,
+          password,
+          workerProviders: ["codex", "omp"],
+          target,
+          conversations,
+        });
+        const client = connect(daemon, suffix, password);
+        clients.push(client);
+        await client.connect();
+        await registerWorkspace(client);
+      }
+      const [a, b] = clients;
+      const text = `  const marker = "${randomUUID()}";\n`;
+      const { file, error } = await a!.uploadFile({
+        fileName: "source.ts",
+        mimeType: "text/plain",
+        bytes: Buffer.from(text),
+      });
+      if (!file) throw new Error(error ?? "Upload returned no file");
+      const opts = {
+        provider: "codex" as const,
+        workspaceId,
+        cwd: "/workspace",
+        initialPrompt: "Read this",
+        attachments: [file],
+      };
+      await expect(b!.createAgent(opts)).rejects.toThrow(/unavailable/i);
+      const agent = await a!.createAgent(opts);
+      await a!.waitForFinish(agent.id, 5000);
+      const replay = { attachments: [file], messageId: randomUUID() };
+      await a!.sendAgentMessage(agent.id, "Again", replay);
+      await a!.waitForFinish(agent.id, 5000);
+      await a!.sendAgentMessage(agent.id, "Again", replay);
+      await expect(a!.sendAgentMessage(agent.id, "Changed", replay)).rejects.toThrow(/conflict/i);
+      expect((await nativeLog(volume, "requests")).split(text)).toHaveLength(3);
+      await expect(readFile(join(volume, "source.ts"))).rejects.toMatchObject({ code: "ENOENT" });
+      const ap = await a!.createAgent({
+        ...opts,
+        provider: "ap-custom",
+        clientMessageId: randomUUID(),
+        providerOptions: { definitionId: "profile" },
+      });
+      expect((await a!.fetchAgentTimeline(ap.id)).agent?.activeTurn).toBeNull();
+      await a!.sendAgentMessage(ap.id, "follow-up", {
+        attachments: [file],
+        messageId: randomUUID(),
+      });
+      activeRunId = "r";
+      expect((await a!.fetchAgentTimeline(ap.id)).agent?.activeTurn?.turnId).toBe("r");
+      await a!.sendAgentMessage(ap.id, "steer", {
+        attachments: [file],
+        activeTurnBehavior: "steer",
+        messageId: randomUUID(),
+      });
+      expect(writes.map((w) => w.route)).toEqual([
+        "",
+        "/document-conversation/runs",
+        "/document-conversation/runs/r/steer",
+      ]);
+      for (const w of writes) expect(w.input).toContain(text);
+    } finally {
+      await Promise.allSettled(clients.map((client) => client.close()));
+      await daemon?.close();
+      await cp.close();
+      await Promise.allSettled([docker("rm", "-f", name)]);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.runIf(candidateImage)(
   "Worker rollover and Stop preserve native state and replay only held sends",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "paseo-worker-binding-"));

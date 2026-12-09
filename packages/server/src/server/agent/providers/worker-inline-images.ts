@@ -7,29 +7,23 @@ const INLINE_IMAGE_MIME_TYPES: Record<string, true> = {
   "image/gif": true,
 };
 
-export function validateWorkerCodexImageCount(count: number): void {
+export function validateWorkerImageCount(count: number): void {
   if (count > MAX_INLINE_IMAGES) {
-    throw new Error(`Worker Codex accepts at most ${MAX_INLINE_IMAGES} inline images per message`);
+    throw new Error(
+      `Worker sessions accept at most ${MAX_INLINE_IMAGES} inline images per message`,
+    );
   }
 }
 
-export function validateWorkerCodexImage({
-  data,
-  mimeType,
-}: {
-  data: string;
-  mimeType: string;
-}): void {
+export function validateWorkerImage({ data, mimeType }: { data: string; mimeType: string }): void {
   if (!Object.hasOwn(INLINE_IMAGE_MIME_TYPES, mimeType)) {
-    throw new Error(
-      "Worker Codex inline image has unsupported MIME type; use PNG, JPEG, WebP or GIF",
-    );
+    throw new Error("Worker inline image has unsupported MIME type; use PNG, JPEG, WebP or GIF");
   }
   let padding = 0;
   if (data.endsWith("==")) padding = 2;
   else if (data.endsWith("=")) padding = 1;
   if ((data.length * 3) / 4 - padding > MAX_INLINE_IMAGE_BYTES) {
-    throw new Error("Worker Codex inline image exceeds 1 MiB");
+    throw new Error("Worker inline image exceeds 1 MiB");
   }
   // Check canonical base64 without allocating a decoded copy.
   if (
@@ -38,6 +32,6 @@ export function validateWorkerCodexImage({
     (padding === 2 && !"AQgw".includes(data.charAt(data.length - 3))) ||
     (padding === 1 && !"AEIMQUYcgkosw048".includes(data.charAt(data.length - 2)))
   ) {
-    throw new Error("Worker Codex inline image must contain valid base64");
+    throw new Error("Worker inline image must contain valid base64");
   }
 }

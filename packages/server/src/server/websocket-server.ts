@@ -2972,7 +2972,10 @@ export class VoiceAssistantWebSocketServer {
       }
       return true;
     }
-    void Promise.resolve(activeConnection.session.handleBinaryFrame(decodedFrame, ws)).catch(
+    const dispatch = () => activeConnection.session.handleBinaryFrame(decodedFrame, ws);
+    const authority =
+      decodedFrame.kind === "file_transfer" && activeConnection.workerAuthorities?.get(ws);
+    void (authority ? authority.track(workerAdmission.run(authority, dispatch)) : dispatch()).catch(
       (error: unknown) => {
         this.handleRawMessageError({
           ws,

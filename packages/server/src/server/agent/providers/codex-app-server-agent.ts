@@ -70,7 +70,7 @@ import {
 import type { PaseoToolCatalog } from "../tools/types.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
-import { validateWorkerCodexImage, validateWorkerCodexImageCount } from "./codex/inline-images.js";
+import { validateWorkerImage, validateWorkerImageCount } from "./worker-inline-images.js";
 import {
   fileChangesToPreview,
   mapCodexToolCallEnvelope,
@@ -3759,8 +3759,8 @@ export async function codexAppServerTurnInputFromPrompt(
     }
     if (block.type === "image") {
       if (imageTransport === "inline") {
-        validateWorkerCodexImageCount(++inlineImageCount);
-        validateWorkerCodexImage(block);
+        validateWorkerImageCount(++inlineImageCount);
+        validateWorkerImage(block);
         output.push({ type: "image", url: `data:${block.mimeType};base64,${block.data}` });
         previousTextBlock = false;
         continue;

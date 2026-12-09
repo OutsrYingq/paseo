@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { appendFile, mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 
 import { FileTransferOpcode, type FileTransferFrame } from "@getpaseo/protocol/binary-frames/index";
@@ -90,6 +90,7 @@ interface PendingUpload {
   mimeType: string;
   size: number;
   path: string;
+  writePath: string;
   receivedBytes: number;
   started: boolean;
   staleTimeout: ReturnType<typeof setTimeout>;
@@ -115,6 +116,7 @@ export class FileUploadStore {
     request: FileUploadRequest,
     source: object = this.defaultSource,
     finished: (response: FileUploadResponse | null) => void = () => {},
+    publishOnComplete = false,
   ): () => Promise<void> {
     const existingUpload = this.pending.get(source)?.get(request.requestId);
     if (existingUpload) void this.cancel(existingUpload).catch(() => {});
@@ -131,6 +133,7 @@ export class FileUploadStore {
       mimeType: request.mimeType,
       size: request.size,
       path: join(uploadDir, fileName),
+      writePath: join(uploadDir, publishOnComplete ? ".pending-upload" : fileName),
       receivedBytes: 0,
       started: false,
       staleTimeout: this.createStaleUploadTimeout(source, request.requestId),
@@ -193,7 +196,7 @@ export class FileUploadStore {
 
   private async startWriting(upload: PendingUpload): Promise<void> {
     await mkdir(join(this.paseoHome, "uploads", upload.id), { recursive: true });
-    await writeFile(upload.path, new Uint8Array());
+    await writeFile(upload.writePath, new Uint8Array());
     upload.started = true;
   }
 
@@ -207,7 +210,7 @@ export class FileUploadStore {
         `Upload exceeded declared size: expected ${upload.size}, received ${nextReceivedBytes}.`,
       );
     }
-    await appendFile(upload.path, bytes);
+    await appendFile(upload.writePath, bytes);
     upload.receivedBytes += bytes.byteLength;
   }
 
@@ -220,6 +223,7 @@ export class FileUploadStore {
         `Upload size mismatch: expected ${upload.size}, received ${upload.receivedBytes}.`,
       );
     }
+    if (upload.writePath !== upload.path) await rename(upload.writePath, upload.path);
     upload.completed = true;
     return buildUploadResponse(upload, null);
   }

@@ -606,7 +606,7 @@ const OmpCommandBase = { id: z.string().optional() };
 export const OmpRpcCommandSchema = z.discriminatedUnion("type", [
   z.object({
     ...OmpCommandBase,
-    type: z.literal("prompt"),
+    type: z.enum(["prompt", "ap_literal_prompt"]),
     message: z.string(),
     images: z.array(OmpImageContentSchema).optional(),
     streamingBehavior: z.enum(["steer", "followUp"]).optional(),
@@ -621,7 +621,7 @@ export const OmpRpcCommandSchema = z.discriminatedUnion("type", [
   z.object({ ...OmpCommandBase, type: z.literal("get_state") }),
   z.object({
     ...OmpCommandBase,
-    type: z.literal("steer"),
+    type: z.enum(["steer", "ap_literal_steer"]),
     message: z.string(),
     images: z.array(OmpImageContentSchema).optional(),
   }),

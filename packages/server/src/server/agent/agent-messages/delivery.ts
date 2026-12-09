@@ -1,3 +1,4 @@
+import { hasWorkerDocument } from "../worker-text-input.js";
 import {
   AgentTurnBusyError,
   AgentTurnChangedError,
@@ -193,7 +194,8 @@ function shouldSplitDirect(
   }
   if (
     separateImages &&
-    (hasInlineImages(direct.prompt) || queued.some((m) => hasInlineImages(m.prompt)))
+    (requiresSeparateWorkerTurn(direct.prompt) ||
+      queued.some((m) => requiresSeparateWorkerTurn(m.prompt)))
   ) {
     return true;
   }
@@ -236,14 +238,17 @@ function formatBatch(messages: Admitted[]): AgentPromptInput {
   return combine(messages.map(envelopeEntry));
 }
 
-function hasInlineImages(prompt: AgentPromptInput): boolean {
-  return typeof prompt !== "string" && prompt.some((block) => block.type === "image");
+function requiresSeparateWorkerTurn(prompt: AgentPromptInput): boolean {
+  return (
+    hasWorkerDocument(prompt) ||
+    (Array.isArray(prompt) && prompt.some((block) => block.type === "image"))
+  );
 }
 
 function isIsolated(message: Admitted, separateImagePrompts: boolean): boolean {
   return (
     (!message.source && isCommand(message.prompt)) ||
-    (separateImagePrompts && hasInlineImages(message.prompt))
+    (separateImagePrompts && requiresSeparateWorkerTurn(message.prompt))
   );
 }
 
@@ -287,7 +292,7 @@ function takeDirectRiders(
   const mode = last.find((message) => message.sessionMode)?.sessionMode;
   if (
     last[0]?.workerAuthority !== authority ||
-    hasInlineImages(direct.prompt) ||
+    requiresSeparateWorkerTurn(direct.prompt) ||
     isIsolated(last[0]!, true) ||
     (direct.sessionMode && mode && direct.sessionMode !== mode)
   ) {

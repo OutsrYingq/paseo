@@ -85,6 +85,7 @@ import { ompSkillPromptUserText, shouldDisplayOmpCustomMessage } from "./custom-
 import { getUserMessageText } from "./message-history.js";
 import { mapOmpSystemNoticeToNotification } from "./system-notice.js";
 import { materializeProviderImage } from "../provider-image-output.js";
+import { hasWorkerDocument } from "../../worker-text-input.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import { createOmpInstallation } from "./installation.js";
 import { listOmpImportableSessions, readOmpImportSessionConfig } from "./session-descriptor.js";
@@ -362,6 +363,16 @@ function parseAutoCompactMode(value: string | undefined): AutoCompactMode {
 
 function ompModelSupportsImageInput(model: OmpModel | null | undefined): boolean {
   return model?.input?.includes("image") === true;
+}
+
+function assertWorkerVision(prompt: AgentPromptInput, model: OmpModel | null | undefined): void {
+  if (
+    !ompModelSupportsImageInput(model) &&
+    Array.isArray(prompt) &&
+    prompt.some((block) => block.type === "image")
+  ) {
+    throw new Error("This Worker OMP model does not advertise image input");
+  }
 }
 
 async function renderTextOnlyImageHint(image: { data: string; mimeType: string }): Promise<string> {
@@ -992,6 +1003,7 @@ export class OmpAgentSession implements AgentSession {
       throw new Error("An OMP turn is already active");
     }
 
+    if (this.worker) assertWorkerVision(prompt, this.state.model);
     this.lastProviderActivityAt = Date.now();
     const turnId = randomUUID();
     this.live = true;
@@ -1027,6 +1039,7 @@ export class OmpAgentSession implements AgentSession {
         if (this.activeTurnId !== turnId) return;
         const ack = await this.runtimeSession.prompt({
           message: payload.text,
+          ...(this.worker && hasWorkerDocument(prompt) ? { literal: true } : {}),
           images: payload.images,
           streamingBehavior,
         });
@@ -1081,6 +1094,7 @@ export class OmpAgentSession implements AgentSession {
   ): Promise<SteerResult> {
     if (this.closed || this.activeTurnId !== options.expectedTurnId)
       return { status: "unavailable" };
+    if (this.worker) assertWorkerVision(prompt, this.state.model);
     const payload = await convertPromptInput(prompt, { model: this.state.model });
     if (this.closed || this.activeTurnId !== options.expectedTurnId)
       return { status: "unavailable" };
@@ -1088,7 +1102,9 @@ export class OmpAgentSession implements AgentSession {
     const submission = this.rememberClientMessage(options.clientMessageId ?? null, payload.text);
     this.lastProviderActivityAt = Date.now();
     try {
-      await this.runtimeSession.steer(payload.text, payload.images);
+      if (this.worker && hasWorkerDocument(prompt))
+        await this.runtimeSession.steer(payload.text, payload.images, true);
+      else await this.runtimeSession.steer(payload.text, payload.images);
     } catch (error) {
       this.forgetClientMessage(submission);
       if (isOmpSteerTransportFailure(error)) throw error;
