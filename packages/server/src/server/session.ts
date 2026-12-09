@@ -188,9 +188,14 @@ import { parsePluginClientId } from "./plugins/plugin-session-identity.js";
 import { buildAgentForkContextAttachment } from "./agent/activity-curator.js";
 import { buildAgentPrompt, resolveAgentPrompt } from "./agent/prompt-attachments.js";
 import {
-  validateWorkerCodexImage,
-  validateWorkerCodexImageCount,
-} from "./agent/providers/codex/inline-images.js";
+  checkWorkerTextUpload,
+  workerDocumentBlock,
+  workerDocumentText,
+} from "./agent/worker-text-input.js";
+import {
+  validateWorkerImage,
+  validateWorkerImageCount,
+} from "./agent/providers/worker-inline-images.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
   getAgentStreamEventTurnId,
@@ -553,6 +558,7 @@ const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>
 };
 
 const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
+  "file.upload.request": true,
   "browser.host.register.request": true,
   "browser.automation.execute.response": true,
   "agent.create.request": true,
@@ -4153,7 +4159,18 @@ export class Session {
       case "file_download_token_request":
         return this.workspaceFilesSession.handleFileDownloadTokenRequest(msg);
       case "file.upload.request":
-        this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery);
+        if (this.workerHost) {
+          try {
+            checkWorkerTextUpload(msg.fileName, msg.size);
+          } catch (err) {
+            this.emit({
+              type: "file.upload.response",
+              payload: { requestId: msg.requestId, file: null, error: getErrorMessage(err) },
+            });
+            return;
+          }
+        }
+        this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery, this.workerHost);
         return undefined;
       default:
         return undefined;
@@ -4297,9 +4314,14 @@ export class Session {
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
     if (
       this.logicalHost &&
-      (binaryFrame.kind !== "terminal" ||
-        !this.logicalHost.terminalAvailable ||
-        this.logicalHost.signal.aborted)
+      (this.logicalHost.signal.aborted ||
+        !(
+          (binaryFrame.kind === "terminal" && this.logicalHost.terminalAvailable) ||
+          (binaryFrame.kind === "file_transfer" &&
+            this.workerHost &&
+            workerAdmission.getStore()?.host === this.logicalHost &&
+            workerAdmission.getStore()?.hasPermission("workspace.write"))
+        ))
     )
       return;
     if (binaryFrame.kind === "host_route") {
@@ -5600,13 +5622,9 @@ export class Session {
         request.callerAgentId ||
         request.autoArchive ||
         request.env ||
-        request.images?.length ||
-        request.attachments?.length ||
         Object.keys(request.config.mcpServers ?? {}).length
       ) {
-        throw new Error(
-          "Worker agents do not support local worktree, attachment, MCP, or launch overrides",
-        );
+        throw new Error("Worker agents do not support local worktree, MCP, or launch overrides");
       }
     }
   }
@@ -5623,8 +5641,22 @@ export class Session {
         worktreeName ? ` with worktree ${worktreeName}` : ""
       }`,
     );
+    this.validatePublicAgentWorkspaceIntent(msg);
+    if (this.workerHost && (msg.attachments?.length || msg.images?.length)) {
+      this.validateWorkerImages(config.provider, msg.images);
+      if (msg.attachments?.length) {
+        const text = await workerDocumentText(
+          this.paseoHome,
+          msg.initialPrompt ?? "",
+          msg.attachments,
+        );
+        msg =
+          config.provider === AP_CONVERSATION_PROVIDER
+            ? { ...msg, initialPrompt: text, attachments: undefined }
+            : { ...msg, initialPrompt: undefined, attachments: [workerDocumentBlock(text)] };
+      }
+    }
     if (this.workerHost && config.provider === AP_CONVERSATION_PROVIDER) {
-      this.validatePublicAgentWorkspaceIntent(msg);
       return this.createApConversation(msg, onAgentReady);
     }
     return this.createNativeSessionAgent(msg, agentId, onAgentReady);
@@ -5650,7 +5682,6 @@ export class Session {
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
     try {
-      this.validatePublicAgentWorkspaceIntent(msg);
       const requestedCwd = this.workerHost ? config.cwd : resolve(config.cwd);
       const needsRequestedDirectory = Boolean(worktree) || (!msg.workspaceId && !msg.callerAgentId);
       if (needsRequestedDirectory && !(await this.filesystem.isDirectory(requestedCwd))) {
@@ -5690,40 +5721,41 @@ export class Session {
         );
       }
 
-      const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
-        {
-          agentManager: this.agentManager,
-          agentStorage: this.agentStorage,
-          logger: this.sessionLogger,
-          paseoHome: this.paseoHome,
-          worktreesRoot: this.worktreesRoot,
-          providerSnapshotManager: this.providerSnapshotManager,
-        },
-        {
-          kind: "session",
-          onAgentReady: async (agent) => {
-            createdAgentId = agent.id;
-            await onAgentReady?.(await this.buildAgentPayload(agent));
+      const { snapshot, liveSnapshot, initialPromptStarted, initialPromptError } =
+        await createAgentCommand(
+          {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            logger: this.sessionLogger,
+            paseoHome: this.paseoHome,
+            worktreesRoot: this.worktreesRoot,
+            providerSnapshotManager: this.providerSnapshotManager,
           },
-          agentId,
-          config: resolvedIntent.config,
-          workspaceId: resolvedIntent.intent.workspaceId,
-          background: resolvedIntent.background,
-          initialPrompt,
-          source: msg.callerAgentId
-            ? { kind: "agent-message", agentId: msg.callerAgentId }
-            : undefined,
-          clientMessageId,
-          outputSchema,
-          images,
-          attachments,
-          labels: resolvedIntent.intent.labels,
-          metadata: msg.metadata,
-          env,
-          provisionalTitle,
-          firstAgentContext,
-        },
-      );
+          {
+            kind: "session",
+            onAgentReady: async (agent) => {
+              createdAgentId = agent.id;
+              await onAgentReady?.(await this.buildAgentPayload(agent));
+            },
+            agentId,
+            config: resolvedIntent.config,
+            workspaceId: resolvedIntent.intent.workspaceId,
+            background: resolvedIntent.background,
+            initialPrompt,
+            source: msg.callerAgentId
+              ? { kind: "agent-message", agentId: msg.callerAgentId }
+              : undefined,
+            clientMessageId,
+            outputSchema,
+            images,
+            attachments,
+            labels: resolvedIntent.intent.labels,
+            metadata: msg.metadata,
+            env,
+            provisionalTitle,
+            firstAgentContext,
+          },
+        );
       createdAgentId = snapshot.id;
       // `snapshot` predates the initial prompt; subscribers keep the last state they receive.
       await this.agentUpdates.forwardLiveAgent(
@@ -5748,6 +5780,11 @@ export class Session {
         { agentId: snapshot.id, provider: snapshot.provider },
         "Created agent",
       );
+      if (this.workerHost && initialPromptError != null) {
+        throw new Error(
+          `Agent ${snapshot.id} was created, but its initial prompt failed: ${getErrorMessage(initialPromptError)}`,
+        );
+      }
       return { agent: await this.buildAgentPayload(liveSnapshot), initialPromptStarted };
     } catch (error) {
       await this.createAgentLifecycleDispatch.cleanupCreatedWorktreeAfterFailedAgentCreate({
@@ -10370,22 +10407,16 @@ export class Session {
     return requested ?? "queue";
   }
 
-  private async assertWorkerAgentMessage(
-    agentId: string,
-    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
-  ): Promise<void> {
-    if (msg.attachments?.length || msg.sourceAgentId || msg.sourceAgentServerId) {
-      throw new Error("Worker agents accept text prompts from the active Host only");
+  private validateWorkerImages(
+    provider: string | undefined,
+    images: CreateAgentRequestMessage["images"],
+  ): void {
+    if (!images?.length) return;
+    if (provider !== "codex" && provider !== "omp") {
+      throw new Error("This Worker provider accepts text input only");
     }
-    if (!msg.images?.length) return;
-    const provider =
-      this.agentManager.getAgent(agentId)?.config.provider ??
-      (await this.agentStorage.get(agentId))?.provider;
-    if (provider !== "codex") {
-      throw new Error("Worker agents accept text prompts from the active Host only");
-    }
-    validateWorkerCodexImageCount(msg.images.length);
-    for (const image of msg.images) validateWorkerCodexImage(image);
+    validateWorkerImageCount(images.length);
+    for (const image of images) validateWorkerImage(image);
   }
 
   private async readApConversationAgent(agentId: string): Promise<StoredAgentRecord | null> {
@@ -10399,7 +10430,6 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
     observedRunId: string | null | undefined,
   ): Promise<void> {
-    await this.assertWorkerAgentMessage(record.id, msg);
     if (!msg.messageId || !msg.text.trim() || msg.images?.length || msg.sessionMode) {
       throw new Error("AP conversations require an identified plain-text message");
     }
@@ -10487,11 +10517,27 @@ export class Session {
     try {
       const agentId = resolved.agentId;
       const apAgent = await this.readApConversationAgent(agentId);
+      if (this.workerHost) {
+        if (msg.sourceAgentId || msg.sourceAgentServerId)
+          throw new Error("Worker prompts must originate from the active Host");
+        if (msg.images?.length) {
+          const provider =
+            apAgent?.provider ??
+            this.agentManager.getAgent(agentId)?.config.provider ??
+            (await this.agentStorage.get(agentId))?.provider;
+          this.validateWorkerImages(provider, msg.images);
+        }
+        if (msg.attachments?.length) {
+          const text = await workerDocumentText(this.paseoHome, msg.text, msg.attachments);
+          msg = apAgent
+            ? { ...msg, text, attachments: undefined }
+            : { ...msg, text: "", attachments: [workerDocumentBlock(text)] };
+        }
+      }
       if (apAgent) {
         await this.sendApConversationMessage(apAgent, msg, observedRunId);
         return;
       }
-      if (this.workerHost) await this.assertWorkerAgentMessage(agentId, msg);
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,

@@ -233,9 +233,14 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     };
   }
 
-  async prompt({ message, images, streamingBehavior }: OmpPromptInput): Promise<OmpPromptAck> {
+  async prompt({
+    message,
+    literal,
+    images,
+    streamingBehavior,
+  }: OmpPromptInput): Promise<OmpPromptAck> {
     const { id: requestId, promise } = this.process.startRequest({
-      type: "prompt",
+      type: literal ? "ap_literal_prompt" : "prompt",
       message,
       ...(images?.length ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior: streamingBehavior } : {}),
@@ -367,8 +372,13 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   async steer(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
+    literal?: boolean,
   ): Promise<void> {
-    await this.request({ type: "steer", message, ...(images?.length ? { images } : {}) });
+    await this.request({
+      type: literal ? "ap_literal_steer" : "steer",
+      message,
+      ...(images?.length ? { images } : {}),
+    });
   }
 
   async handoff(customInstructions?: string): Promise<void> {

@@ -4630,6 +4630,10 @@ export class AgentManager {
             iterator: this.streamAgent(agent.id, prompt, options, promptStart),
           };
         }
+        if (Array.isArray(prompt) && prompt.some((block) => block.type === "image")) {
+          await agent.session.validateReplacementImage?.();
+          assertAdmission?.(agent);
+        }
         agent.pendingReplacement = true;
         agent.lifecycle = "running";
         this.touchUpdatedAt(agent);

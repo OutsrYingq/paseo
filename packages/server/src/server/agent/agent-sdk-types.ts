@@ -784,6 +784,8 @@ export interface ProviderUsageEnvironment {
 }
 
 export interface AgentSession {
+  /** Reject an unsupported replacement image before interrupting the current turn. */
+  validateReplacementImage?(): Promise<void> | void;
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;

@@ -61,6 +61,7 @@ export interface OmpStartSessionInput {
 
 export interface OmpPromptInput {
   message: string;
+  literal?: boolean;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
   streamingBehavior?: "steer" | "followUp";
 }
@@ -92,6 +93,7 @@ export interface OmpRuntimeSession {
   steer(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
+    literal?: boolean,
   ): Promise<void>;
   handoff(customInstructions?: string): Promise<void>;
   respondToExtensionUiRequest(id: string, response: OmpExtensionUiResponse): void;

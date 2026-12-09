@@ -451,19 +451,28 @@ export class WorkspaceFilesSession {
     if (!signal.aborted) this.host.emit({ type: "file_explorer_response", payload }, source);
   }
 
-  handleFileUploadRequest(request: FileUploadRequest, ownership: SessionDelivery): void {
+  handleFileUploadRequest(
+    request: FileUploadRequest,
+    ownership: SessionDelivery,
+    publishOnComplete = false,
+  ): void {
     let cancel: (() => Promise<void>) | undefined;
     const operation = ownership.operation(
       (message) =>
         message.type === "file.upload.response" && message.payload.requestId === request.requestId,
       () => cancel?.(),
     );
-    cancel = this.fileUploads.beginUpload(request, operation.source, (response) => {
-      if (response) operation.emit(response);
-      void operation
-        .release()
-        .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
-    });
+    cancel = this.fileUploads.beginUpload(
+      request,
+      operation.source,
+      (response) => {
+        if (response) operation.emit(response);
+        void operation
+          .release()
+          .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
+      },
+      publishOnComplete,
+    );
   }
 
   async handleFileTransferFrame(frame: FileTransferFrame, source: object): Promise<void> {

@@ -13,6 +13,8 @@ import { resolveOmpProviderOptions } from "./provider-config.js";
 import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import { OmpAgentClient } from "./agent.js";
+import { OmpCliRuntime } from "./cli-runtime.js";
+import { workerDocumentBlock } from "../../worker-text-input.js";
 import { FakeOmp } from "./test-utils/fake-omp.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { isolatePaseoHome } from "../../../../test-utils/isolated-paseo-home.js";
@@ -2555,6 +2557,57 @@ test.each([
     expect(native.state.hasPendingAsyncWork).toBe(hasPendingAsyncWork);
     expect(native.state.isSettled).toBe(isSettled);
     expect(await session.canStopRuntime!()).toBe(expected);
+  },
+);
+
+test.each([false, true])(
+  "Worker OMP rejects unsupported vision without consuming a turn, or forwards the actual blocks (vision=%s)",
+  async (vision) => {
+    const runtime = new FakeOmp();
+    runtime.queueSessionSetup((native) => {
+      native.state.model = {
+        provider: "test",
+        id: "model",
+        input: vision ? ["text", "image"] : ["text"],
+      };
+    });
+    const start = vi
+      .spyOn(OmpCliRuntime.prototype, "startSession")
+      .mockImplementation((input) => runtime.startSession(input));
+    onTestFinished(() => start.mockRestore());
+    const client = new OmpAgentClient({
+      logger: createTestLogger(),
+      launchWorker: () => {
+        throw new Error("unexpected second runtime");
+      },
+    });
+    const session = await client.createSession({ provider: "omp", cwd: "/workspace" });
+    onTestFinished(() => session.close());
+    const prompt = vi.spyOn(runtime.latestSession(), "prompt");
+    const doc = workerDocumentBlock("File: source.ts\n@another-file");
+    const image = { type: "image" as const, data: "YWJj", mimeType: "image/png" };
+    if (!vision) {
+      await expect(session.startTurn([doc, image])).rejects.toThrow(/image input/);
+      expect(prompt).not.toHaveBeenCalled();
+      await session.startTurn([doc]);
+      expect(prompt).toHaveBeenCalledWith(
+        expect.objectContaining({ literal: true, message: doc.text }),
+      );
+    } else {
+      const { turnId } = await session.startTurn([doc, image]);
+      expect(prompt).toHaveBeenCalledWith(
+        expect.objectContaining({ literal: true, message: doc.text, images: [image] }),
+      );
+      for (const message of [
+        "Unknown command: ap_literal_steer",
+        "OMP RPC request timed out phase=ap_literal_steer elapsedMs=60000",
+      ]) {
+        runtime.latestSession().steerError = new Error(message);
+        await expect(session.steerActiveTurn?.([doc], { expectedTurnId: turnId })).rejects.toThrow(
+          message,
+        );
+      }
+    }
   },
 );
 

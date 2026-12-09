@@ -1,4 +1,5 @@
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
+import { hasWorkerDocument, workerDocumentBlock } from "../worker-text-input.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type {
@@ -240,7 +241,9 @@ export function prepareAgentMessage(
         ? prompt
         : prompt
             .flatMap((block) =>
-              block.type === "text" && !("mimeType" in block) ? [block.text] : [],
+              block.type === "text" && (!("mimeType" in block) || "workerDocument" in block)
+                ? [block.text]
+                : [],
             )
             .join("\n");
     // Mark reserved syntax only when it arrived through the human send path. This provenance
@@ -269,7 +272,12 @@ export function envelopeMessage(
     prompt:
       typeof prompt === "string"
         ? marked
-        : [{ type: "text", text: marked }, ...prompt.filter((block) => block.type === "image")],
+        : [
+            hasWorkerDocument(prompt)
+              ? workerDocumentBlock(marked)
+              : { type: "text", text: marked },
+            ...prompt.filter((block) => block.type === "image"),
+          ],
   };
 }
 
