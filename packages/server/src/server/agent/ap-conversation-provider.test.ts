@@ -210,7 +210,8 @@ test.each(["cancelled", "unknown"])(
       { ...toolBase, seq: 2, id: "done", status: "completed" },
       { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Report failed" },
     ];
-    const terminal = { seq: 4, runId, type: "run", id: runId, status: runStatus };
+    const terminal = { seq: 4, runId, type: "run" as const, id: runId, status: runStatus,
+      ...(runStatus === "unknown" ? { text: "mcp_result_unknown" } : {}) };
     let drained = false;
     const api = new ApConversations(async (suffix) => {
       if (suffix === "/conversation/events?after=0")
@@ -253,7 +254,8 @@ test.each(["cancelled", "unknown"])(
         {
           type: "notification",
           level: runStatus === "unknown" ? "error" : "info",
-          message: `AP Run ${runId} · ${runStatus}`,
+          message: `AP Run ${runId} · ${runStatus}` + (runStatus === "unknown"
+            ? " · MCP tool outcome unknown. Check the remote result before sending another command." : ""),
         },
       ];
       drained = true;
@@ -284,7 +286,7 @@ test.each(["cancelled", "unknown"])(
           activeRunId: undefined,
           cursor: 4,
           snapshotCursor: 4,
-          events: tools,
+          events: runStatus === "unknown" ? [...tools, terminal] : tools,
           runs: [{ runId, status: terminal.status }],
         },
         owner.signal,
@@ -301,6 +303,148 @@ test.each(["cancelled", "unknown"])(
     }
   },
 );
+
+// Observed over mTLS from the Linux resident Worker MCP image probe.
+const disconnectedMcp = {
+  runId: "c661da8a-acfa-4ad0-a2ca-af53f83994f5",
+  revision: 1,
+  status: "unknown",
+  failure: "mcp_result_unknown",
+  events: [
+    {
+      seq: 1,
+      runId: "c661da8a-acfa-4ad0-a2ca-af53f83994f5",
+      type: "tool",
+      id: "mcp:c661da8a-acfa-4ad0-a2ca-af53f83994f5",
+      status: "running",
+      toolName: "disconnect",
+    },
+  ],
+};
+const rejectedMcp = {
+  runId: "0db811ad-b4d4-4044-91f3-2adc1c10be60",
+  revision: 1,
+  status: "failed",
+  failure: "mcp_call_failed",
+  events: [
+    {
+      seq: 1,
+      runId: "0db811ad-b4d4-4044-91f3-2adc1c10be60",
+      type: "tool",
+      id: "mcp:0db811ad-b4d4-4044-91f3-2adc1c10be60",
+      status: "running",
+      toolName: "reject",
+    },
+    {
+      seq: 2,
+      runId: "0db811ad-b4d4-4044-91f3-2adc1c10be60",
+      type: "tool",
+      id: "mcp:0db811ad-b4d4-4044-91f3-2adc1c10be60",
+      status: "failed",
+      toolName: "reject",
+      output: { failure: "mcp_call_failed" },
+    },
+  ],
+};
+
+test.each([
+  {
+    observation: disconnectedMcp,
+    tool: {
+      type: "notification",
+      level: "info",
+      message: `disconnect (mcp:${disconnectedMcp.runId}): result unknown`,
+    },
+    message: "MCP tool outcome unknown. Check the remote result before sending another command.",
+  },
+  {
+    observation: rejectedMcp,
+    tool: {
+      type: "tool_call",
+      callId: `mcp:${rejectedMcp.runId}`,
+      name: "reject",
+      status: "failed",
+      detail: { type: "unknown", input: null, output: { failure: "mcp_call_failed" } },
+      error: "Tool failed",
+    },
+    message: "mcp_call_failed",
+  },
+])("captured MCP $observation.status outcome agrees live and after reconnect", async ({
+  observation: { runId, revision, status, failure, events },
+  tool,
+  message,
+}) => {
+  const owner = new AbortController();
+  const logger = pino({ level: "silent" });
+  // CP appends a terminal Run event after persisting the observed Worker events.
+  const cursor = events.length + 1;
+  const terminal = { type: "run", id: runId, seq: cursor, runId, revision, status, text: failure };
+  const initial = {
+    conversationId: "conversation",
+    definitionId: "mcp",
+    activeRunId: runId,
+    cursor: 0,
+    snapshotCursor: 0,
+    runs: [],
+    events: [],
+  };
+  const recovered = {
+    ...initial,
+    activeRunId: undefined,
+    cursor,
+    snapshotCursor: cursor,
+    runs: [{ runId, revision, status }],
+    events: [...events, terminal],
+  };
+  let ended = false;
+  const api = new ApConversations(async (suffix) => {
+    if (suffix === "/conversation") return { status: 200, output: recovered };
+    if (suffix === "/conversation/events?after=0")
+      return { status: 200, output: { cursor: 1, events: events.slice(0, 1) } };
+    if (ended && suffix === "/conversation/events?after=1")
+      return { status: 200, output: { cursor, events: [...events.slice(1), terminal] } };
+    return { status: 200, output: { cursor: ended ? cursor : 1, events: [] } };
+  });
+  const live = new ApConversationSession(api, initial, owner.signal, logger, () => {});
+  const streamed: AgentStreamEvent[] = [];
+  live.subscribe((event) => streamed.push(event));
+  const expected = [
+    tool,
+    {
+      type: "notification",
+      level: "error",
+      message: `AP Run ${runId} · ${status} · revision ${revision} · ${message}`,
+    },
+  ];
+  try {
+    await live.refresh(owner.signal);
+    ended = true;
+    await live.refresh(owner.signal);
+    const replacement = streamed.find((event) => event.type === "provider_history_replaced");
+    expect(
+      replacement?.rows.map((row) =>
+        serializeAgentStreamEvent({ type: "timeline", provider: "ap-custom", ...row }),
+      ),
+    ).toEqual(
+      expected.map((item) => ({ type: "timeline", provider: "ap-custom", turnId: runId, item })),
+    );
+
+    const reopened = new ApConversationSession(
+      api,
+      await api.snapshot("conversation", owner.signal),
+      owner.signal,
+      logger,
+      () => {},
+    );
+    try {
+      expect(await Array.fromAsync(readHistoryItems(reopened))).toEqual(expected);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await live.close();
+  }
+});
 
 async function* readHistoryItems(session: ApConversationSession) {
   let index = 0;

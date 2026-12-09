@@ -114,6 +114,7 @@ import {
 import {
   AP_CONVERSATION_PROVIDER,
   ApConversationError,
+  apRunCommand,
   isApConversationUnavailable,
 } from "./ap-conversations.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
@@ -6488,22 +6489,12 @@ export class Session {
     this.sessionLogger.info("Registered push token");
   }
 
-  private async listApConversationCommands(
-    record: ManagedAgent | StoredAgentRecord | null,
-    archived: boolean,
-  ) {
+  private async listApConversationCommands(definitionId: unknown) {
     const directory = this.logicalHost?.getWorkerRuntime()?.conversationDirectory;
-    if (
-      !directory ||
-      record?.provider !== AP_CONVERSATION_PROVIDER ||
-      record.internal ||
-      archived ||
-      !this.isProviderVisibleToClient(AP_CONVERSATION_PROVIDER)
-    ) {
-      return null;
+    if (!directory || !this.isProviderVisibleToClient(AP_CONVERSATION_PROVIDER)) {
+      throw new Error("AP conversation commands are unavailable on this host");
     }
-    const definitionId = record.config?.providerOptions?.definitionId;
-    if (typeof definitionId !== "string") {
+    if (typeof definitionId !== "string" || !definitionId) {
       throw new Error("AP conversation definition is missing");
     }
     return directory.listCommands(definitionId, this.delivery.requestSignal);
@@ -6531,17 +6522,23 @@ export class Session {
   ): Promise<void> {
     const { agentId, requestId, draftConfig } = msg;
     this.sessionLogger.debug(
-      { agentId, draftConfig },
+      { agentId, provider: draftConfig?.provider },
       `Handling list commands request for agent ${agentId}`,
     );
 
     try {
       const existing = this.agentManager.getAgent(agentId);
       const stored = existing ? null : await this.agentStorage.get(agentId);
-      const apCommands = await this.listApConversationCommands(
-        existing ?? stored,
-        Boolean(stored?.archivedAt),
-      );
+      const record = existing ?? stored;
+      let apCommands;
+      if (record?.provider === AP_CONVERSATION_PROVIDER) {
+        apCommands = record.internal || stored?.archivedAt
+          ? []
+          : await this.listApConversationCommands(record.config?.providerOptions?.definitionId);
+      } else if (!record && draftConfig?.provider === AP_CONVERSATION_PROVIDER) {
+        const commands = await this.listApConversationCommands(draftConfig.providerOptions?.definitionId);
+        apCommands = commands.filter((command) => command.name !== "compact");
+      }
       if (apCommands) {
         this.emit({
           type: "list_commands_response",
@@ -6597,7 +6594,7 @@ export class Session {
         },
       });
     } catch (error) {
-      this.sessionLogger.error({ err: error, agentId, draftConfig }, "Failed to list commands");
+      this.sessionLogger.error({ err: error, agentId }, "Failed to list commands");
       this.emit({
         type: "list_commands_response",
         payload: {
@@ -10442,7 +10439,7 @@ export class Session {
 
   private assertApActiveSendBehavior(behavior: AgentMessageBehavior | undefined): void {
     if (behavior === "queue" || behavior === "interrupt") {
-      throw new Error(`AP conversations do not support ${behavior} during an active Run`);
+      throw new Error(`AP conversations do not support ${behavior} during an active Run; wait for it to finish and send a new turn`);
     }
   }
 
@@ -10489,8 +10486,8 @@ export class Session {
       await api.startRun(conversationId, { messageId, input: text }, signal);
     } else {
       this.assertApActiveSendBehavior(message?.activeTurnBehavior);
-      if (/^(?:\/compact$|\/tool:save_report(?:\s|$)|\/skill:\S+)/.test(text.trim())) {
-        throw new Error("AP conversation commands require an idle conversation");
+      if (apRunCommand(text)) {
+        throw new Error("AP conversation commands require an idle conversation; wait for the active Run to finish and send the command as a new turn");
       }
       await api.steer(conversationId, runId, { messageId, input: text }, signal);
     }
