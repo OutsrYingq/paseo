@@ -2833,6 +2833,8 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
   let snapshotAttempts = 0;
   let cursor = 0;
   let observedRunId: string | undefined = activeRunId;
+  let legacyDefinitions = false;
+  const commandDefinitionRequests: string[] = [];
   const liveObservation = Promise.withResolvers<AbortSignal>();
   const writes: string[] = [];
   const host = new LogicalHost(
@@ -2853,30 +2855,49 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       conversations: async (suffix, signal, payload) => {
         if (payload) {
           writes.push(suffix);
+          if (suffix === "/c/command-turns" && !activeRunId && "input" in payload) {
+            return payload.input === "/tool:double 2"
+              ? { status: 202, output: { conversationId: "c", runId: "r4" } }
+              : { status: 400, output: { code: "run_command_not_selected" } };
+          }
           if (suffix === "/c/runs" && !activeRunId) {
             return { status: 202, output: { conversationId: "c", runId: "r3" } };
           }
           return { status: 409, output: {} };
         }
-        if (suffix === "/definitions") {
+        if (suffix.startsWith("/definitions?definitionId=")) {
+          const query = new URLSearchParams(suffix.slice("/definitions?".length));
+          expect([...query.keys()]).toEqual(["definitionId"]);
+          const requestedDefinition = query.get("definitionId");
+          if (!requestedDefinition) throw new Error("Missing scoped definition");
+          commandDefinitionRequests.push(requestedDefinition);
           return {
             status: 200,
             output: {
               definitions: [
+                {
+                  definitionId: "other",
+                  model: "test",
+                  commands: [{ name: "tool:save_report", kind: "command" }],
+                },
                 {
                   definitionId: "profile",
                   model: "test",
                   commands: [
                     { name: "compact", kind: "command" },
                     { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+                    { name: "tool:save_report", kind: "command" },
+                    {
+                      name: "tool:double",
+                      kind: "command",
+                      description: "Double a number",
+                      argumentHint: "<instructions>",
+                    },
                   ],
                 },
-                {
-                  definitionId: "other",
-                  model: "test",
-                  commands: [{ name: "tool:save_report", kind: "command" }],
-                },
-              ],
+              ].filter(
+                (definition) => legacyDefinitions || definition.definitionId === requestedDefinition,
+              ),
             },
           };
         }
@@ -2934,11 +2955,15 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
   const request = (message: SessionInboundMessage, socket = source) =>
     workerAdmission.run(authority, () => session.handleMessage(message, socket));
   try {
-    for (const [definitionId, names] of [
-      ["profile", ["skill:daily"]],
-      ["other", ["tool:save_report"]],
-      ["missing", []],
+    for (const [legacy, definitionId, names] of [
+      [false, "profile", ["skill:daily", "tool:save_report", "tool:double"]],
+      [false, "other", ["tool:save_report"]],
+      [false, "missing&definitionId=other", []],
+      [true, "profile", ["skill:daily", "tool:save_report", "tool:double"]],
+      [true, "other", ["tool:save_report"]],
+      [true, "missing", []],
     ] as const) {
+      legacyDefinitions = legacy;
       await request({
         type: "list_commands_request",
         agentId: "draft",
@@ -2962,20 +2987,34 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       conversationId: "c",
       definitionId: "profile",
     });
-    await request({
-      type: "list_commands_request", agentId, requestId: "commands",
-      draftConfig: { provider: "ap-custom", cwd: "/workspace", providerOptions: { definitionId: "other" } },
-    }, other);
-    expect(messages.at(-1)).toMatchObject({
-      type: "list_commands_response",
-      payload: {
-        commands: [
-          { name: "compact", kind: "command", description: "", argumentHint: "" },
-          { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
-        ],
-        error: null,
-      },
-    });
+    for (const legacy of [false, true]) {
+      legacyDefinitions = legacy;
+      await request({
+        type: "list_commands_request", agentId, requestId: "commands",
+        draftConfig: { provider: "ap-custom", cwd: "/workspace", providerOptions: { definitionId: "other" } },
+      }, other);
+      expect(messages.at(-1)).toMatchObject({
+        type: "list_commands_response",
+        payload: {
+          commands: [
+            { name: "compact", kind: "command", description: "", argumentHint: "" },
+            { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+            { name: "tool:save_report", kind: "command", description: "", argumentHint: "" },
+            {
+              name: "tool:double",
+              kind: "command",
+              description: "Double a number",
+              argumentHint: "<instructions>",
+            },
+          ],
+          error: null,
+        },
+      });
+    }
+    expect(commandDefinitionRequests).toEqual([
+      "profile", "other", "missing&definitionId=other", "profile", "other", "missing",
+      "profile", "profile",
+    ]);
     expect(snapshotAttempts).toBe(0);
     await request({
       type: "agent.timeline.set_subscription.request",
@@ -2996,14 +3035,19 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     const fetch = () =>
       request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch" });
     await fetch();
-    const send = (id: string, behavior: "steer" | "interrupt" | "queue", socket = source) =>
+    const send = (
+      id: string,
+      behavior: "steer" | "interrupt" | "queue",
+      socket = source,
+      text = "Discuss /mcp:source:lookup as ordinary text",
+    ) =>
       request(
         {
           type: "send_agent_message_request",
           agentId,
           requestId: id,
           messageId: id,
-          text: "Discuss /mcp:source:lookup as ordinary text",
+          text,
           activeTurnBehavior: behavior,
         },
         socket,
@@ -3028,6 +3072,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       ["/skill:daily today", "idle conversation"],
       ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
       ["/tool:save_report hello", "idle conversation"],
+      ["/tool:double 2", "idle conversation"],
       ["/mcp", "Invalid AP command"],
       ["/mcp lookup", "Invalid AP command"],
       ["/mcp\u2028{}", "Invalid AP command"],
@@ -3083,6 +3128,14 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     await send("idle", "steer");
     expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
     expect(writes.at(-1)).toBe("/c/runs");
+    const beforeCommands = writes.length;
+    await send("selected-tool", "steer", source, "/tool:double 2");
+    expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+    await send("unselected-tool", "steer", source, "/tool:unselected today");
+    expect(messages.at(-1)).toMatchObject({
+      payload: { accepted: false, error: expect.stringContaining("not selected") },
+    });
+    expect(writes.slice(beforeCommands)).toEqual(["/c/command-turns", "/c/command-turns"]);
   } finally {
     await session.cleanup();
     await host.close();

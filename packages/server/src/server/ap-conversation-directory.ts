@@ -61,7 +61,10 @@ export class ApConversationDirectory {
   }
 
   async listCommands(definitionId: string, signal: AbortSignal): Promise<AgentSlashCommand[]> {
-    const definitions = await this.api.definitions(AbortSignal.any([this.host.signal, signal]));
+    const definitions = await this.api.definitions(
+      AbortSignal.any([this.host.signal, signal]),
+      definitionId,
+    );
     const commands = definitions.find(
       (definition) => definition.definitionId === definitionId,
     )?.commands;

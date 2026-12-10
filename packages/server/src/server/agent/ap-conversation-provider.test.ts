@@ -15,7 +15,7 @@ test("AP composer effort follows the scoped definition on drafts and reopened co
   const owner = new AbortController();
   const provider = new ApConversationProvider(
     new ApConversations(async (suffix) => {
-      if (suffix === "/definitions") {
+      if (suffix === "/definitions?includeCommands=false") {
         return {
           status: 200,
           output: {
