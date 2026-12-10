@@ -7,9 +7,90 @@ import pino from "pino";
 import { expect, test } from "vitest";
 import { ApConversations, type ApConversationEvent } from "../ap-conversations.js";
 import { serializeAgentStreamEvent } from "../messages.js";
-import { ApConversationSession } from "./ap-conversation-provider.js";
+import { ApConversationProvider, ApConversationSession } from "./ap-conversation-provider.js";
 import type { AgentStreamEvent } from "./agent-sdk-types.js";
 import { AdmissionError } from "../paseo-admission.js";
+
+test("AP composer effort follows the scoped definition on drafts and reopened conversations", async () => {
+  const owner = new AbortController();
+  const provider = new ApConversationProvider(
+    new ApConversations(async (suffix) => {
+      if (suffix === "/definitions") {
+        return {
+          status: 200,
+          output: {
+            definitions: [
+              { definitionId: "quick", model: "same-model", thinkingLevel: "low" },
+              { definitionId: "deep", model: "same-model", thinkingLevel: "high" },
+              { definitionId: "unset", model: "same-model" },
+            ],
+          },
+        };
+      }
+      expect(suffix).toBe("/conversation");
+      return {
+        status: 200,
+        output: {
+          conversationId: "conversation",
+          definitionId: "deep",
+          cursor: 1,
+          snapshotCursor: 1,
+          events: [
+            {
+              type: "assistant",
+              id: "answer",
+              runId: "run",
+              seq: 1,
+              usage: { thinkingLevel: "low" },
+            },
+          ],
+          runs: [],
+        },
+      };
+    }),
+    owner.signal,
+    pino({ level: "silent" }),
+  );
+  const draft = (definitionId: string) =>
+    provider.listControls({
+      provider: "ap-custom",
+      cwd: "/workspace",
+      model: "same-model",
+      thinkingOptionId: "client-override",
+      providerOptions: { definitionId, apThinkingLevel: "client-override" },
+    });
+  await expect(draft("quick")).resolves.toMatchObject({
+    controls: [{ label: "low", choices: [] }],
+    options: { definitionId: "quick" },
+  });
+  await expect(draft("deep")).resolves.toMatchObject({
+    controls: [{ label: "high", choices: [] }],
+  });
+  await expect(draft("unset")).resolves.toMatchObject({ controls: [] });
+  await expect(provider.fetchCatalog({ scope: "global", force: false })).resolves.toEqual({
+    models: [{ provider: "ap-custom", id: "same-model", label: "same-model" }],
+    modes: [],
+  });
+
+  const session = await provider.resumeSession(
+    { provider: "ap-custom", sessionId: "conversation" },
+    { provider: "ap-custom", cwd: "/workspace", providerOptions: { definitionId: "quick" } },
+  );
+  try {
+    expect(session.controls).toMatchObject([{ label: "high", choices: [] }]);
+    expect(await session.getRuntimeInfo()).toMatchObject({
+      model: "same-model",
+      thinkingOptionId: "low",
+    });
+    await expect(session.setModel!("client-override")).rejects.toThrow("AP definitions own");
+    await expect(session.setThinkingOption!("client-override")).rejects.toThrow(
+      "AP definitions own",
+    );
+  } finally {
+    await session.close();
+    owner.abort();
+  }
+});
 
 const pendingReport: ApConversationEvent = {
   type: "permission",
@@ -210,8 +291,14 @@ test.each(["cancelled", "unknown"])(
       { ...toolBase, seq: 2, id: "done", status: "completed" },
       { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Report failed" },
     ];
-    const terminal = { seq: 4, runId, type: "run" as const, id: runId, status: runStatus,
-      ...(runStatus === "unknown" ? { text: "mcp_result_unknown" } : {}) };
+    const terminal = {
+      seq: 4,
+      runId,
+      type: "run" as const,
+      id: runId,
+      status: runStatus,
+      ...(runStatus === "unknown" ? { text: "mcp_result_unknown" } : {}),
+    };
     let drained = false;
     const api = new ApConversations(async (suffix) => {
       if (suffix === "/conversation/events?after=0")
@@ -254,8 +341,11 @@ test.each(["cancelled", "unknown"])(
         {
           type: "notification",
           level: runStatus === "unknown" ? "error" : "info",
-          message: `AP Run ${runId} · ${runStatus}` + (runStatus === "unknown"
-            ? " · MCP tool outcome unknown. Check the remote result before sending another command." : ""),
+          message:
+            `AP Run ${runId} · ${runStatus}` +
+            (runStatus === "unknown"
+              ? " · MCP tool outcome unknown. Check the remote result before sending another command."
+              : ""),
         },
       ];
       drained = true;
@@ -369,82 +459,89 @@ test.each([
     },
     message: "mcp_call_failed",
   },
-])("captured MCP $observation.status outcome agrees live and after reconnect", async ({
-  observation: { runId, revision, status, failure, events },
-  tool,
-  message,
-}) => {
-  const owner = new AbortController();
-  const logger = pino({ level: "silent" });
-  // CP appends a terminal Run event after persisting the observed Worker events.
-  const cursor = events.length + 1;
-  const terminal = { type: "run", id: runId, seq: cursor, runId, revision, status, text: failure };
-  const initial = {
-    conversationId: "conversation",
-    definitionId: "mcp",
-    activeRunId: runId,
-    cursor: 0,
-    snapshotCursor: 0,
-    runs: [],
-    events: [],
-  };
-  const recovered = {
-    ...initial,
-    activeRunId: undefined,
-    cursor,
-    snapshotCursor: cursor,
-    runs: [{ runId, revision, status }],
-    events: [...events, terminal],
-  };
-  let ended = false;
-  const api = new ApConversations(async (suffix) => {
-    if (suffix === "/conversation") return { status: 200, output: recovered };
-    if (suffix === "/conversation/events?after=0")
-      return { status: 200, output: { cursor: 1, events: events.slice(0, 1) } };
-    if (ended && suffix === "/conversation/events?after=1")
-      return { status: 200, output: { cursor, events: [...events.slice(1), terminal] } };
-    return { status: 200, output: { cursor: ended ? cursor : 1, events: [] } };
-  });
-  const live = new ApConversationSession(api, initial, owner.signal, logger, () => {});
-  const streamed: AgentStreamEvent[] = [];
-  live.subscribe((event) => streamed.push(event));
-  const expected = [
-    tool,
-    {
-      type: "notification",
-      level: "error",
-      message: `AP Run ${runId} · ${status} · revision ${revision} · ${message}`,
-    },
-  ];
-  try {
-    await live.refresh(owner.signal);
-    ended = true;
-    await live.refresh(owner.signal);
-    const replacement = streamed.find((event) => event.type === "provider_history_replaced");
-    expect(
-      replacement?.rows.map((row) =>
-        serializeAgentStreamEvent({ type: "timeline", provider: "ap-custom", ...row }),
-      ),
-    ).toEqual(
-      expected.map((item) => ({ type: "timeline", provider: "ap-custom", turnId: runId, item })),
-    );
-
-    const reopened = new ApConversationSession(
-      api,
-      await api.snapshot("conversation", owner.signal),
-      owner.signal,
-      logger,
-      () => {},
-    );
+])(
+  "captured MCP $observation.status outcome agrees live and after reconnect",
+  async ({ observation: { runId, revision, status, failure, events }, tool, message }) => {
+    const owner = new AbortController();
+    const logger = pino({ level: "silent" });
+    // CP appends a terminal Run event after persisting the observed Worker events.
+    const cursor = events.length + 1;
+    const terminal = {
+      type: "run",
+      id: runId,
+      seq: cursor,
+      runId,
+      revision,
+      status,
+      text: failure,
+    };
+    const initial = {
+      conversationId: "conversation",
+      definitionId: "mcp",
+      activeRunId: runId,
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    };
+    const recovered = {
+      ...initial,
+      activeRunId: undefined,
+      cursor,
+      snapshotCursor: cursor,
+      runs: [{ runId, revision, status }],
+      events: [...events, terminal],
+    };
+    let ended = false;
+    const api = new ApConversations(async (suffix) => {
+      if (suffix === "/conversation") return { status: 200, output: recovered };
+      if (suffix === "/conversation/events?after=0")
+        return { status: 200, output: { cursor: 1, events: events.slice(0, 1) } };
+      if (ended && suffix === "/conversation/events?after=1")
+        return { status: 200, output: { cursor, events: [...events.slice(1), terminal] } };
+      return { status: 200, output: { cursor: ended ? cursor : 1, events: [] } };
+    });
+    const live = new ApConversationSession(api, initial, owner.signal, logger, () => {});
+    const streamed: AgentStreamEvent[] = [];
+    live.subscribe((event) => streamed.push(event));
+    const expected = [
+      tool,
+      {
+        type: "notification",
+        level: "error",
+        message: `AP Run ${runId} · ${status} · revision ${revision} · ${message}`,
+      },
+    ];
     try {
-      expect(await Array.fromAsync(readHistoryItems(reopened))).toEqual(expected);
+      await live.refresh(owner.signal);
+      ended = true;
+      await live.refresh(owner.signal);
+      const replacement = streamed.find((event) => event.type === "provider_history_replaced");
+      expect(
+        replacement?.rows.map((row) =>
+          serializeAgentStreamEvent({ type: "timeline", provider: "ap-custom", ...row }),
+        ),
+      ).toEqual(
+        expected.map((item) => ({ type: "timeline", provider: "ap-custom", turnId: runId, item })),
+      );
+
+      const reopened = new ApConversationSession(
+        api,
+        await api.snapshot("conversation", owner.signal),
+        owner.signal,
+        logger,
+        () => {},
+      );
+      try {
+        expect(await Array.fromAsync(readHistoryItems(reopened))).toEqual(expected);
+      } finally {
+        await reopened.close();
+      }
     } finally {
-      await reopened.close();
+      await live.close();
     }
-  } finally {
-    await live.close();
-  }
-});
+  },
+);
 
 async function* readHistoryItems(session: ApConversationSession) {
   let index = 0;
@@ -523,6 +620,7 @@ test("AP usage-only updates do not create empty bubbles or advertise reasoning t
   try {
     expect(session.capabilities.supportsReasoningStream).toBe(false);
     expect(await session.getRuntimeInfo()).toMatchObject({ thinkingOptionId: "high" });
+    expect(session.controls).toEqual([]);
     expect(await session.streamHistory().next()).toMatchObject({ done: true });
     expect(events).toContainEqual({
       type: "session_metrics_updated",

@@ -11,8 +11,10 @@ import {
 } from "../ap-conversations.js";
 import type {
   AgentClient,
+  AgentOptionControl,
   AgentPermissionRequest,
   AgentPermissionResponse,
+  AgentSessionConfig,
   AgentStreamEvent,
   AgentTimelineItem,
   AgentUsage,
@@ -30,6 +32,20 @@ const capabilities = {
   supportsReasoningStream: false,
   supportsToolInvocations: true,
 };
+
+function definitionControls(thinkingLevel: string | undefined): AgentOptionControl[] {
+  if (!thinkingLevel) return [];
+  // The stock composer renders the label when no choices are offered.
+  return [
+    {
+      type: "select",
+      key: "apThinkingLevel",
+      label: thinkingLevel,
+      tooltip: "Thinking effort is configured in AgentPlatform",
+      choices: [],
+    },
+  ];
+}
 
 export class ApConversationProvider implements AgentClient {
   readonly provider = provider;
@@ -77,6 +93,14 @@ export class ApConversationProvider implements AgentClient {
     return { models, modes: [] };
   }
 
+  async listControls(config: AgentSessionConfig) {
+    const definitionId = config.providerOptions?.definitionId;
+    if (typeof definitionId !== "string" || !definitionId) return { controls: [], options: {} };
+    const definitions = await this.api.definitions(this.signal);
+    const definition = definitions.find((entry) => entry.definitionId === definitionId);
+    return { controls: definitionControls(definition?.thinkingLevel), options: { definitionId } };
+  }
+
   async createSession(): Promise<AgentSession> {
     throw new Error("Start an AP conversation with a definition, workspace, and initial message");
   }
@@ -86,10 +110,23 @@ export class ApConversationProvider implements AgentClient {
   ): Promise<AgentSession> {
     const signal = options?.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal;
     const snapshot = await this.api.snapshot(handle.sessionId, signal);
-    signal.throwIfAborted();
-    const session = new ApConversationSession(this.api, snapshot, this.signal, this.logger, () => {
-      if (this.sessions.get(handle.sessionId) === session) this.sessions.delete(handle.sessionId);
+    const definitions = await this.api.definitions(signal).catch((error: unknown) => {
+      signal.throwIfAborted();
+      this.logger.warn({ err: error }, "AP definition metadata is unavailable");
+      return [];
     });
+    const definition = definitions.find((entry) => entry.definitionId === snapshot.definitionId);
+    signal.throwIfAborted();
+    const session = new ApConversationSession(
+      this.api,
+      snapshot,
+      this.signal,
+      this.logger,
+      () => {
+        if (this.sessions.get(handle.sessionId) === session) this.sessions.delete(handle.sessionId);
+      },
+      definition,
+    );
     this.sessions.set(handle.sessionId, session);
     return session;
   }
@@ -237,6 +274,7 @@ export class ApConversationSession implements AgentSession {
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
   private refreshInFlight?: Promise<void>;
+  readonly controls: AgentOptionControl[];
 
   constructor(
     private readonly api: ApConversations,
@@ -244,9 +282,11 @@ export class ApConversationSession implements AgentSession {
     hostSignal: AbortSignal,
     private readonly logger: Logger,
     private readonly onClose: () => void,
+    private readonly definition?: { model: string; thinkingLevel?: string },
   ) {
     this.id = snapshot.conversationId;
     this.signal = AbortSignal.any([hostSignal, this.stop.signal]);
+    this.controls = definitionControls(definition?.thinkingLevel);
     this.load(snapshot);
   }
 
@@ -262,8 +302,13 @@ export class ApConversationSession implements AgentSession {
     for (const event of snapshot.events) this.apply(event);
     for (const run of snapshot.runs) {
       const recorded = this.rows.get(JSON.stringify([run.runId, "run", run.runId]));
-      this.apply({ type: "run", id: run.runId, seq: 0,
-        ...(recorded?.status === run.status ? { text: recorded.text } : {}), ...run });
+      this.apply({
+        type: "run",
+        id: run.runId,
+        seq: 0,
+        ...(recorded?.status === run.status ? { text: recorded.text } : {}),
+        ...run,
+      });
     }
     this.cursor = snapshot.snapshotCursor;
     this.active = snapshot.activeRunId;
@@ -543,6 +588,7 @@ export class ApConversationSession implements AgentSession {
     return {
       provider,
       sessionId: this.id,
+      model: this.definition?.model,
       thinkingOptionId: this.thinkingLevel,
       extra: latest
         ? { runId: latest[0], revision: latest[1].revision, runStatus: latest[1].status }
@@ -556,6 +602,12 @@ export class ApConversationSession implements AgentSession {
     return null;
   }
   async setMode() {
+    throw new Error("AP definitions own agent configuration");
+  }
+  async setModel() {
+    throw new Error("AP definitions own agent configuration");
+  }
+  async setThinkingOption() {
     throw new Error("AP definitions own agent configuration");
   }
   private permissionRequest(event: ApConversationEvent): AgentPermissionRequest {
