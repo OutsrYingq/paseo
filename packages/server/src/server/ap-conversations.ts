@@ -71,13 +71,17 @@ function segment(value: string): string {
 }
 
 // Match the AP Run protocol at the start of the original, untrimmed input.
-export function apRunCommand(input: string): "compact" | "skill" | "tool" | "mcp" | undefined {
+export function apRunCommand(
+  input: string,
+): "compact" | "skill" | "tool" | "custom-tool" | "mcp" | undefined {
   if (!/^\/(?:compact|skill|tool|mcp)(?=$|:|\s)/u.test(input)) return;
   if (input === "/compact") return "compact";
   const head = /^\S+/.exec(input)![0];
   const args = input.slice(head.length).trimStart();
   if (/^\/skill:[a-z][a-z0-9-]{0,62}$/.test(head)) return "skill";
-  if (head === "/tool:save_report" && args) return "tool";
+  if (/^\/tool:[a-z][a-z0-9_]{0,63}$/.test(head) && args) {
+    return head === "/tool:save_report" ? "tool" : "custom-tool";
+  }
   if (/^\/mcp:mcp-[0-9a-f]{24}:[A-Za-z0-9_.-]{1,128}$/.test(head)) {
     if (!args) return "mcp";
     if (args.startsWith("{")) {
@@ -90,6 +94,11 @@ export function apRunCommand(input: string): "compact" | "skill" | "tool" | "mcp
     }
   }
   throw new Error("Invalid AP command. Check the command name and its argument hint.");
+}
+
+function usesCommandTurns(input: string): boolean {
+  const command = apRunCommand(input);
+  return command === "mcp" || command === "custom-tool";
 }
 
 export class ApConversationError extends Error {
@@ -141,18 +150,26 @@ export class ApConversations {
       const result = await this.request(suffix, signal, payload);
       signal.throwIfAborted();
       if (result.status !== status) {
+        const output = result.output;
+        const code =
+          typeof output === "object" && output !== null && "code" in output
+            ? output.code
+            : undefined;
+        if (code === "run_command_not_selected") {
+          throw new ApConversationError(
+            result.status,
+            "This AP command is not selected for the profile.",
+          );
+        }
         if (
           suffix.endsWith("/command-turns") &&
-          (result.status === 404 ||
+          ((result.status === 404 && code === undefined) ||
             result.status === 405 ||
-            (typeof result.output === "object" &&
-              result.output !== null &&
-              "code" in result.output &&
-              result.output.code === "worker_run_commands_unavailable"))
+            code === "worker_run_commands_unavailable")
         ) {
           throw new ApConversationError(
             result.status,
-            "MCP command unavailable on this Host. Check the conversation and update its AP control plane and Worker.",
+            "AP command unavailable on this Host. Check the conversation and update its AP control plane and Worker.",
           );
         }
         throw new ApConversationError(result.status);
@@ -176,9 +193,17 @@ export class ApConversations {
     }
   }
 
-  async definitions(signal: AbortSignal) {
-    return (await this.read(z.object({ definitions: z.array(Definition) }), signal, "/definitions"))
-      .definitions;
+  async definitions(signal: AbortSignal, definitionId?: string) {
+    const query =
+      definitionId === undefined
+        ? "includeCommands=false"
+        : `definitionId=${encodeURIComponent(definitionId)}`;
+    const result = await this.read(
+      z.object({ definitions: z.array(Definition) }),
+      signal,
+      `/definitions?${query}`,
+    );
+    return result.definitions;
   }
 
   async list(signal: AbortSignal) {
@@ -190,7 +215,7 @@ export class ApConversations {
     payload: { definitionId: string; input: string; messageId: string; workspaceId: string },
     signal: AbortSignal,
   ) {
-    const path = apRunCommand(payload.input) === "mcp" ? "/command-turns" : "";
+    const path = usesCommandTurns(payload.input) ? "/command-turns" : "";
     return this.read(Admission, signal, path, 202, payload);
   }
 
@@ -202,7 +227,7 @@ export class ApConversations {
     const result = await this.read(
       Admission,
       signal,
-      `${segment(conversationId)}/${apRunCommand(payload.input) === "mcp" ? "command-turns" : "runs"}`,
+      `${segment(conversationId)}/${usesCommandTurns(payload.input) ? "command-turns" : "runs"}`,
       202,
       payload,
     );

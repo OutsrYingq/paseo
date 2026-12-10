@@ -832,7 +832,8 @@ test("AP directory evidence is socket-local and a sent frame can precede renderi
             : { status: 409, output: {} };
         }
         if (suffix === "") return { status: 200, output: { conversations: [conversation] } };
-        if (suffix === "/definitions") return { status: 200, output: { definitions: [] } };
+        if (suffix === "/definitions?includeCommands=false")
+          return { status: 200, output: { definitions: [] } };
         if (suffix === "/c") {
           return {
             status: 200,

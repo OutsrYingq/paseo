@@ -59,26 +59,58 @@ test("AP conversations are normal agents inside their background workspace", asy
   }
 });
 
-test.each([404, 405])("MCP turns fail closed against a legacy CP returning %i", async (status) => {
+test.each([
+  [404, undefined, "AP command unavailable"],
+  [405, undefined, "AP command unavailable"],
+  [503, { code: "worker_run_commands_unavailable" }, "AP command unavailable"],
+  [400, { code: "run_command_not_selected" }, "not selected"],
+  [404, { code: "not_found" }, "AP conversation or Run not found"],
+  [409, { code: "conflict" }, "conflicts with its current state"],
+] as const)("AP command turns fail closed when the transport rejects them (%i)", async (status, output, error) => {
   const writes: string[] = [];
   const api = new ApConversations(async (suffix) => {
     writes.push(suffix);
     return suffix === "" || suffix === "/c/runs"
       ? { status: 202, output: { conversationId: "c", runId: "r" } }
-      : { status, output: undefined };
+      : { status, output };
   });
   const signal = new AbortController().signal;
   const draft = { definitionId: "d", workspaceId: "w", input: "/mcp:mcp-111111111111111111111111:lookup {}", messageId: "m" };
-  for (const input of ["/mcp", "/mcp lookup", "/mcp\ufeff{}", "/mcp:", "/compact ", "/mcp:source:lookup", draft.input.replace("{}", "{bad}")]) {
+  for (const input of [
+    "/mcp", "/mcp lookup", "/mcp\ufeff{}", "/mcp:", "/compact ", "/mcp:source:lookup",
+    draft.input.replace("{}", "{bad}"),
+    "/tool", "/tool:", "/tool:lookup ", "/tool:Lookup now", "/tool:lookup-other now",
+    `/tool:${"a".repeat(65)} now`,
+  ]) {
     await expect(api.start({ ...draft, input }, signal)).rejects.toThrow("Invalid AP command");
     await expect(api.startRun("c", { ...draft, input }, signal)).rejects.toThrow("Invalid AP command");
   }
   expect(writes).toEqual([]);
-  await expect(api.start(draft, signal)).rejects.toThrow("MCP command unavailable");
-  await expect(api.startRun("c", draft, signal)).rejects.toThrow("MCP command unavailable");
-  expect(writes).toEqual(["/command-turns", "/c/command-turns"]);
-  const ordinary = { ...draft, input: "Discuss /mcp:source:lookup" };
-  await api.start(ordinary, signal);
-  await api.startRun("c", ordinary, signal);
-  expect(writes.slice(2)).toEqual(["", "/c/runs"]);
+  for (const input of [draft.input, `/tool:${"a".repeat(64)} now`]) {
+    const command = { ...draft, input };
+    await expect(api.start(command, signal)).rejects.toThrow(error);
+    await expect(api.startRun("c", command, signal)).rejects.toThrow(error);
+  }
+  expect(writes).toEqual(["/command-turns", "/c/command-turns", "/command-turns", "/c/command-turns"]);
+  for (const input of ["Discuss /tool:lookup now", "/tool:save_report legacy"]) {
+    const ordinary = { ...draft, input };
+    await api.start(ordinary, signal);
+    await api.startRun("c", ordinary, signal);
+  }
+  expect(writes.slice(4)).toEqual(["", "/c/runs", "", "/c/runs"]);
+});
+
+test.each(["double 2", "read README.md"])("AP routes first and continuation tool turns for %s", async (command) => {
+  const writes: Array<[string, object | undefined]> = [];
+  const admission = { conversationId: "c", runId: "r" };
+  const api = new ApConversations(async (suffix, _signal, payload) => {
+    writes.push([suffix, payload]);
+    return { status: 202, output: admission };
+  });
+  const signal = new AbortController().signal;
+  const message = { input: `/tool:${command}`, messageId: "m" };
+  const draft = { ...message, definitionId: "d", workspaceId: "w" };
+  await expect(api.start(draft, signal)).resolves.toEqual(admission);
+  await expect(api.startRun("c", message, signal)).resolves.toEqual(admission);
+  expect(writes).toEqual([["/command-turns", draft], ["/c/command-turns", message]]);
 });

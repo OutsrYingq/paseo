@@ -259,9 +259,13 @@ test("conversation capability can recover on the same Host and a lone discovery 
   let revisionPublished = false;
   let failures = 0;
   let definitionsStatus = 200;
-  let definitions = [{ definitionId: "profile", model: "test" }];
+  let definitions = [
+    { definitionId: "profile", model: "test" },
+    { definitionId: "other", model: "test" },
+  ];
   const cp = controlPlane(async (_target, suffix) => {
-    if (suffix === "/definitions") return { status: definitionsStatus, output: { definitions } };
+    if (suffix === "/definitions?includeCommands=false")
+      return { status: definitionsStatus, output: { definitions } };
     expect(suffix).toBe("");
     lists++;
     if (!revisionPublished) return { status: 200, output: { conversations: [] } };
@@ -296,7 +300,10 @@ test("conversation capability can recover on the same Host and a lone discovery 
     expect(registered()).toBe(true);
     const directory = host.getWorkerRuntime()!.conversationDirectory!;
     const profiles = await directory.profiles(signal);
-    expect(profiles).toMatchObject([{ id: "ap-custom:profile", model: "test" }]);
+    expect(profiles).toMatchObject([
+      { id: "ap-custom:profile", model: "test", options: { definitionId: "profile" } },
+      { id: "ap-custom:other", model: "test", options: { definitionId: "other" } },
+    ]);
     definitionsStatus = 503;
     expect(await directory.profiles(signal)).toEqual(profiles);
     definitionsStatus = 403;

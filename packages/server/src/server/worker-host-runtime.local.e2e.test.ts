@@ -241,7 +241,7 @@ test.runIf(candidateImage)(
           if (route.endsWith("/steer")) return { status: 200, output: { status: "accepted" } };
           return { status: 202, output: { ...conversation, runId: "r" } };
         }
-        if (route === "/definitions")
+        if (route === "/definitions?includeCommands=false")
           return {
             status: 200,
             output: { definitions: [{ definitionId: "profile", model: "fixture" }] },
