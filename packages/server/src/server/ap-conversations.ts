@@ -20,6 +20,7 @@ const Definition = z.object({
   definitionId: Id,
   model: Id,
   title: z.string().optional(),
+  thinkingLevel: Id.optional(),
   commands: z.array(Command).optional(),
 });
 const TokenCount = Cursor.optional();
@@ -140,11 +141,19 @@ export class ApConversations {
       const result = await this.request(suffix, signal, payload);
       signal.throwIfAborted();
       if (result.status !== status) {
-        if (suffix.endsWith("/command-turns") &&
-            (result.status === 404 || result.status === 405 ||
-             (typeof result.output === "object" && result.output !== null &&
-              "code" in result.output && result.output.code === "worker_run_commands_unavailable"))) {
-          throw new ApConversationError(result.status, "MCP command unavailable on this Host. Check the conversation and update its AP control plane and Worker.");
+        if (
+          suffix.endsWith("/command-turns") &&
+          (result.status === 404 ||
+            result.status === 405 ||
+            (typeof result.output === "object" &&
+              result.output !== null &&
+              "code" in result.output &&
+              result.output.code === "worker_run_commands_unavailable"))
+        ) {
+          throw new ApConversationError(
+            result.status,
+            "MCP command unavailable on this Host. Check the conversation and update its AP control plane and Worker.",
+          );
         }
         throw new ApConversationError(result.status);
       }
