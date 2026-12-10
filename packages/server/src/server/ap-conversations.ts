@@ -155,6 +155,12 @@ export class ApConversations {
           typeof output === "object" && output !== null && "code" in output
             ? output.code
             : undefined;
+        if (code === "worker_tool_policy_overrides_unavailable") {
+          throw new ApConversationError(
+            result.status,
+            "Update this Worker to use the tool policies configured for this profile.",
+          );
+        }
         if (code === "run_command_not_selected") {
           throw new ApConversationError(
             result.status,
