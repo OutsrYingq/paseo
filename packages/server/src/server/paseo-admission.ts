@@ -1,14 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { request, type RequestOptions } from "node:https";
 import { join } from "node:path";
-import { createSecureContext, type ConnectionOptions, type SecureContext } from "node:tls";
 import { DaemonPermissionSchema, type DaemonPermission } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import { parsePaseoAdmissionOrigin, type PaseoAdmissionConfig } from "./config-environment.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
+import { MtlsConnectionPool } from "./mtls-connection-pool.js";
 
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
@@ -103,24 +102,27 @@ export class AdmissionError extends Error {
 export class PaseoAdmissionClient {
   private constructor(
     private readonly origin: URL,
-    private readonly secureContext: SecureContext,
+    private readonly pool: MtlsConnectionPool,
     private readonly bridgeDirectory: string,
   ) {}
 
   static async create(config: PaseoAdmissionConfig): Promise<PaseoAdmissionClient> {
     const origin = parsePaseoAdmissionOrigin(config.origin);
+    const pool = new MtlsConnectionPool([
+      join(config.tlsDirectory, "ca.crt"),
+      join(config.tlsDirectory, "tls.crt"),
+      join(config.tlsDirectory, "tls.key"),
+    ]);
     try {
-      const [ca, cert, key] = await Promise.all(
-        ["ca.crt", "tls.crt", "tls.key"].map((name) => readFile(join(config.tlsDirectory, name))),
-      );
-      return new PaseoAdmissionClient(
-        origin,
-        createSecureContext({ ca, cert, key, minVersion: "TLSv1.3", maxVersion: "TLSv1.3" }),
-        config.bridgeDirectory,
-      );
+      await pool.get();
+      return new PaseoAdmissionClient(origin, pool, config.bridgeDirectory);
     } catch {
       throw new Error("Could not load Central admission TLS credentials");
     }
+  }
+
+  close(): void {
+    this.pool.close();
   }
 
   async admit(host: string, password: string, parent?: AbortSignal): Promise<PaseoAdmission> {
@@ -164,11 +166,10 @@ export class PaseoAdmissionClient {
   }
 
   async *watchWorkerStates(signal: AbortSignal): AsyncGenerator<PaseoWorkerSnapshot | null> {
+    const agent = await this.pool.get(signal);
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const options: RequestOptions & Pick<ConnectionOptions, "secureContext"> = {
-        agent: false,
-        secureContext: this.secureContext,
-        rejectUnauthorized: true,
+      const options: RequestOptions = {
+        agent,
         signal,
       };
       const req = request(
@@ -190,6 +191,8 @@ export class PaseoAdmissionClient {
       response.setEncoding("utf8");
       let pending = "";
       for await (const chunk of response as AsyncIterable<string>) {
+        // A state feed can remain open indefinitely. Recheck its credentials on traffic.
+        if ((await this.pool.get(signal)) !== agent) return;
         pending += chunk;
         let end: number;
         while ((end = pending.indexOf("\n")) !== -1) {
@@ -252,11 +255,9 @@ export class PaseoAdmissionClient {
     let status: number | undefined;
     let output: unknown;
     try {
-      const options: RequestOptions & Pick<ConnectionOptions, "secureContext"> = {
+      const options: RequestOptions = {
         method: body === undefined ? "GET" : "POST",
-        agent: false,
-        secureContext: this.secureContext,
-        rejectUnauthorized: true,
+        agent: await this.pool.get(signal),
         signal,
         headers: {
           ...headers,

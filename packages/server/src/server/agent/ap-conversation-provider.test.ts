@@ -4,12 +4,30 @@ import {
   SessionOutboundMessageSchema,
 } from "@getpaseo/protocol/messages";
 import pino from "pino";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { ApConversations, type ApConversationEvent } from "../ap-conversations.js";
 import { serializeAgentStreamEvent } from "../messages.js";
 import { ApConversationProvider, ApConversationSession } from "./ap-conversation-provider.js";
 import type { AgentStreamEvent } from "./agent-sdk-types.js";
 import { AdmissionError } from "../paseo-admission.js";
+
+vi.mock("node:timers/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:timers/promises")>()),
+  setTimeout(ms: number, _value: undefined, { signal }: { signal: AbortSignal }) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    return promise;
+  },
+}));
 
 test("AP composer effort follows the scoped definition on drafts and reopened conversations", async () => {
   const owner = new AbortController();
@@ -660,4 +678,45 @@ test("AP control calls distinguish provider errors from ambiguous no-response ou
   await expect(api.cancel("conversation", "run", "stop", signal)).rejects.toThrow(
     "operation outcome is unknown",
   );
+});
+
+test("idle AP follow polls less often and returns to the active cadence after an external turn", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const owner = new AbortController();
+  const calls: string[] = [];
+  const events: AgentStreamEvent[] = [];
+  let pendingRun = false;
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix) => {
+      calls.push(suffix);
+      if (pendingRun && suffix.endsWith("after=0")) {
+        return { status: 200, output: { cursor: 1, events: [
+          { type: "run", id: "run", runId: "run", seq: 1, status: "running" },
+        ] } };
+      }
+      return { status: 200, output: { cursor: pendingRun ? 1 : 0, events: [] } };
+    }),
+    { conversationId: "conversation", definitionId: "reports", cursor: 0, snapshotCursor: 0, runs: [], events: [] },
+    owner.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  session.subscribe((event) => events.push(event));
+  const follow = session.follow(owner.signal);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(calls).toHaveLength(1);
+    pendingRun = true;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events).toContainEqual({ type: "turn_started", provider: "ap-custom", turnId: "run" });
+    const afterCatchup = calls.length;
+    await vi.advanceTimersByTimeAsync(750);
+    expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1"]);
+  } finally {
+    owner.abort();
+    await follow;
+    await session.close();
+    vi.useRealTimers();
+  }
 });

@@ -274,6 +274,7 @@ export class ApConversationSession implements AgentSession {
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
   private refreshInFlight?: Promise<void>;
+  private idleSleep?: AbortController;
   readonly controls: AgentOptionControl[];
 
   constructor(
@@ -558,6 +559,7 @@ export class ApConversationSession implements AgentSession {
     this.refreshInFlight = refresh;
     try {
       await refresh;
+      if (this.active) this.idleSleep?.abort();
     } finally {
       this.refreshInFlight = undefined;
     }
@@ -578,8 +580,13 @@ export class ApConversationSession implements AgentSession {
           );
         unavailable = true;
       }
-      // Active conversations use the same CP/Kubernetes request cadence as idle ones.
-      await delay(750, undefined, { signal, ref: false }).catch(() => {});
+      const idle = this.active ? undefined : new AbortController();
+      this.idleSleep = idle;
+      await delay(idle ? 3_000 : 750, undefined, {
+        signal: idle ? AbortSignal.any([signal, idle.signal]) : signal,
+        ref: false,
+      }).catch(() => {});
+      this.idleSleep = undefined;
     }
   }
 

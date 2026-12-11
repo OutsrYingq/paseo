@@ -38,9 +38,12 @@ export interface PaseoAdmissionFixture {
   config: PaseoAdmissionConfig;
   workers: Map<string, Worker>;
   readonly admitCount: number;
+  readonly handshakeCount: number;
+  rotateAdmissionIdentity(): Promise<void>;
+  rotateBridgeIdentity(): Promise<void>;
   publishWorkerStates(): void;
   disconnectWorkerStateStreams(): void;
-  workerCertificate(dir: string, uid: string): Promise<void>;
+  workerCertificate(dir: string, uid: string, dns?: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -135,6 +138,8 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     rejectUnauthorized: true,
     minVersion: "TLSv1.3",
   });
+  let handshakeCount = 0;
+  server.on("secureConnection", () => handshakeCount++);
   const stateStreams = new Set<ServerResponse>();
   const workerStatesLine = () =>
     JSON.stringify({
@@ -255,9 +260,18 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     get admitCount() {
       return admitCount;
     },
-    async workerCertificate(dir: string, uid: string) {
+    get handshakeCount() {
+      return handshakeCount;
+    },
+    rotateAdmissionIdentity() {
+      return issue(tlsDirectory, "tls", `URI:${centralUri}`, "clientAuth", "crt");
+    },
+    rotateBridgeIdentity() {
+      return issue(bridgeDirectory, "client", `URI:${bridgeUri}/central`, "clientAuth");
+    },
+    async workerCertificate(dir: string, uid: string, dns = `${uid}.test`) {
       await mkdir(dir);
-      await issue(dir, "server", `DNS:${uid}.test,URI:${bridgeUri}/worker/${uid}`, "serverAuth");
+      await issue(dir, "server", `DNS:${dns},URI:${bridgeUri}/worker/${uid}`, "serverAuth");
       await copyFile(join(tlsDirectory, "ca.crt"), join(dir, "ca.pem"));
     },
     async close() {

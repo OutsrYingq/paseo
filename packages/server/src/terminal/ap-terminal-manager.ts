@@ -1,7 +1,7 @@
 import { request } from "node:https";
 import { posix } from "node:path";
 import type { WorkerBridgeTarget } from "../server/logical-host-config.js";
-import { loadWorkerBridgeTlsOptions } from "../server/worker-bridge-tls.js";
+import { workerBridgeAgent } from "../server/worker-bridge-tls.js";
 import {
   AP_CODEX_ACTIVITY,
   createApCodexActivity,
@@ -117,13 +117,16 @@ export function createApTerminalManager(input: {
   async function open(method: "GET" | "DELETE", start = false) {
     const deadline = AbortSignal.timeout(12_000);
     const requestSignal = method === "GET" ? AbortSignal.any([signal, deadline]) : deadline;
-    const tls = await loadWorkerBridgeTlsOptions(target, requestSignal);
+    // Retirement closes the generation pool before its final terminal cleanup request.
+    const agent = await workerBridgeAgent(
+      method === "DELETE" && signal.aborted ? { ...target } : target,
+      requestSignal,
+    );
     return new Promise<TerminalWorkerConnection | null>((resolve, reject) => {
       const req = request(url, {
-        ...tls,
         method,
         signal: requestSignal,
-        agent: false,
+        agent,
         headers: {
           "x-ap-worker-id": workerId,
           "x-ap-pod-uid": target.podUid,
