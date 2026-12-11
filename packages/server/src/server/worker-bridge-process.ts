@@ -1,10 +1,9 @@
 import { EventEmitter } from "node:events";
-import { Agent } from "node:https";
 import { Readable, Writable } from "node:stream";
 import { WebSocket, type RawData } from "ws";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import { workerAdmission, type WorkerAuthority } from "./paseo-admission.js";
-import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
+import { workerBridgeAgent } from "./worker-bridge-tls.js";
 
 const SUBPROTOCOL = "ap-worker-bridge.v2";
 const WINDOW = 32 * 1024;
@@ -171,10 +170,11 @@ export class WorkerBridgeProcess extends EventEmitter<{
     authority?: WorkerAuthority,
   ): Promise<void> {
     try {
-      const tls = await loadWorkerBridgeTlsOptions(target);
+      const agent = await workerBridgeAgent(target, authority?.signal);
       if (this.state === "terminal") return;
+      authority?.assertAllowed();
       const socket = new WebSocket(target.url, SUBPROTOCOL, {
-        agent: new Agent(tls),
+        agent,
         perMessageDeflate: false,
         handshakeTimeout: OPEN_TIMEOUT_MS,
         maxPayload: WINDOW + 1,

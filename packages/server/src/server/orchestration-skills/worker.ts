@@ -1,5 +1,5 @@
 import type { IncomingMessage } from "node:http";
-import { Agent, request } from "node:https";
+import { request } from "node:https";
 import {
   AgentSkillsConfirmationSchema,
   AgentSkillsStatusSchema,
@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { LogicalHost } from "../logical-hosts.js";
 import type { WorkerBridgeTarget } from "../logical-host-config.js";
 import { workerAdmission } from "../paseo-admission.js";
-import { loadWorkerBridgeTlsOptions } from "../worker-bridge-tls.js";
+import { workerBridgeAgent } from "../worker-bridge-tls.js";
 import type { OrchestrationSkills } from "./index.js";
 import {
   coerceSkillNames,
@@ -67,10 +67,10 @@ async function callWorkerSkills<T extends z.infer<typeof replySchema>>(
   const length = Buffer.byteLength(body);
   if (length > MAX_BODY_BYTES) throw new Error("Worker skills request exceeds its size limit");
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]);
-  let agent: Agent | undefined;
+  let response: IncomingMessage | undefined;
   try {
-    agent = new Agent(await loadWorkerBridgeTlsOptions(target, requestSignal));
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    const agent = await workerBridgeAgent(target, requestSignal);
+    response = await new Promise<IncomingMessage>((resolve, reject) => {
       request(
         url,
         {
@@ -104,7 +104,7 @@ async function callWorkerSkills<T extends z.infer<typeof replySchema>>(
   } catch (error) {
     throw error instanceof WorkerSkillsError ? error : unavailable();
   } finally {
-    agent?.destroy();
+    if (response && !response.readableEnded) response.destroy();
   }
 }
 

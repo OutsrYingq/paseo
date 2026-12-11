@@ -32,6 +32,7 @@ import {
 import { applyRecordPatch } from "./record-patch.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { bindWorkerBridgeTarget } from "./worker-bridge-tls.js";
 import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
 import { WorkerWorkspaceGit } from "./workspace-worker-git.js";
@@ -209,10 +210,11 @@ export class LogicalHost {
       setMaxListeners(0, this.signal);
       this.terminalAvailable = worker.terminalUrl !== undefined;
       this.skillsAvailable = worker.workerSkillsVersion === "1";
+      const target = bindWorkerBridgeTarget(worker.target, this.signal);
       this.terminals = createApTerminalManager({
         url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
         workerId: identity.scope,
-        target: worker.target,
+        target,
         signal: this.signal,
         codexActivitySelection: async () => {
           await this.codexActivityOperation;
@@ -221,7 +223,7 @@ export class LogicalHost {
       });
       this.workerRuntime = createWorkerHostRuntime(
         this,
-        worker.target,
+        target,
         worker.providers,
         this.logger,
         worker.conversations,
@@ -495,7 +497,7 @@ export class CentralWorkerHosts {
     private readonly client: Pick<
       PaseoAdmissionClient,
       "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates" | "requestAgentConversations"
-    >,
+    > & Partial<Pick<PaseoAdmissionClient, "close">>,
     private readonly home: string,
     private readonly logger: Logger,
     private readonly modelUsage?: ModelUsageRegistry,
@@ -812,6 +814,7 @@ export class CentralWorkerHosts {
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    this.client.close?.();
     await Promise.allSettled(
       [...this.active.values()].map((generation) =>
         this.retire(generation.host.identity.scope, generation),

@@ -1,7 +1,7 @@
 import { request } from "node:https";
 import type { IncomingMessage } from "node:http";
 import type { WorkerBridgeTarget } from "../server/logical-host-config.js";
-import { loadWorkerBridgeTlsOptions } from "../server/worker-bridge-tls.js";
+import { workerBridgeAgent } from "../server/worker-bridge-tls.js";
 import type { TerminalWorkerConnection } from "./terminal-worker-client.js";
 import type { DaemonTerminalManager } from "./worker-terminal-manager.js";
 
@@ -71,15 +71,14 @@ export function createApCodexActivity({
     const timer = setTimeout(() => opening.abort(), 8_000);
     const requestSignal = AbortSignal.any([abort, opening.signal]);
     try {
-      const tls = await loadWorkerBridgeTlsOptions(target, requestSignal);
+      const agent = await workerBridgeAgent(target, requestSignal);
       return await new Promise<IncomingMessage>((resolve, reject) => {
         const req = request(
           endpoint,
           {
-            ...tls,
             method,
             signal: requestSignal,
-            agent: false,
+            agent,
             headers: {
               "x-ap-worker-id": workerId,
               "x-ap-pod-uid": target.podUid,

@@ -1,5 +1,5 @@
 import type { IncomingMessage } from "node:http";
-import { Agent, request } from "node:https";
+import { request } from "node:https";
 import { posix } from "node:path";
 import { z } from "zod";
 import {
@@ -8,7 +8,7 @@ import {
   type FileExplorerFileBytes,
 } from "./file-explorer/service.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
-import { loadWorkerBridgeTlsOptions } from "./worker-bridge-tls.js";
+import { workerBridgeAgent } from "./worker-bridge-tls.js";
 
 const TIMEOUT_MS = 10_000;
 const MAX_FILE_BYTES = 1_048_576;
@@ -83,6 +83,7 @@ export function workerWorkspaceDirectoryExists(
     "/v1/workspace/directory",
     { method: "HEAD", cwd, signal },
     (response) => {
+      response.resume();
       if (response.statusCode === 404) return false;
       checkStatus(response, 204);
       return true;
@@ -298,13 +299,11 @@ async function requestWorkerWorkspace<T>(
   }
 
   const signal = AbortSignal.any([location.signal, AbortSignal.timeout(TIMEOUT_MS)]);
-  let agent: Agent | undefined;
+  let response: IncomingMessage | undefined;
   try {
-    const tls = await loadWorkerBridgeTlsOptions(target, signal);
-    signal.throwIfAborted();
-    agent = new Agent(tls);
+    const agent = await workerBridgeAgent(target, signal);
     // https.request does not follow redirects.
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    response = await new Promise<IncomingMessage>((resolve, reject) => {
       request(
         url,
         {
@@ -334,6 +333,6 @@ async function requestWorkerWorkspace<T>(
       throw cause;
     throw new WorkerWorkspaceReadError(503, undefined, { cause });
   } finally {
-    agent?.destroy();
+    if (location.method !== "HEAD" && response && !response.readableEnded) response.destroy();
   }
 }
