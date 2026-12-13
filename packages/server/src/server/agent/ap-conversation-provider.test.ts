@@ -1110,3 +1110,102 @@ test("AP follow backs off exponentially on consecutive 503 errors and resets on 
     vi.useRealTimers();
   }
 });
+
+test("last follower leaving during an in-flight non-empty page stops further pagination while explicit refresh still drains all pages", async () => {
+  const host = new AbortController();
+  const followerA = new AbortController();
+  const followerB = new AbortController();
+  const requestedAfter: string[] = [];
+  const firstStarted = Promise.withResolvers<void>();
+  const releaseFirstPage = Promise.withResolvers<void>();
+
+  const session = new ApConversationSession(
+    new ApConversations(async (path) => {
+      const after = new URL(path, "https://ap.invalid").searchParams.get("after") ?? "";
+      requestedAfter.push(after);
+      if (after === "0") {
+        firstStarted.resolve();
+        await releaseFirstPage.promise;
+        return {
+          status: 200,
+          output: {
+            cursor: 1,
+            events: [{ type: "assistant", id: "m1", runId: "run", seq: 1, text: "page-1" }],
+          },
+        };
+      }
+      if (after === "1") {
+        return {
+          status: 200,
+          output: {
+            cursor: 2,
+            events: [{ type: "assistant", id: "m2", runId: "run", seq: 2, text: "page-2" }],
+          },
+        };
+      }
+      if (after === "2") {
+        return {
+          status: 200,
+          output: {
+            cursor: 3,
+            events: [{ type: "assistant", id: "m3", runId: "run", seq: 3, text: "page-3" }],
+          },
+        };
+      }
+      return { status: 200, output: { cursor: 3, events: [] } };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  const delivered: string[] = [];
+  session.subscribe((event) => {
+    if (event.type === "timeline" && event.item.type === "assistant_message") {
+      delivered.push(event.item.text);
+    }
+  });
+  try {
+    const followA = session.follow(followerA.signal);
+    await firstStarted.promise;
+    expect(requestedAfter).toEqual(["0"]);
+
+    // Last follower leaves while page 1 is still in-flight.
+    followerA.abort();
+    await followA;
+
+    // Release page 1 (non-empty): session applies page 1, advances cursor to 1,
+    // and must NOT issue a follow-up request for after=1 while nobody is waiting.
+    releaseFirstPage.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(requestedAfter).toEqual(["0"]);
+    expect(delivered).toEqual(["page-1"]);
+
+    // Standalone explicit refresh() with 0 followers must still drain all remaining pages.
+    await session.refresh();
+    expect(requestedAfter).toEqual(["0", "1", "2", "3"]);
+    expect(delivered).toEqual(["page-1", "page-2", "page-3"]);
+
+    // Re-subscribing resumes cleanly from cursor 3 with no missed or duplicate messages.
+    const followB = session.follow(followerB.signal);
+    await new Promise((r) => setTimeout(r, 20));
+    followerB.abort();
+    await followB;
+    expect(requestedAfter.slice(4)).toEqual(["3"]);
+    expect(delivered).toEqual(["page-1", "page-2", "page-3"]);
+  } finally {
+    releaseFirstPage.resolve();
+    followerA.abort();
+    followerB.abort();
+    host.abort();
+    await session.close();
+  }
+});

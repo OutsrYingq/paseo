@@ -93,18 +93,6 @@ export function workerWorkspaceDirectoryExists(
 
 export type WorkerDirectoryCreateResult = "created" | "parent_missing" | "already_exists";
 
-async function drainResponse(response: IncomingMessage): Promise<void> {
-  try {
-    let size = 0;
-    for await (const chunk of response as AsyncIterable<Buffer>) {
-      size += chunk.length;
-      if (size > 64 * 1024) return;
-    }
-  } catch {
-    // Unfinished responses are destroyed in requestWorkerWorkspace's finally block.
-  }
-}
-
 export function createWorkerWorkspaceDirectory(
   target: WorkerBridgeTarget,
   cwd: string,
@@ -115,20 +103,15 @@ export function createWorkerWorkspaceDirectory(
     target,
     "/v1/workspace/directory",
     { method: "POST", cwd, name, signal },
-    async (response) => {
-      if (response.statusCode === 404) {
-        await drainResponse(response);
-        return "parent_missing";
-      }
+    (response) => {
+      response.resume();
+      if (response.statusCode === 404) return "parent_missing";
       if (
         response.statusCode === 409 &&
         response.headers["x-ap-directory-error"] === "already_exists"
-      ) {
-        await drainResponse(response);
+      )
         return "already_exists";
-      }
       checkStatus(response, 201);
-      await drainResponse(response);
       return "created";
     },
   );
@@ -143,11 +126,9 @@ export function probeWorkerWorkspaceWorktrees(
     target,
     "/v1/workspace/git",
     { method: "POST", cwd: "/workspace", signal, body },
-    async (response) => {
-      const supported =
-        response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1";
-      await drainResponse(response);
-      return supported;
+    (response) => {
+      response.resume();
+      return response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1";
     },
   );
 }

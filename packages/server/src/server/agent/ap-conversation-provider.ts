@@ -32,11 +32,21 @@ function errorBackoffMs(consecutiveFailures: number): number {
   return Math.min(ACTIVE_POLL_MS * 2 ** Math.min(consecutiveFailures - 1, 4), MAX_BACKOFF_MS);
 }
 
-function awaitWithSignal(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+function awaitWithSignal(
+  promise: Promise<void>,
+  signal?: AbortSignal,
+  onAbortEarly?: () => void,
+): Promise<void> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    onAbortEarly?.();
+    return Promise.reject(signal.reason);
+  }
   return new Promise<void>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => {
+      onAbortEarly?.();
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     void (async () => {
       try {
@@ -307,6 +317,7 @@ export class ApConversationSession implements AgentSession {
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
   private refreshInFlight?: Promise<void>;
+  private refreshWaiters = 0;
   private followerCount = 0;
   private followController?: AbortController;
   private followLoop?: Promise<void>;
@@ -596,9 +607,19 @@ export class ApConversationSession implements AgentSession {
   async refresh(owner?: AbortSignal) {
     owner?.throwIfAborted();
     this.signal.throwIfAborted();
+    this.refreshWaiters++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.refreshWaiters--;
+    };
     if (!this.refreshInFlight) {
       const refresh = (async () => {
-        while (await this.update(this.signal)) this.signal.throwIfAborted();
+        do {
+          if (!(await this.update(this.signal))) break;
+          this.signal.throwIfAborted();
+        } while (this.refreshWaiters > 0);
         if (this.active) this.wakeIdleSleep();
       })().finally(() => {
         if (this.refreshInFlight === refresh) this.refreshInFlight = undefined;
@@ -606,7 +627,11 @@ export class ApConversationSession implements AgentSession {
       void refresh.catch(() => {});
       this.refreshInFlight = refresh;
     }
-    return awaitWithSignal(this.refreshInFlight, owner);
+    try {
+      return await awaitWithSignal(this.refreshInFlight, owner, release);
+    } finally {
+      release();
+    }
   }
 
   private ensureFollowLoop() {

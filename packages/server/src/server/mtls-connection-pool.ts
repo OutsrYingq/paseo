@@ -12,22 +12,11 @@ function destroyIdleSockets(agent: Agent): void {
   }
 }
 
-function activeSocketsOf(agent: Agent): Socket[] {
-  const active: Socket[] = [];
-  for (const sockets of Object.values(agent.sockets)) {
-    if (sockets) active.push(...sockets);
-  }
-  return active;
-}
-
 function hasPendingWork(agent: Agent): boolean {
-  for (const sockets of Object.values(agent.sockets)) {
-    if (sockets && sockets.length > 0) return true;
-  }
-  for (const requests of Object.values(agent.requests)) {
-    if (requests && requests.length > 0) return true;
-  }
-  return false;
+  return (
+    Object.values(agent.sockets).some((sockets) => Boolean(sockets?.length)) ||
+    Object.values(agent.requests).some((requests) => Boolean(requests?.length))
+  );
 }
 
 export class MtlsConnectionPool {
@@ -113,7 +102,7 @@ export class MtlsConnectionPool {
     }
     if (this.draining.has(agent)) return;
 
-    const trackedSockets = new Set<Socket>();
+    const tracked = new Set<Socket>();
     let finished = false;
 
     const finish = () => {
@@ -122,10 +111,8 @@ export class MtlsConnectionPool {
       this.draining.delete(agent);
       clearTimeout(timer);
       agent.off("free", onFree);
-      for (const socket of trackedSockets) {
-        socket.off("close", onSocketClose);
-      }
-      trackedSockets.clear();
+      for (const socket of tracked) socket.off("close", checkDone);
+      tracked.clear();
       agent.destroy();
     };
 
@@ -135,18 +122,17 @@ export class MtlsConnectionPool {
       if (!hasPendingWork(agent)) finish();
     };
 
-    const onSocketClose = () => {
-      checkDone();
-    };
-
     const onFree = (socket: Socket) => {
       socket.destroy();
       queueMicrotask(checkDone);
     };
 
-    for (const socket of activeSocketsOf(agent)) {
-      trackedSockets.add(socket);
-      socket.once("close", onSocketClose);
+    for (const sockets of Object.values(agent.sockets)) {
+      if (!sockets) continue;
+      for (const socket of sockets) {
+        tracked.add(socket);
+        socket.once("close", checkDone);
+      }
     }
     agent.on("free", onFree);
     const timer = setTimeout(finish, DRAIN_GRACE_MS);
