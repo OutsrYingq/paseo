@@ -45,7 +45,7 @@ test("AP composer effort follows the scoped definition on drafts and reopened co
           },
         };
       }
-      expect(suffix).toBe("/conversation");
+      expect(suffix).toBe("/conversation?delta=1");
       return {
         status: 200,
         output: {
@@ -138,7 +138,7 @@ test.each(["snapshot", "live"] as const)(
         status: 200,
         output: {
           cursor: 1,
-          events: suffix === "/conversation/events?after=0" ? [pendingReport] : [],
+          events: suffix === "/conversation/events?after=0&delta=1" ? [pendingReport] : [],
         },
       })),
       {
@@ -219,12 +219,12 @@ test.each([
     events: [pendingReport, ...events],
   };
   const api = new ApConversations(async (suffix) => {
-    if (suffix === "/conversation") return { status: 200, output: snapshot };
-    if (suffix === "/conversation/events?after=1") {
+    if (suffix === "/conversation?delta=1") return { status: 200, output: snapshot };
+    if (suffix === "/conversation/events?after=1&delta=1") {
       if (arrival === "snapshot") return { status: 409, output: {} };
       return { status: 200, output: { cursor, events } };
     }
-    expect(suffix).toBe(`/conversation/events?after=${cursor}`);
+    expect(suffix).toBe(`/conversation/events?after=${cursor}&delta=1`);
     return { status: 200, output: { cursor, events: [] } };
   });
   const logger = pino({ level: "silent" });
@@ -319,14 +319,14 @@ test.each(["cancelled", "unknown"])(
     };
     let drained = false;
     const api = new ApConversations(async (suffix) => {
-      if (suffix === "/conversation/events?after=0")
+      if (suffix === "/conversation/events?after=0&delta=1")
         return { status: 200, output: { cursor: 3, events: tools } };
-      if (suffix === "/conversation/events?after=3")
+      if (suffix === "/conversation/events?after=3&delta=1")
         return {
           status: 200,
           output: drained ? { cursor: 4, events: [terminal] } : { cursor: 3, events: [] },
         };
-      expect(suffix).toBe("/conversation/events?after=4");
+      expect(suffix).toBe("/conversation/events?after=4&delta=1");
       return { status: 200, output: { cursor: 4, events: [] } };
     });
     const session = new ApConversationSession(api, initial, owner.signal, logger, () => {});
@@ -512,10 +512,10 @@ test.each([
     };
     let ended = false;
     const api = new ApConversations(async (suffix) => {
-      if (suffix === "/conversation") return { status: 200, output: recovered };
-      if (suffix === "/conversation/events?after=0")
+      if (suffix === "/conversation?delta=1") return { status: 200, output: recovered };
+      if (suffix === "/conversation/events?after=0&delta=1")
         return { status: 200, output: { cursor: 1, events: events.slice(0, 1) } };
-      if (ended && suffix === "/conversation/events?after=1")
+      if (ended && suffix === "/conversation/events?after=1&delta=1")
         return { status: 200, output: { cursor, events: [...events.slice(1), terminal] } };
       return { status: 200, output: { cursor: ended ? cursor : 1, events: [] } };
     });
@@ -599,7 +599,7 @@ test("AP usage-only updates do not create empty bubbles or advertise reasoning t
       output: {
         cursor: 4,
         events:
-          suffix === "/conversation/events?after=1"
+          suffix === "/conversation/events?after=1&delta=1"
             ? [
                 { ...assistant, seq: 2, text: "Hello" },
                 { ...assistant, seq: 3, text: "Hello world" },
@@ -689,7 +689,7 @@ test("idle AP follow polls less often and returns to the active cadence after an
   const session = new ApConversationSession(
     new ApConversations(async (suffix) => {
       calls.push(suffix);
-      if (pendingRun && suffix.endsWith("after=0")) {
+      if (pendingRun && suffix === "/conversation/events?after=0&delta=1") {
         return {
           status: 200,
           output: {
@@ -723,7 +723,7 @@ test("idle AP follow polls less often and returns to the active cadence after an
     expect(events).toContainEqual({ type: "turn_started", provider: "ap-custom", turnId: "run" });
     const afterCatchup = calls.length;
     await vi.advanceTimersByTimeAsync(750);
-    expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1"]);
+    expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1&delta=1"]);
   } finally {
     owner.abort();
     await follow;
@@ -799,7 +799,7 @@ test("follower A disconnecting mid-refresh does not abort follower B's shared re
       calls++;
       signals.push(signal);
       if (calls === 1) return firstPage.promise;
-      expect(suffix).toBe("/conversation/events?after=1");
+      expect(suffix).toBe("/conversation/events?after=1&delta=1");
       return { status: 200, output: { cursor: 1, events: [] } };
     }),
     {
@@ -848,7 +848,7 @@ test("follower A disconnecting mid-refresh does not abort follower B's shared re
     const followSession = new ApConversationSession(
       new ApConversations(async (suffix, signal) => {
         signals.push(signal);
-        if (suffix === "/conversation/events?after=0") return secondPage.promise;
+        if (suffix === "/conversation/events?after=0&delta=1") return secondPage.promise;
         return { status: 200, output: { cursor: 1, events: [] } };
       }),
       {
@@ -969,7 +969,7 @@ test("resumeSession replacing an existing session stops the old observer and pro
       if (suffix === "/definitions?includeCommands=false") {
         return { status: 200, output: { definitions: [] } };
       }
-      if (suffix === "/conversation") {
+      if (suffix === "/conversation?delta=1") {
         return {
           status: 200,
           output: {
@@ -984,7 +984,7 @@ test("resumeSession replacing an existing session stops the old observer and pro
         };
       }
       eventPolls++;
-      if (deliverDelta && suffix === "/conversation/events?after=0") {
+      if (deliverDelta && suffix === "/conversation/events?after=0&delta=1") {
         return {
           status: 200,
           output: {
@@ -1209,6 +1209,200 @@ test("last follower leaving during an in-flight non-empty page stops further pag
     followerA.abort();
     followerB.abort();
     host.abort();
+    await session.close();
+  }
+});
+
+test("AP snapshot and event requests negotiate delta=1 and reject malformed textDelta payloads", async () => {
+  const signal = new AbortController().signal;
+  const seen: string[] = [];
+  const api = new ApConversations(async (suffix) => {
+    seen.push(suffix);
+    if (suffix === "/conversation?delta=1") {
+      return {
+        status: 200,
+        output: {
+          conversationId: "conversation",
+          definitionId: "reports",
+          cursor: 1,
+          snapshotCursor: 2,
+          runs: [],
+          events: [{ type: "assistant", id: "answer", runId: "run", seq: 1, text: "Hello" }],
+        },
+      };
+    }
+    if (suffix === "/conversation/events?after=1&through=2&delta=1") {
+      return {
+        status: 200,
+        output: {
+          cursor: 2,
+          events: [{ type: "assistant", id: "answer", runId: "run", seq: 2, textDelta: " world" }],
+        },
+      };
+    }
+    return {
+      status: 200,
+      output: {
+        cursor: 3,
+        events: [{ type: "assistant", id: "answer", runId: "run", seq: 3, textDelta: "!" }],
+      },
+    };
+  });
+
+  const snapshot = await api.snapshot("conversation", signal);
+  const page = await api.events("conversation", 2, signal);
+  expect(seen).toEqual([
+    "/conversation?delta=1",
+    "/conversation/events?after=1&through=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+  ]);
+  expect(
+    snapshot.events.map((event) => ({ text: event.text, textDelta: event.textDelta })),
+  ).toEqual([
+    { text: "Hello", textDelta: undefined },
+    { text: undefined, textDelta: " world" },
+  ]);
+  expect(page.events[0]?.textDelta).toBe("!");
+
+  const invalidEvents = [
+    { type: "assistant", id: "answer", runId: "run", seq: 1, text: "Hello", textDelta: " world" },
+    { type: "user", id: "u1", runId: "run", seq: 1, textDelta: "nope" },
+    { type: "run", id: "run", runId: "run", seq: 1, status: "running", textDelta: "nope" },
+    { type: "tool", id: "t1", runId: "run", seq: 1, status: "running", textDelta: "nope" },
+    { type: "permission", id: "p1", runId: "run", seq: 1, status: "pending", textDelta: "nope" },
+  ];
+  for (const invalid of invalidEvents) {
+    const rejecting = new ApConversations(async () => ({
+      status: 200,
+      output: { cursor: 1, events: [invalid] },
+    }));
+    await expect(rejecting.events("conversation", 0, signal)).rejects.toThrow();
+  }
+});
+
+test("AP assistant textDelta streams incrementally, finalizes usage without replacement, and recovers via snapshot", async () => {
+  const owner = new AbortController();
+  const logger = pino({ level: "silent" });
+  const assistant = { type: "assistant", id: "answer", runId: "run" } as const;
+  let triggerConflict = false;
+  const fullSnapshot = {
+    conversationId: "conversation",
+    definitionId: "reports",
+    activeRunId: "run",
+    cursor: 5,
+    snapshotCursor: 5,
+    runs: [],
+    events: [
+      { ...assistant, seq: 1, textDelta: "", usage: { thinkingLevel: "medium" } },
+      { ...assistant, seq: 2, text: "Hello" },
+      { ...assistant, seq: 3, textDelta: " world" },
+      { ...assistant, seq: 4, textDelta: "!" },
+      {
+        ...assistant,
+        seq: 5,
+        textDelta: "",
+        usage: {
+          inputTokens: 20,
+          outputTokens: 6,
+          cacheReadTokens: 4,
+          cacheWriteTokens: 2,
+          contextWindowUsedTokens: 26,
+          contextWindowMaxTokens: 200_000,
+          thinkingLevel: "high",
+        },
+      },
+    ],
+  };
+
+  const api = new ApConversations(async (suffix) => {
+    if (suffix === "/conversation?delta=1") {
+      return { status: 200, output: fullSnapshot };
+    }
+    if (suffix === "/conversation/events?after=0&delta=1") {
+      return { status: 200, output: { cursor: 5, events: fullSnapshot.events } };
+    }
+    if (suffix === "/conversation/events?after=5&delta=1") {
+      if (triggerConflict) {
+        triggerConflict = false;
+        return { status: 409, output: {} };
+      }
+      return { status: 200, output: { cursor: 5, events: [] } };
+    }
+    throw new Error(`Unexpected suffix: ${suffix}`);
+  });
+
+  const session = new ApConversationSession(
+    api,
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    owner.signal,
+    logger,
+    () => {},
+  );
+  const streamed: AgentStreamEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  try {
+    await session.refresh(owner.signal);
+    expect(streamed.some((event) => event.type === "provider_history_replaced")).toBe(false);
+    expect(streamed.flatMap((event) => (event.type === "timeline" ? [event.item] : []))).toEqual([
+      { type: "assistant_message", messageId: "answer", text: "Hello" },
+      { type: "assistant_message", messageId: "answer", text: " world" },
+      { type: "assistant_message", messageId: "answer", text: "!" },
+    ]);
+    expect(await Array.fromAsync(readHistoryItems(session))).toEqual([
+      { type: "assistant_message", messageId: "answer", text: "Hello world!" },
+    ]);
+    expect(await session.getRuntimeInfo()).toMatchObject({ thinkingOptionId: "high" });
+    expect(streamed).toContainEqual({
+      type: "usage_updated",
+      provider: "ap-custom",
+      usage: {
+        inputTokens: 20,
+        outputTokens: 6,
+        cachedInputTokens: 4,
+        contextWindowUsedTokens: 26,
+        contextWindowMaxTokens: 200_000,
+      },
+    });
+
+    // Verify 409 re-snapshot recovery reconstructs full concatenated text from text + textDelta chunks.
+    triggerConflict = true;
+    await session.refresh(owner.signal);
+    const replacement = streamed.find((event) => event.type === "provider_history_replaced");
+    expect(replacement?.rows).toEqual([
+      {
+        turnId: "run",
+        item: { type: "assistant_message", messageId: "answer", text: "Hello world!" },
+      },
+    ]);
+    expect(await Array.fromAsync(readHistoryItems(session))).toEqual([
+      { type: "assistant_message", messageId: "answer", text: "Hello world!" },
+    ]);
+
+    // Verify loading a snapshot containing text + textDelta chunks directly.
+    const reopened = new ApConversationSession(
+      api,
+      await api.snapshot("conversation", owner.signal),
+      owner.signal,
+      logger,
+      () => {},
+    );
+    try {
+      expect(await Array.fromAsync(readHistoryItems(reopened))).toEqual([
+        { type: "assistant_message", messageId: "answer", text: "Hello world!" },
+      ]);
+      expect(await reopened.getRuntimeInfo()).toMatchObject({ thinkingOptionId: "high" });
+    } finally {
+      await reopened.close();
+    }
+  } finally {
     await session.close();
   }
 });

@@ -39,17 +39,25 @@ const Run = z.object({
   status: Id,
   revision: z.union([Id, z.number().int()]).optional(),
 });
-const Event = Run.omit({ status: true }).extend({
-  seq: Cursor.positive(),
-  type: z.enum(["user", "assistant", "run", "tool", "permission"]),
-  id: Id,
-  text: z.string().optional(),
-  status: z.string().optional(),
-  toolName: z.string().optional(),
-  input: z.unknown().optional(),
-  output: z.unknown().optional(),
-  usage: Usage.optional(),
-});
+const Event = Run.omit({ status: true })
+  .extend({
+    seq: Cursor.positive(),
+    type: z.enum(["user", "assistant", "run", "tool", "permission"]),
+    id: Id,
+    text: z.string().optional(),
+    textDelta: z.string().optional(),
+    status: z.string().optional(),
+    toolName: z.string().optional(),
+    input: z.unknown().optional(),
+    output: z.unknown().optional(),
+    usage: Usage.optional(),
+  })
+  .refine((event) => event.textDelta === undefined || event.type === "assistant", {
+    message: "textDelta is only valid on assistant events",
+  })
+  .refine((event) => event.text === undefined || event.textDelta === undefined, {
+    message: "AP event cannot carry both text and textDelta",
+  });
 const Page = z.object({ cursor: Cursor, events: z.array(Event) });
 const Snapshot = Conversation.extend({
   ...Page.shape,
@@ -242,7 +250,7 @@ export class ApConversations {
   }
 
   async head(conversationId: string, signal: AbortSignal): Promise<ApConversationSnapshot> {
-    const snapshot = await this.read(Snapshot, signal, segment(conversationId));
+    const snapshot = await this.read(Snapshot, signal, `${segment(conversationId)}?delta=1`);
     if (snapshot.conversationId !== conversationId)
       throw new Error("AP returned a different conversation");
     this.checkPage(snapshot, 0, snapshot.snapshotCursor);
@@ -274,7 +282,7 @@ export class ApConversations {
     const page = await this.read(
       Page,
       signal,
-      `${segment(conversationId)}/events?after=${after}${through === undefined ? "" : `&through=${through}`}`,
+      `${segment(conversationId)}/events?after=${after}${through === undefined ? "" : `&through=${through}`}&delta=1`,
     );
     this.checkPage(page, after, through);
     return page;

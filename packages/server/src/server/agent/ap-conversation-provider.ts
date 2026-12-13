@@ -364,7 +364,31 @@ export class ApConversationSession implements AgentSession {
     this.active = snapshot.activeRunId;
   }
 
-  private apply(event: ApConversationEvent) {
+  private materializeAssistant(
+    event: ApConversationEvent,
+    previous: ApConversationEvent | undefined,
+  ): ApConversationEvent | undefined {
+    if (event.usage) this.applyUsage(event.usage);
+    if (event.textDelta === undefined) {
+      // Usage-only snapshots share the assistant identity but must not create empty bubbles.
+      return event.usage && !event.text ? undefined : event;
+    }
+    const text = (previous?.text ?? "") + event.textDelta;
+    if (!text) return undefined;
+    const { textDelta: _textDelta, ...rest } = event;
+    return {
+      ...rest,
+      text,
+      ...(event.usage === undefined && previous?.usage !== undefined
+        ? { usage: previous.usage }
+        : {}),
+    };
+  }
+
+  private apply(event: ApConversationEvent): {
+    previous?: ApConversationEvent;
+    current?: ApConversationEvent;
+  } {
     if (event.type === "run") {
       if (event.status)
         this.runs.set(event.runId, {
@@ -383,19 +407,16 @@ export class ApConversationSession implements AgentSession {
       const id = permissionId(event);
       if (event.status === "pending" || event.status === "requested") this.pending.set(id, event);
       else this.pending.delete(id);
-      return;
+      return {};
     }
-    if (event.type === "assistant" && event.usage) {
-      this.applyUsage(event.usage);
-      // Usage-only snapshots share the assistant identity but must not create empty bubbles.
-      if (!event.text) return;
-    }
-    if (event.type === "tool") this.trackOpenTool(event);
     const key = JSON.stringify([event.runId, event.type, event.id]);
     const previous = this.rows.get(key);
+    const current = event.type === "assistant" ? this.materializeAssistant(event, previous) : event;
+    if (!current) return {};
+    if (event.type === "tool") this.trackOpenTool(event);
     if (!previous && event.type !== "user") this.lastNonUserRow = key;
-    this.rows.set(key, event);
-    return previous;
+    this.rows.set(key, current);
+    return { previous, current };
   }
 
   private trackOpenTool(event: ApConversationEvent) {
@@ -568,15 +589,16 @@ export class ApConversationSession implements AgentSession {
     for (const event of page.events) {
       if (event.type === "run" && isTerminal(event.status) && this.openTools.has(event.runId))
         replace = true;
-      const previous = this.apply(event);
-      const runStatus = this.runs.get(event.runId)?.status;
-      const item = timelineItem(event, runStatus);
+      const { previous, current } = this.apply(event);
+      if (!current) continue;
+      const runStatus = this.runs.get(current.runId)?.status;
+      const item = timelineItem(current, runStatus);
       if (!item) {
         if (previous && timelineItem(previous, runStatus)) replace = true;
         continue;
       }
       if (!previous) {
-        added.push({ type: "timeline", provider, turnId: event.runId, item });
+        added.push({ type: "timeline", provider, turnId: current.runId, item });
         continue;
       }
       if (isDeepStrictEqual(timelineItem(previous, runStatus), item)) continue;
@@ -584,12 +606,12 @@ export class ApConversationSession implements AgentSession {
         item.type === "assistant_message" &&
         previous.text !== undefined &&
         item.text.startsWith(previous.text) &&
-        this.lastNonUserRow === JSON.stringify([event.runId, event.type, event.id])
+        this.lastNonUserRow === JSON.stringify([current.runId, current.type, current.id])
       ) {
         added.push({
           type: "timeline",
           provider,
-          turnId: event.runId,
+          turnId: current.runId,
           item: { ...item, text: item.text.slice(previous.text.length) },
         });
       } else {
