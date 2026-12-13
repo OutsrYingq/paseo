@@ -58,9 +58,11 @@ jobs:
               - 'packages/website/public/schemas/paseo.config.v1.json'
             app:
               - 'packages/app/{package.json,*config.ts,vitest.setup.ts}'
+              - 'packages/app/src/agent-commands/**'
               - 'packages/app/src/{agent-skills,data,desktop,hooks,provider-settings,runtime}/**'
               - 'packages/app/src/screens/settings/paseo-tools-card*'
               - 'packages/app/src/screens/workspace/terminals/**'
+              - 'packages/app/src/utils/agent-command-autocomplete*'
               - 'packages/{expo-two-way-audio,highlight,react-native-enriched-markdown}/**'
             desktop:
               - 'packages/desktop/{package.json,tsconfig.json}'
@@ -104,7 +106,7 @@ jobs:
         run: |
           npx playwright install chromium
           npm run build --workspace=@getpaseo/expo-two-way-audio
-          npm run test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts src/desktop/browser/proxy/internal/use-host-browser-proxy.test.ts src/desktop/browser/store/state.test.ts src/screens/settings/paseo-tools-card.browser.test.tsx
+          npm run test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts src/desktop/browser/proxy/internal/use-host-browser-proxy.test.ts src/desktop/browser/store/state.test.ts src/screens/settings/paseo-tools-card.browser.test.tsx src/utils/agent-command-autocomplete.test.ts
 
       - name: Test Electron browser bridge and daemon paths
         if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.desktop == 'true'

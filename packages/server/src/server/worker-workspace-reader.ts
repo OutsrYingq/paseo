@@ -104,13 +104,13 @@ export function createWorkerWorkspaceDirectory(
     "/v1/workspace/directory",
     { method: "POST", cwd, name, signal },
     (response) => {
+      response.resume();
       if (response.statusCode === 404) return "parent_missing";
       if (
         response.statusCode === 409 &&
         response.headers["x-ap-directory-error"] === "already_exists"
-      ) {
+      )
         return "already_exists";
-      }
       checkStatus(response, 201);
       return "created";
     },
@@ -126,8 +126,10 @@ export function probeWorkerWorkspaceWorktrees(
     target,
     "/v1/workspace/git",
     { method: "POST", cwd: "/workspace", signal, body },
-    (response) =>
-      response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1",
+    (response) => {
+      response.resume();
+      return response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1";
+    },
   );
 }
 
@@ -156,7 +158,11 @@ export function requestWorkerWorkspaceGit(
         if (size > MAX_ENTRIES_BYTES) throw new WorkerWorkspaceReadError(413);
         chunks.push(chunk);
       }
-      return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      try {
+        return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      } catch (cause) {
+        throw new WorkerWorkspaceReadError(500, "Invalid Worker Git response", { cause });
+      }
     },
   );
 }

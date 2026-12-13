@@ -1,12 +1,17 @@
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { TLSSocket } from "node:tls";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { PaseoAdmissionClient } from "./paseo-admission.js";
-import { createPaseoAdmissionFixture, type PaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
+import {
+  createPaseoAdmissionFixture,
+  type PaseoAdmissionFixture,
+} from "./test-utils/paseo-admission-fixture.js";
 import { bindWorkerBridgeTarget, workerBridgeAgent } from "./worker-bridge-tls.js";
 
 let home: string;
@@ -41,8 +46,13 @@ test("Central reuses authenticated HTTP connections and replaces them on credent
 test("Worker connections cannot cross Pod identity or outlive generation retirement", async () => {
   const dir = join(home, "worker");
   await fixture.workerCertificate(dir, "pod-one");
-  const [ca, cert, key] = await Promise.all(["ca.pem", "server.pem", "server.key"].map((file) => readFile(join(dir, file))));
-  const server = createServer({ ca, cert, key, requestCert: true, rejectUnauthorized: true }, (_request, response) => response.end("ok"));
+  const [ca, cert, key] = await Promise.all(
+    ["ca.pem", "server.pem", "server.key"].map((file) => readFile(join(dir, file))),
+  );
+  const server = createServer(
+    { ca, cert, key, requestCert: true, rejectUnauthorized: true },
+    (_request, response) => response.end("ok"),
+  );
   const listening = once(server, "listening");
   server.listen(0, "127.0.0.1");
   await listening;
@@ -50,7 +60,14 @@ test("Worker connections cannot cross Pod identity or outlive generation retirem
   const replacement = new AbortController();
   const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const files = fixture.config.bridgeDirectory;
-  const target = { url: url.replace("https:", "wss:") + "/v1/process", podUid: "pod-one", tlsServerName: "pod-one.test", workerCaFile: join(files, "worker-ca.pem"), clientCertFile: join(files, "client.pem"), clientKeyFile: join(files, "client.key") };
+  const target = {
+    url: url.replace("https:", "wss:") + "/v1/process",
+    podUid: "pod-one",
+    tlsServerName: "pod-one.test",
+    workerCaFile: join(files, "worker-ca.pem"),
+    clientCertFile: join(files, "client.pem"),
+    clientKeyFile: join(files, "client.key"),
+  };
   const old = bindWorkerBridgeTarget(target, authority.signal);
   const next = bindWorkerBridgeTarget({ ...target, podUid: "pod-two" }, replacement.signal);
   let requests = 0;
@@ -68,7 +85,9 @@ test("Worker connections cannot cross Pod identity or outlive generation retirem
       } catch (error) {
         reject(error);
       }
-    }).once("error", reject).end();
+    })
+      .once("error", reject)
+      .end();
     return promise;
   };
   try {
@@ -97,5 +116,191 @@ test("Worker connections cannot cross Pod identity or outlive generation retirem
     server.close();
     server.closeAllConnections();
     await closed;
+  }
+});
+
+async function startWorkerTlsServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+  const dir = join(home, `worker-${Math.random().toString(16).slice(2, 10)}`);
+  await fixture.workerCertificate(dir, "pod-one");
+  const [ca, cert, key] = await Promise.all(
+    ["ca.pem", "server.pem", "server.key"].map((file) => readFile(join(dir, file))),
+  );
+  const server = createServer(
+    { ca, cert, key, requestCert: true, rejectUnauthorized: true },
+    handler,
+  );
+  let handshakes = 0;
+  server.on("secureConnection", () => handshakes++);
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const files = fixture.config.bridgeDirectory;
+  const authority = new AbortController();
+  const target = bindWorkerBridgeTarget(
+    {
+      url: baseUrl.replace("https:", "wss:") + "/v1/process",
+      podUid: "pod-one",
+      tlsServerName: "pod-one.test",
+      workerCaFile: join(files, "worker-ca.pem"),
+      clientCertFile: join(files, "client.pem"),
+      clientKeyFile: join(files, "client.key"),
+    },
+    authority.signal,
+  );
+  const fetchText = async (path: string) => {
+    const agent = await workerBridgeAgent(target);
+    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
+    request(`${baseUrl}${path}`, { agent }, async (response) => {
+      try {
+        let body = "";
+        for await (const chunk of response) body += chunk;
+        resolve({ status: response.statusCode ?? 0, body });
+      } catch (error) {
+        reject(error);
+      }
+    })
+      .once("error", reject)
+      .end();
+    return promise;
+  };
+  return {
+    target,
+    authority,
+    fetchText,
+    get handshakes() {
+      return handshakes;
+    },
+    async close() {
+      authority.abort();
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}
+
+test("Normal mTLS rotation preserves in-flight HTTP requests while new requests use rotated credentials", async () => {
+  const slowStarted = Promise.withResolvers<string>();
+  const releaseSlow = Promise.withResolvers<void>();
+  const serials = new Map<string, string>();
+  const ctx = await startWorkerTlsServer((req, res) => {
+    const serial = (req.socket as TLSSocket).getPeerCertificate().serialNumber;
+    serials.set(req.url ?? "", serial);
+    if (req.url === "/slow") {
+      slowStarted.resolve(serial);
+      void (async () => {
+        await releaseSlow.promise;
+        res.writeHead(200);
+        res.end("slow-ok");
+      })();
+      return;
+    }
+    res.writeHead(200);
+    res.end("fast-ok");
+  });
+  try {
+    const slowRequest = ctx.fetchText("/slow");
+    const slowSerial = await slowStarted.promise;
+    expect(ctx.handshakes).toBe(1);
+
+    await fixture.rotateBridgeIdentity();
+
+    const fastResult = await ctx.fetchText("/fast");
+    expect(fastResult).toEqual({ status: 200, body: "fast-ok" });
+    expect(ctx.handshakes).toBe(2);
+    expect(serials.get("/fast")).toBeTruthy();
+    expect(serials.get("/fast")).not.toBe(slowSerial);
+
+    releaseSlow.resolve();
+    expect(await slowRequest).toEqual({ status: 200, body: "slow-ok" });
+
+    // Subsequent requests continue reusing the rotated pool without extra handshakes.
+    expect(await ctx.fetchText("/fast-2")).toEqual({ status: 200, body: "fast-ok" });
+    expect(ctx.handshakes).toBe(2);
+  } finally {
+    releaseSlow.resolve();
+    await ctx.close();
+  }
+});
+
+test("Transient credential read failure rejects new lookups without killing in-flight requests or reusing old sockets", async () => {
+  const slowStarted = Promise.withResolvers<void>();
+  const releaseSlow = Promise.withResolvers<void>();
+  const ctx = await startWorkerTlsServer((req, res) => {
+    if (req.url === "/slow") {
+      slowStarted.resolve();
+      void (async () => {
+        await releaseSlow.promise;
+        res.writeHead(200);
+        res.end("slow-ok");
+      })();
+      return;
+    }
+    res.writeHead(200);
+    res.end("ok");
+  });
+  const certPath = join(fixture.config.bridgeDirectory, "client.pem");
+  const backupPath = `${certPath}.missing`;
+  let renamed = false;
+  try {
+    expect(await ctx.fetchText("/warmup")).toEqual({ status: 200, body: "ok" });
+    expect(ctx.handshakes).toBe(1);
+
+    const slowRequest = ctx.fetchText("/slow");
+    await slowStarted.promise;
+
+    await rename(certPath, backupPath);
+    renamed = true;
+
+    await expect(workerBridgeAgent(ctx.target)).rejects.toThrow();
+    await expect(workerBridgeAgent(ctx.target)).rejects.toThrow();
+
+    releaseSlow.resolve();
+    expect(await slowRequest).toEqual({ status: 200, body: "slow-ok" });
+
+    await rename(backupPath, certPath);
+    renamed = false;
+
+    expect(await ctx.fetchText("/after-recovery")).toEqual({ status: 200, body: "ok" });
+    // Old agent/socket was drained rather than silently reused after read failure.
+    expect(ctx.handshakes).toBe(2);
+  } finally {
+    releaseSlow.resolve();
+    if (renamed) await rename(backupPath, certPath);
+    await ctx.close();
+  }
+});
+
+test("Explicit pool close immediately terminates both current and draining in-flight requests", async () => {
+  const slow1Started = Promise.withResolvers<void>();
+  const slow2Started = Promise.withResolvers<void>();
+  const pendingResponses: ServerResponse[] = [];
+  const ctx = await startWorkerTlsServer((req, res) => {
+    pendingResponses.push(res);
+    if (req.url === "/slow-1") slow1Started.resolve();
+    if (req.url === "/slow-2") slow2Started.resolve();
+  });
+  try {
+    const slow1 = ctx.fetchText("/slow-1");
+    await slow1Started.promise;
+    expect(ctx.handshakes).toBe(1);
+
+    await fixture.rotateBridgeIdentity();
+
+    const slow2 = ctx.fetchText("/slow-2");
+    await slow2Started.promise;
+    expect(ctx.handshakes).toBe(2);
+
+    // Explicitly revoke/close the pool while slow-1 is on a draining agent and slow-2 is on current.
+    ctx.authority.abort();
+
+    await expect(slow1).rejects.toThrow();
+    await expect(slow2).rejects.toThrow();
+    await expect(workerBridgeAgent(ctx.target)).rejects.toThrow("TLS connection pool is closed");
+  } finally {
+    for (const res of pendingResponses) res.destroy();
+    await ctx.close();
   }
 });

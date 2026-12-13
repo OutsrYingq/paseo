@@ -19,6 +19,15 @@ import {
 
 const BACKGROUND_CWD = "/workspace";
 const BACKGROUND_NAME = "AgentPlatform";
+const RECONCILE_BACKOFF_INITIAL_MS = 750;
+const RECONCILE_BACKOFF_MAX_MS = 10_000;
+
+function reconcileBackoffMs(consecutiveFailures: number): number {
+  return Math.min(
+    RECONCILE_BACKOFF_INITIAL_MS * 2 ** Math.min(consecutiveFailures - 1, 4),
+    RECONCILE_BACKOFF_MAX_MS,
+  );
+}
 
 function conversationAgentId(conversationId: string) {
   const hash = createHash("sha256").update(`ap-custom:${conversationId}`).digest("hex");
@@ -87,11 +96,13 @@ export class ApConversationDirectory {
     this.dirty = true;
     if (this.listing || this.host.signal.aborted) return;
     const listing = (async () => {
+      let consecutiveFailures = 0;
       while (this.dirty && !this.host.signal.aborted) {
         this.dirty = false;
         const requestedRevision = this.revision;
         try {
           const conversations = await this.api.list(this.host.signal);
+          consecutiveFailures = 0;
           let registered = true;
           for (const conversation of conversations) {
             this.host.signal.throwIfAborted();
@@ -108,7 +119,11 @@ export class ApConversationDirectory {
         } catch (error) {
           if (!isApConversationUnavailable(error)) throw error;
           this.dirty = true;
-          await delay(750, undefined, { signal: this.host.signal, ref: false });
+          consecutiveFailures++;
+          await delay(reconcileBackoffMs(consecutiveFailures), undefined, {
+            signal: this.host.signal,
+            ref: false,
+          });
         }
       }
     })();
