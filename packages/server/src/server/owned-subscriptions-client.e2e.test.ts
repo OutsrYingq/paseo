@@ -834,7 +834,7 @@ test("AP directory evidence is socket-local and a sent frame can precede renderi
         if (suffix === "") return { status: 200, output: { conversations: [conversation] } };
         if (suffix === "/definitions?includeCommands=false")
           return { status: 200, output: { definitions: [] } };
-        if (suffix === "/c") {
+        if (suffix === "/c?delta=1") {
           return {
             status: 200,
             output: {
@@ -847,7 +847,7 @@ test("AP directory evidence is socket-local and a sent frame can precede renderi
             },
           };
         }
-        if (activeRunId === "r2" && suffix === "/c/events?after=0") {
+        if (activeRunId === "r2" && suffix === "/c/events?after=0&delta=1") {
           return {
             status: 200,
             output: {

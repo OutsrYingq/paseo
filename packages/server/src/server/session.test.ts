@@ -2896,12 +2896,13 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
                   ],
                 },
               ].filter(
-                (definition) => legacyDefinitions || definition.definitionId === requestedDefinition,
+                (definition) =>
+                  legacyDefinitions || definition.definitionId === requestedDefinition,
               ),
             },
           };
         }
-        if (suffix === "/c") {
+        if (suffix === "/c?delta=1") {
           if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
           return {
             status: 200,
@@ -2968,8 +2969,12 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
         type: "list_commands_request",
         agentId: "draft",
         requestId: "draft-commands",
-        draftConfig: { provider: "ap-custom", cwd: "/workspace", model: "test",
-          providerOptions: { definitionId } },
+        draftConfig: {
+          provider: "ap-custom",
+          cwd: "/workspace",
+          model: "test",
+          providerOptions: { definitionId },
+        },
       });
       expect(messages.at(-1)).toMatchObject({
         type: "list_commands_response",
@@ -2977,7 +2982,9 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       });
     }
     await request({
-      type: "list_commands_request", agentId: "draft", requestId: "no-definition",
+      type: "list_commands_request",
+      agentId: "draft",
+      requestId: "no-definition",
       draftConfig: { provider: "ap-custom", cwd: "/workspace", model: "test" },
     });
     expect(messages.at(-1)).toMatchObject({
@@ -2989,10 +2996,19 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     });
     for (const legacy of [false, true]) {
       legacyDefinitions = legacy;
-      await request({
-        type: "list_commands_request", agentId, requestId: "commands",
-        draftConfig: { provider: "ap-custom", cwd: "/workspace", providerOptions: { definitionId: "other" } },
-      }, other);
+      await request(
+        {
+          type: "list_commands_request",
+          agentId,
+          requestId: "commands",
+          draftConfig: {
+            provider: "ap-custom",
+            cwd: "/workspace",
+            providerOptions: { definitionId: "other" },
+          },
+        },
+        other,
+      );
       expect(messages.at(-1)).toMatchObject({
         type: "list_commands_response",
         payload: {
@@ -3012,8 +3028,14 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
       });
     }
     expect(commandDefinitionRequests).toEqual([
-      "profile", "other", "missing&definitionId=other", "profile", "other", "missing",
-      "profile", "profile",
+      "profile",
+      "other",
+      "missing&definitionId=other",
+      "profile",
+      "other",
+      "missing",
+      "profile",
+      "profile",
     ]);
     expect(snapshotAttempts).toBe(0);
     await request({
