@@ -93,6 +93,18 @@ export function workerWorkspaceDirectoryExists(
 
 export type WorkerDirectoryCreateResult = "created" | "parent_missing" | "already_exists";
 
+async function drainResponse(response: IncomingMessage): Promise<void> {
+  try {
+    let size = 0;
+    for await (const chunk of response as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > 64 * 1024) return;
+    }
+  } catch {
+    // Unfinished responses are destroyed in requestWorkerWorkspace's finally block.
+  }
+}
+
 export function createWorkerWorkspaceDirectory(
   target: WorkerBridgeTarget,
   cwd: string,
@@ -103,15 +115,20 @@ export function createWorkerWorkspaceDirectory(
     target,
     "/v1/workspace/directory",
     { method: "POST", cwd, name, signal },
-    (response) => {
-      if (response.statusCode === 404) return "parent_missing";
+    async (response) => {
+      if (response.statusCode === 404) {
+        await drainResponse(response);
+        return "parent_missing";
+      }
       if (
         response.statusCode === 409 &&
         response.headers["x-ap-directory-error"] === "already_exists"
       ) {
+        await drainResponse(response);
         return "already_exists";
       }
       checkStatus(response, 201);
+      await drainResponse(response);
       return "created";
     },
   );
@@ -126,8 +143,12 @@ export function probeWorkerWorkspaceWorktrees(
     target,
     "/v1/workspace/git",
     { method: "POST", cwd: "/workspace", signal, body },
-    (response) =>
-      response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1",
+    async (response) => {
+      const supported =
+        response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1";
+      await drainResponse(response);
+      return supported;
+    },
   );
 }
 
@@ -156,7 +177,11 @@ export function requestWorkerWorkspaceGit(
         if (size > MAX_ENTRIES_BYTES) throw new WorkerWorkspaceReadError(413);
         chunks.push(chunk);
       }
-      return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      try {
+        return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      } catch (cause) {
+        throw new WorkerWorkspaceReadError(500, "Invalid Worker Git response", { cause });
+      }
     },
   );
 }

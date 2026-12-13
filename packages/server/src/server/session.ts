@@ -1915,6 +1915,7 @@ export class Session {
   }
 
   private async retryApTimelineLoad(agentId: string, signal: AbortSignal): Promise<ManagedAgent> {
+    let consecutiveFailures = 0;
     for (;;) {
       signal.throwIfAborted();
       try {
@@ -1925,7 +1926,9 @@ export class Session {
         });
       } catch (error) {
         if (!isApConversationUnavailable(error)) throw error;
-        await delay(750, undefined, { signal, ref: false });
+        consecutiveFailures++;
+        const waitMs = Math.min(750 * 2 ** Math.min(consecutiveFailures - 1, 4), 10_000);
+        await delay(waitMs, undefined, { signal, ref: false });
       }
     }
   }

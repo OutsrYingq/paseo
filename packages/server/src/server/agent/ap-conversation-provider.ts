@@ -24,6 +24,33 @@ import type {
 import type { AgentSession } from "./agent-sdk-types.js";
 import type { ProviderDefinition } from "./provider-registry.js";
 
+const ACTIVE_POLL_MS = 750;
+const IDLE_POLL_MS = 3_000;
+const MAX_BACKOFF_MS = 10_000;
+
+function errorBackoffMs(consecutiveFailures: number): number {
+  return Math.min(ACTIVE_POLL_MS * 2 ** Math.min(consecutiveFailures - 1, 4), MAX_BACKOFF_MS);
+}
+
+function awaitWithSignal(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void (async () => {
+      try {
+        await promise;
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      } catch (error: unknown) {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    })();
+  });
+}
+
 const capabilities = {
   supportsStreaming: true,
   supportsSessionPersistence: true,
@@ -117,6 +144,12 @@ export class ApConversationProvider implements AgentClient {
     });
     const definition = definitions.find((entry) => entry.definitionId === snapshot.definitionId);
     signal.throwIfAborted();
+    for (;;) {
+      const prior = this.sessions.get(handle.sessionId);
+      if (!prior) break;
+      await prior.close();
+      signal.throwIfAborted();
+    }
     const session = new ApConversationSession(
       this.api,
       snapshot,
@@ -274,6 +307,9 @@ export class ApConversationSession implements AgentSession {
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
   private refreshInFlight?: Promise<void>;
+  private followerCount = 0;
+  private followController?: AbortController;
+  private followLoop?: Promise<void>;
   private idleSleep?: AbortController;
   readonly controls: AgentOptionControl[];
 
@@ -380,6 +416,7 @@ export class ApConversationSession implements AgentSession {
   }
 
   private emit(event: AgentStreamEvent) {
+    if (this.signal.aborted) return;
     for (const listener of this.listeners) listener(event);
   }
 
@@ -444,12 +481,14 @@ export class ApConversationSession implements AgentSession {
     let replaced = false;
     try {
       const page = await this.api.events(this.id, this.cursor, signal);
+      signal.throwIfAborted();
       if (page.events.length === 0) return false;
       this.applyPage(page);
       events = page.events;
     } catch (error) {
       if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
       const snapshot = await this.api.snapshot(this.id, signal);
+      signal.throwIfAborted();
       this.load(snapshot);
       events = snapshot.events;
       replaced = true;
@@ -550,44 +589,108 @@ export class ApConversationSession implements AgentSession {
     else for (const event of added) this.emit(event);
   }
 
-  async refresh(owner: AbortSignal) {
-    if (this.refreshInFlight) return this.refreshInFlight;
-    const signal = AbortSignal.any([this.signal, owner]);
-    const refresh = (async () => {
-      while (await this.update(signal)) signal.throwIfAborted();
-    })();
-    this.refreshInFlight = refresh;
-    try {
-      await refresh;
-      if (this.active) this.idleSleep?.abort();
-    } finally {
-      this.refreshInFlight = undefined;
-    }
+  private wakeIdleSleep() {
+    this.idleSleep?.abort();
   }
 
-  async follow(owner: AbortSignal) {
-    const signal = AbortSignal.any([owner, this.signal]);
-    let unavailable = false;
+  async refresh(owner?: AbortSignal) {
+    owner?.throwIfAborted();
+    this.signal.throwIfAborted();
+    if (!this.refreshInFlight) {
+      const refresh = (async () => {
+        while (await this.update(this.signal)) this.signal.throwIfAborted();
+        if (this.active) this.wakeIdleSleep();
+      })().finally(() => {
+        if (this.refreshInFlight === refresh) this.refreshInFlight = undefined;
+      });
+      void refresh.catch(() => {});
+      this.refreshInFlight = refresh;
+    }
+    return awaitWithSignal(this.refreshInFlight, owner);
+  }
+
+  private ensureFollowLoop() {
+    if (this.followLoop || this.followerCount === 0 || this.signal.aborted) return;
+    const controller = new AbortController();
+    this.followController = controller;
+    const loop = this.runFollowLoop(controller.signal).finally(() => {
+      if (this.followController === controller) this.followController = undefined;
+      if (this.followLoop === loop) this.followLoop = undefined;
+      if (this.followerCount > 0 && !this.signal.aborted) this.ensureFollowLoop();
+    });
+    this.followLoop = loop;
+  }
+
+  private async runFollowLoop(loopSignal: AbortSignal) {
+    const signal = AbortSignal.any([loopSignal, this.signal]);
+    let consecutiveFailures = 0;
     while (!signal.aborted) {
       try {
         await this.refresh(signal);
-        unavailable = false;
+        consecutiveFailures = 0;
       } catch (error) {
-        if (!signal.aborted && !unavailable)
+        if (signal.aborted) break;
+        consecutiveFailures++;
+        if (consecutiveFailures === 1) {
           this.logger.warn(
             { err: error, conversationId: this.id },
             "AP conversation observation interrupted",
           );
-        unavailable = true;
+        }
       }
-      const idle = this.active ? undefined : new AbortController();
+      if (signal.aborted) break;
+      let waitMs: number;
+      let idle: AbortController | undefined;
+      if (consecutiveFailures > 0) {
+        waitMs = errorBackoffMs(consecutiveFailures);
+      } else if (this.active) {
+        waitMs = ACTIVE_POLL_MS;
+      } else {
+        waitMs = IDLE_POLL_MS;
+        idle = new AbortController();
+      }
       this.idleSleep = idle;
-      await delay(idle ? 3_000 : 750, undefined, {
-        signal: idle ? AbortSignal.any([signal, idle.signal]) : signal,
-        ref: false,
-      }).catch(() => {});
-      this.idleSleep = undefined;
+      try {
+        await delay(waitMs, undefined, {
+          signal: idle ? AbortSignal.any([signal, idle.signal]) : signal,
+          ref: false,
+        });
+      } catch {
+        // Loop stopped or idle sleep woken by an active run.
+      } finally {
+        if (this.idleSleep === idle) this.idleSleep = undefined;
+      }
     }
+  }
+
+  async follow(owner: AbortSignal) {
+    if (owner.aborted || this.signal.aborted) return;
+    let detached = false;
+    let loopToDrain: Promise<void> | undefined;
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const onStop = () => {
+      if (detached) return;
+      detached = true;
+      owner.removeEventListener("abort", onStop);
+      this.signal.removeEventListener("abort", onStop);
+      this.followerCount--;
+      if (this.followerCount === 0) {
+        this.followController?.abort();
+        this.followController = undefined;
+        loopToDrain = this.followLoop;
+      }
+      resolve();
+    };
+    this.followerCount++;
+    owner.addEventListener("abort", onStop, { once: true });
+    this.signal.addEventListener("abort", onStop, { once: true });
+    this.ensureFollowLoop();
+    if (detached && this.followerCount === 0) loopToDrain ??= this.followLoop;
+    await promise;
+    if (loopToDrain) await loopToDrain;
   }
 
   async getRuntimeInfo() {
@@ -662,7 +765,8 @@ export class ApConversationSession implements AgentSession {
   }
   async close() {
     this.stop.abort();
+    this.followController?.abort();
     this.onClose();
-    await this.refreshInFlight?.catch(() => {});
+    await Promise.all([this.followLoop?.catch(() => {}), this.refreshInFlight?.catch(() => {})]);
   }
 }

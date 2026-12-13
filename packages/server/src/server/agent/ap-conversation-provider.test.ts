@@ -690,13 +690,24 @@ test("idle AP follow polls less often and returns to the active cadence after an
     new ApConversations(async (suffix) => {
       calls.push(suffix);
       if (pendingRun && suffix.endsWith("after=0")) {
-        return { status: 200, output: { cursor: 1, events: [
-          { type: "run", id: "run", runId: "run", seq: 1, status: "running" },
-        ] } };
+        return {
+          status: 200,
+          output: {
+            cursor: 1,
+            events: [{ type: "run", id: "run", runId: "run", seq: 1, status: "running" }],
+          },
+        };
       }
       return { status: 200, output: { cursor: pendingRun ? 1 : 0, events: [] } };
     }),
-    { conversationId: "conversation", definitionId: "reports", cursor: 0, snapshotCursor: 0, runs: [], events: [] },
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
     owner.signal,
     pino({ enabled: false }),
     () => {},
@@ -713,6 +724,385 @@ test("idle AP follow polls less often and returns to the active cadence after an
     const afterCatchup = calls.length;
     await vi.advanceTimersByTimeAsync(750);
     expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1"]);
+  } finally {
+    owner.abort();
+    await follow;
+    await session.close();
+    vi.useRealTimers();
+  }
+});
+
+test("staggered followers on the same AP session share one observation loop", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const host = new AbortController();
+  const followerA = new AbortController();
+  const followerB = new AbortController();
+  const calls: string[] = [];
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix) => {
+      calls.push(suffix);
+      return { status: 200, output: { cursor: 0, events: [] } };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  const followA = session.follow(followerA.signal);
+  let followB: Promise<void> | undefined;
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+
+    // Second follower attaches mid-interval and must reuse the existing loop.
+    await vi.advanceTimersByTimeAsync(300);
+    followB = session.follow(followerB.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(750);
+    expect(calls).toHaveLength(3);
+
+    // Detaching follower A must not stop follower B's polling.
+    followerA.abort();
+    await followA;
+    await vi.advanceTimersByTimeAsync(750);
+    expect(calls).toHaveLength(4);
+  } finally {
+    followerA.abort();
+    followerB.abort();
+    await Promise.all([followA, followB]);
+    await session.close();
+    vi.useRealTimers();
+  }
+});
+
+test("follower A disconnecting mid-refresh does not abort follower B's shared refresh", async () => {
+  const host = new AbortController();
+  const callerA = new AbortController();
+  const callerB = new AbortController();
+  const firstPage = Promise.withResolvers<{ status: number; output: unknown }>();
+  const signals: AbortSignal[] = [];
+  let calls = 0;
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix, signal) => {
+      calls++;
+      signals.push(signal);
+      if (calls === 1) return firstPage.promise;
+      expect(suffix).toBe("/conversation/events?after=1");
+      return { status: 200, output: { cursor: 1, events: [] } };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  const streamed: AgentStreamEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  try {
+    const refreshA = session.refresh(callerA.signal);
+    const refreshB = session.refresh(callerB.signal);
+    expect(calls).toBe(1);
+
+    callerA.abort(new Error("caller A disconnected"));
+    await expect(refreshA).rejects.toThrow("caller A disconnected");
+    expect(signals[0]?.aborted).toBe(false);
+
+    firstPage.resolve({
+      status: 200,
+      output: {
+        cursor: 1,
+        events: [{ type: "assistant", id: "msg-1", runId: "run", seq: 1, text: "Hello" }],
+      },
+    });
+    await expect(refreshB).resolves.toBeUndefined();
+    expect(streamed).toContainEqual({
+      type: "timeline",
+      provider: "ap-custom",
+      turnId: "run",
+      item: { type: "assistant_message", messageId: "msg-1", text: "Hello" },
+    });
+
+    // Also verify follow(): follower A detaching mid-refresh leaves follower B's loop & refresh intact.
+    const secondPage = Promise.withResolvers<{ status: number; output: unknown }>();
+    const followerA = new AbortController();
+    const followerB = new AbortController();
+    const followSession = new ApConversationSession(
+      new ApConversations(async (suffix, signal) => {
+        signals.push(signal);
+        if (suffix === "/conversation/events?after=0") return secondPage.promise;
+        return { status: 200, output: { cursor: 1, events: [] } };
+      }),
+      {
+        conversationId: "conversation",
+        definitionId: "reports",
+        activeRunId: "run",
+        cursor: 0,
+        snapshotCursor: 0,
+        runs: [],
+        events: [],
+      },
+      host.signal,
+      pino({ enabled: false }),
+      () => {},
+    );
+    const followEvents: AgentStreamEvent[] = [];
+    followSession.subscribe((event) => followEvents.push(event));
+    const followA = followSession.follow(followerA.signal);
+    const followB = followSession.follow(followerB.signal);
+    try {
+      followerA.abort();
+      await followA;
+      expect(signals.at(-1)?.aborted).toBe(false);
+
+      secondPage.resolve({
+        status: 200,
+        output: {
+          cursor: 1,
+          events: [{ type: "assistant", id: "msg-2", runId: "run", seq: 1, text: "World" }],
+        },
+      });
+      await expect
+        .poll(() =>
+          followEvents.some(
+            (event) =>
+              event.type === "timeline" &&
+              event.item.type === "assistant_message" &&
+              event.item.text === "World",
+          ),
+        )
+        .toBe(true);
+    } finally {
+      followerB.abort();
+      await followB;
+      await followSession.close();
+    }
+  } finally {
+    await session.close();
+  }
+});
+
+test("polling stops after the last follower leaves and rapid re-subscribe does not spawn parallel loops", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const host = new AbortController();
+  const followerA = new AbortController();
+  const followerB = new AbortController();
+  const calls: string[] = [];
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix) => {
+      calls.push(suffix);
+      return { status: 200, output: { cursor: 0, events: [] } };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  const followA = session.follow(followerA.signal);
+  let followB: Promise<void> | undefined;
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+
+    // Abort last follower and synchronously attach a new follower before the prior loop settles.
+    followerA.abort();
+    followB = session.follow(followerB.signal);
+    await followA;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(2);
+
+    // Only one loop should be ticking at 750ms cadence.
+    await vi.advanceTimersByTimeAsync(750);
+    expect(calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(750);
+    expect(calls).toHaveLength(4);
+
+    // Once the last follower leaves, polling stops completely.
+    followerB.abort();
+    await followB;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toHaveLength(4);
+  } finally {
+    followerA.abort();
+    followerB.abort();
+    await Promise.all([followA, followB]);
+    await session.close();
+    vi.useRealTimers();
+  }
+});
+
+test("resumeSession replacing an existing session stops the old observer and protects the new session", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const host = new AbortController();
+  const owner1 = new AbortController();
+  const owner2 = new AbortController();
+  let eventPolls = 0;
+  let deliverDelta = false;
+  const provider = new ApConversationProvider(
+    new ApConversations(async (suffix) => {
+      if (suffix === "/definitions?includeCommands=false") {
+        return { status: 200, output: { definitions: [] } };
+      }
+      if (suffix === "/conversation") {
+        return {
+          status: 200,
+          output: {
+            conversationId: "conversation",
+            definitionId: "reports",
+            activeRunId: "run",
+            cursor: 0,
+            snapshotCursor: 0,
+            runs: [],
+            events: [],
+          },
+        };
+      }
+      eventPolls++;
+      if (deliverDelta && suffix === "/conversation/events?after=0") {
+        return {
+          status: 200,
+          output: {
+            cursor: 1,
+            events: [{ type: "assistant", id: "msg-1", runId: "run", seq: 1, text: "fresh" }],
+          },
+        };
+      }
+      return { status: 200, output: { cursor: deliverDelta ? 1 : 0, events: [] } };
+    }),
+    host.signal,
+    pino({ enabled: false }),
+  );
+  const handle = { provider: "ap-custom", sessionId: "conversation" };
+  const config = { provider: "ap-custom", cwd: "/workspace" };
+  const session1 = (await provider.resumeSession(handle, config)) as ApConversationSession;
+  const events1: AgentStreamEvent[] = [];
+  session1.subscribe((event) => events1.push(event));
+  const follow1 = session1.follow(owner1.signal);
+  let session2: ApConversationSession | undefined;
+  let follow2: Promise<void> | undefined;
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(eventPolls).toBe(1);
+
+    // Replacing the session must close session1 and stop its observer.
+    session2 = (await provider.resumeSession(handle, config)) as ApConversationSession;
+    await follow1;
+    expect(provider.get("conversation")).toBe(session2);
+
+    const events2: AgentStreamEvent[] = [];
+    session2.subscribe((event) => events2.push(event));
+    follow2 = session2.follow(owner2.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    const pollsAfterStart = eventPolls;
+
+    // Late cleanup from the old follower/session must not affect session2.
+    owner1.abort();
+    await session1.close();
+    expect(provider.get("conversation")).toBe(session2);
+
+    deliverDelta = true;
+    await vi.advanceTimersByTimeAsync(750);
+    // Session2 polled once (events?after=0 -> delta, then events?after=1 -> empty); session1 stayed stopped.
+    expect(eventPolls).toBe(pollsAfterStart + 2);
+    expect(events1.filter((event) => event.type === "timeline")).toEqual([]);
+    expect(events2).toContainEqual({
+      type: "timeline",
+      provider: "ap-custom",
+      turnId: "run",
+      item: { type: "assistant_message", messageId: "msg-1", text: "fresh" },
+    });
+  } finally {
+    owner1.abort();
+    owner2.abort();
+    await Promise.all([follow1, follow2]);
+    await session2?.close();
+    await session1.close();
+    vi.useRealTimers();
+  }
+});
+
+test("AP follow backs off exponentially on consecutive 503 errors and resets on 200 recovery", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const owner = new AbortController();
+  let calls = 0;
+  let fail = true;
+  const session = new ApConversationSession(
+    new ApConversations(async () => {
+      calls++;
+      if (fail) return { status: 503, output: {} };
+      return { status: 200, output: { cursor: 0, events: [] } };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    owner.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+  const follow = session.follow(owner.signal);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    for (const [expectedDelay, expectedCalls] of [
+      [750, 2],
+      [1_500, 3],
+      [3_000, 4],
+      [6_000, 5],
+      [10_000, 6],
+      [10_000, 7],
+    ] as const) {
+      await vi.advanceTimersByTimeAsync(expectedDelay - 1);
+      expect(calls).toBe(expectedCalls - 1);
+      if (expectedCalls === 7) fail = false;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(expectedCalls);
+    }
+
+    // Recovered on call 7: immediately resumes active 750ms cadence.
+    await vi.advanceTimersByTimeAsync(749);
+    expect(calls).toBe(7);
+    fail = true;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(8);
+
+    // Subsequent failure starts fresh at 750ms rather than 10_000ms.
+    await vi.advanceTimersByTimeAsync(749);
+    expect(calls).toBe(8);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(9);
   } finally {
     owner.abort();
     await follow;
