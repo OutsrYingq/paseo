@@ -1116,16 +1116,18 @@ test("last follower leaving during an in-flight non-empty page stops further pag
   const followerA = new AbortController();
   const followerB = new AbortController();
   const requestedAfter: string[] = [];
-  const firstStarted = Promise.withResolvers<void>();
+  const firstStarted = Promise.withResolvers<AbortSignal>();
   const releaseFirstPage = Promise.withResolvers<void>();
 
   const session = new ApConversationSession(
-    new ApConversations(async (path) => {
+    new ApConversations(async (path, signal) => {
       const after = new URL(path, "https://ap.invalid").searchParams.get("after") ?? "";
       requestedAfter.push(after);
       if (after === "0") {
-        firstStarted.resolve();
-        await releaseFirstPage.promise;
+        if (requestedAfter.length === 1) {
+          firstStarted.resolve(signal);
+          await releaseFirstPage.promise;
+        }
         return {
           status: 200,
           output: {
@@ -1175,23 +1177,24 @@ test("last follower leaving during an in-flight non-empty page stops further pag
   });
   try {
     const followA = session.follow(followerA.signal);
-    await firstStarted.promise;
+    const firstSignal = await firstStarted.promise;
     expect(requestedAfter).toEqual(["0"]);
 
-    // Last follower leaves while page 1 is still in-flight.
+    // Last follower leaves while page 1 is still in-flight: in-flight signal aborts immediately.
     followerA.abort();
     await followA;
+    expect(firstSignal.aborted).toBe(true);
 
-    // Release page 1 (non-empty): session applies page 1, advances cursor to 1,
-    // and must NOT issue a follow-up request for after=1 while nobody is waiting.
+    // Even if the transport resolves page 1 after abort, the cancelled response is discarded
+    // and no follow-up request for after=1 is issued while nobody is waiting.
     releaseFirstPage.resolve();
     await new Promise((r) => setTimeout(r, 20));
     expect(requestedAfter).toEqual(["0"]);
-    expect(delivered).toEqual(["page-1"]);
+    expect(delivered).toEqual([]);
 
-    // Standalone explicit refresh() with 0 followers must still drain all remaining pages.
+    // Standalone explicit refresh() with 0 followers still drains all pages cleanly from cursor 0.
     await session.refresh();
-    expect(requestedAfter).toEqual(["0", "1", "2", "3"]);
+    expect(requestedAfter).toEqual(["0", "0", "1", "2", "3"]);
     expect(delivered).toEqual(["page-1", "page-2", "page-3"]);
 
     // Re-subscribing resumes cleanly from cursor 3 with no missed or duplicate messages.
@@ -1199,7 +1202,7 @@ test("last follower leaving during an in-flight non-empty page stops further pag
     await new Promise((r) => setTimeout(r, 20));
     followerB.abort();
     await followB;
-    expect(requestedAfter.slice(4)).toEqual(["3"]);
+    expect(requestedAfter.slice(5)).toEqual(["3"]);
     expect(delivered).toEqual(["page-1", "page-2", "page-3"]);
   } finally {
     releaseFirstPage.resolve();

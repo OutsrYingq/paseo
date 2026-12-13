@@ -317,6 +317,8 @@ export class ApConversationSession implements AgentSession {
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
   private refreshInFlight?: Promise<void>;
+  private refreshController?: AbortController;
+  private lastObservationController?: AbortController;
   private refreshWaiters = 0;
   private followerCount = 0;
   private followController?: AbortController;
@@ -613,15 +615,26 @@ export class ApConversationSession implements AgentSession {
       if (released) return;
       released = true;
       this.refreshWaiters--;
+      if (this.refreshWaiters === 0 && this.refreshController) {
+        const controller = this.refreshController;
+        this.refreshController = undefined;
+        this.refreshInFlight = undefined;
+        controller.abort();
+      }
     };
     if (!this.refreshInFlight) {
+      const controller = new AbortController();
+      this.refreshController = controller;
+      if (this.followerCount > 0) this.lastObservationController = controller;
+      const refreshSignal = AbortSignal.any([this.signal, controller.signal]);
       const refresh = (async () => {
         do {
-          if (!(await this.update(this.signal))) break;
-          this.signal.throwIfAborted();
+          if (!(await this.update(refreshSignal))) break;
+          refreshSignal.throwIfAborted();
         } while (this.refreshWaiters > 0);
         if (this.active) this.wakeIdleSleep();
       })().finally(() => {
+        if (this.refreshController === controller) this.refreshController = undefined;
         if (this.refreshInFlight === refresh) this.refreshInFlight = undefined;
       });
       void refresh.catch(() => {});
@@ -705,6 +718,10 @@ export class ApConversationSession implements AgentSession {
       if (this.followerCount === 0) {
         this.followController?.abort();
         this.followController = undefined;
+        if (this.refreshWaiters === 0) {
+          this.lastObservationController?.abort();
+          this.lastObservationController = undefined;
+        }
         loopToDrain = this.followLoop;
       }
       resolve();
