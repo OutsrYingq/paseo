@@ -278,11 +278,21 @@ export class ApConversations {
     }
   }
 
-  async events(conversationId: string, after: number, signal: AbortSignal, through?: number) {
+  async events(
+    conversationId: string,
+    after: number,
+    signal: AbortSignal,
+    through?: number,
+    waitMs?: number,
+  ) {
+    const wait =
+      through === undefined && waitMs !== undefined && Number.isFinite(waitMs)
+        ? Math.trunc(waitMs)
+        : 0;
     const page = await this.read(
       Page,
       signal,
-      `${segment(conversationId)}/events?after=${after}${through === undefined ? "" : `&through=${through}`}&delta=1`,
+      `${segment(conversationId)}/events?after=${after}${through === undefined ? "" : `&through=${through}`}&delta=1${wait > 0 ? `&waitMs=${wait}` : ""}`,
     );
     this.checkPage(page, after, through);
     return page;

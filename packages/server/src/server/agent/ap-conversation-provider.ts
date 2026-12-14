@@ -25,24 +25,26 @@ import type { AgentSession } from "./agent-sdk-types.js";
 import type { ProviderDefinition } from "./provider-registry.js";
 
 const ACTIVE_POLL_MS = 750;
+const ACTIVE_LONG_POLL_WAIT_MS = 4_000;
 const IDLE_POLL_MS = 3_000;
 const MAX_BACKOFF_MS = 10_000;
+const PASSIVE_PREEMPTED = Symbol("ap-passive-preempted");
 
 function errorBackoffMs(consecutiveFailures: number): number {
   return Math.min(ACTIVE_POLL_MS * 2 ** Math.min(consecutiveFailures - 1, 4), MAX_BACKOFF_MS);
 }
 
-function awaitWithSignal(
-  promise: Promise<void>,
+function awaitWithSignal<T>(
+  promise: Promise<T>,
   signal?: AbortSignal,
   onAbortEarly?: () => void,
-): Promise<void> {
+): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
     onAbortEarly?.();
     return Promise.reject(signal.reason);
   }
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       onAbortEarly?.();
       reject(signal.reason);
@@ -50,9 +52,9 @@ function awaitWithSignal(
     signal.addEventListener("abort", onAbort, { once: true });
     void (async () => {
       try {
-        await promise;
+        const value = await promise;
         signal.removeEventListener("abort", onAbort);
-        resolve();
+        resolve(value);
       } catch (error: unknown) {
         signal.removeEventListener("abort", onAbort);
         reject(error);
@@ -316,9 +318,11 @@ export class ApConversationSession implements AgentSession {
   private active: string | undefined;
   private observedActive: string | undefined;
   private lastNonUserRow?: string;
+  private opGeneration = 0;
+  private applyInFlight?: Promise<void>;
+  private passiveWaitController?: AbortController;
   private refreshInFlight?: Promise<void>;
   private refreshController?: AbortController;
-  private lastObservationController?: AbortController;
   private refreshWaiters = 0;
   private followerCount = 0;
   private followController?: AbortController;
@@ -506,25 +510,76 @@ export class ApConversationSession implements AgentSession {
     for (const row of this.timelineRows()) yield { type: "timeline", provider, ...row };
   }
 
-  private async update(signal: AbortSignal) {
+  private async update(signal: AbortSignal, gen: number, waitMs?: number): Promise<boolean> {
+    // Wait for any already-started commit to finish so this.cursor is up to date.
+    if (this.applyInFlight) {
+      await this.applyInFlight;
+      signal.throwIfAborted();
+      if (gen !== this.opGeneration) return false;
+    }
+
+    const requestCursor = this.cursor;
+    let fetched:
+      | { kind: "page"; page: { cursor: number; events: ApConversationEvent[] } }
+      | { kind: "snapshot"; snapshot: ApConversationSnapshot };
+    try {
+      const page = await this.api.events(this.id, requestCursor, signal, undefined, waitMs);
+      signal.throwIfAborted();
+      if (gen !== this.opGeneration) return false;
+      if (page.events.length === 0) return false;
+      fetched = { kind: "page", page };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (gen !== this.opGeneration) return false;
+      if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
+      const snapshot = await this.api.snapshot(this.id, signal);
+      signal.throwIfAborted();
+      if (gen !== this.opGeneration) return false;
+      fetched = { kind: "snapshot", snapshot };
+    }
+
+    const prev = this.applyInFlight ?? Promise.resolve();
+    const run = prev.then(() => this.commitUpdate(signal, gen, requestCursor, fetched));
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.applyInFlight = tail;
+    void tail.finally(() => {
+      if (this.applyInFlight === tail) this.applyInFlight = undefined;
+    });
+    return run;
+  }
+
+  private async commitUpdate(
+    signal: AbortSignal,
+    gen: number,
+    requestCursor: number,
+    fetched:
+      | { kind: "page"; page: { cursor: number; events: ApConversationEvent[] } }
+      | { kind: "snapshot"; snapshot: ApConversationSnapshot },
+  ): Promise<boolean> {
+    signal.throwIfAborted();
+    if (gen !== this.opGeneration) return false;
+    if (
+      fetched.kind === "page" &&
+      (requestCursor !== this.cursor || fetched.page.cursor < this.cursor)
+    ) {
+      return false;
+    }
+
     const permissions = new Map(this.pending);
     const usage = this.usage;
     const cacheWriteTokens = this.cacheWriteTokens;
     const thinkingLevel = this.thinkingLevel;
     let events: ApConversationEvent[];
     let replaced = false;
-    try {
-      const page = await this.api.events(this.id, this.cursor, signal);
-      signal.throwIfAborted();
-      if (page.events.length === 0) return false;
-      this.applyPage(page);
-      events = page.events;
-    } catch (error) {
-      if (!(error instanceof ApConversationError) || error.status !== 409) throw error;
-      const snapshot = await this.api.snapshot(this.id, signal);
-      signal.throwIfAborted();
-      this.load(snapshot);
-      events = snapshot.events;
+    if (fetched.kind === "page") {
+      this.applyPage(fetched.page);
+      events = fetched.page.events;
+    } else {
+      this.load(fetched.snapshot);
+      events = fetched.snapshot.events;
       replaced = true;
       this.emit({ type: "provider_history_replaced", provider, rows: [...this.timelineRows()] });
     }
@@ -532,8 +587,11 @@ export class ApConversationSession implements AgentSession {
     this.emitRunState();
     if (this.usage && !isDeepStrictEqual(usage, this.usage))
       this.emit({ type: "usage_updated", provider, usage: this.usage });
-    if (thinkingLevel !== this.thinkingLevel)
-      this.emit({ type: "model_changed", provider, runtimeInfo: await this.getRuntimeInfo() });
+    if (thinkingLevel !== this.thinkingLevel) {
+      const runtimeInfo = await this.getRuntimeInfo();
+      if (this.signal.aborted) return false;
+      this.emit({ type: "model_changed", provider, runtimeInfo });
+    }
     if (thinkingLevel !== this.thinkingLevel || cacheWriteTokens !== this.cacheWriteTokens)
       this.emit({ type: "session_metrics_updated", provider, metrics: this.metrics() });
     this.emitPermissionRequests(permissions);
@@ -628,9 +686,17 @@ export class ApConversationSession implements AgentSession {
     this.idleSleep?.abort();
   }
 
+  private preemptPassive() {
+    const controller = this.passiveWaitController;
+    if (!controller) return;
+    this.passiveWaitController = undefined;
+    controller.abort(PASSIVE_PREEMPTED);
+  }
+
   async refresh(owner?: AbortSignal) {
     owner?.throwIfAborted();
     this.signal.throwIfAborted();
+    this.preemptPassive();
     this.refreshWaiters++;
     let released = false;
     const release = () => {
@@ -647,11 +713,11 @@ export class ApConversationSession implements AgentSession {
     if (!this.refreshInFlight) {
       const controller = new AbortController();
       this.refreshController = controller;
-      if (this.followerCount > 0) this.lastObservationController = controller;
       const refreshSignal = AbortSignal.any([this.signal, controller.signal]);
+      const gen = ++this.opGeneration;
       const refresh = (async () => {
         do {
-          if (!(await this.update(refreshSignal))) break;
+          if (!(await this.update(refreshSignal, gen))) break;
           refreshSignal.throwIfAborted();
         } while (this.refreshWaiters > 0);
         if (this.active) this.wakeIdleSleep();
@@ -681,15 +747,84 @@ export class ApConversationSession implements AgentSession {
     this.followLoop = loop;
   }
 
+  private async sleepWithSignal(ms: number, signal: AbortSignal, wakeable = false) {
+    const idle = wakeable ? new AbortController() : undefined;
+    this.idleSleep = idle;
+    try {
+      await delay(ms, undefined, {
+        signal: idle ? AbortSignal.any([signal, idle.signal]) : signal,
+        ref: false,
+      });
+    } catch {
+      // Loop stopped or idle sleep woken by an active run.
+    } finally {
+      if (this.idleSleep === idle) this.idleSleep = undefined;
+    }
+  }
+
+  private async waitAfterPassivePoll(
+    consecutiveFailures: number,
+    useLongPoll: boolean,
+    startedAt: number,
+    signal: AbortSignal,
+  ) {
+    if (consecutiveFailures > 0) {
+      await this.sleepWithSignal(errorBackoffMs(consecutiveFailures), signal);
+      return;
+    }
+    if (!this.active) {
+      await this.sleepWithSignal(IDLE_POLL_MS, signal, true);
+      return;
+    }
+    if (!useLongPoll) {
+      await this.sleepWithSignal(ACTIVE_POLL_MS, signal);
+      return;
+    }
+    const elapsed = Math.max(0, Date.now() - startedAt);
+    if (elapsed < ACTIVE_POLL_MS) {
+      await this.sleepWithSignal(ACTIVE_POLL_MS - elapsed, signal);
+    }
+  }
+
   private async runFollowLoop(loopSignal: AbortSignal) {
     const signal = AbortSignal.any([loopSignal, this.signal]);
     let consecutiveFailures = 0;
     while (!signal.aborted) {
+      if (this.refreshInFlight) {
+        let refreshSucceeded = false;
+        try {
+          await awaitWithSignal(this.refreshInFlight, signal);
+          refreshSucceeded = true;
+          consecutiveFailures = 0;
+        } catch {
+          if (signal.aborted) break;
+        }
+        if (signal.aborted) break;
+        if (refreshSucceeded && !this.active) {
+          await this.sleepWithSignal(IDLE_POLL_MS, signal, true);
+        }
+        continue;
+      }
+
+      const useLongPoll = Boolean(this.active) && consecutiveFailures === 0;
+      const waitMs = useLongPoll ? ACTIVE_LONG_POLL_WAIT_MS : undefined;
+      const passiveController = new AbortController();
+      this.passiveWaitController = passiveController;
+      const passiveSignal = AbortSignal.any([signal, passiveController.signal]);
+      const gen = ++this.opGeneration;
+      const startedAt = Date.now();
+      let gotEvents = false;
+      const wasPreempted = () =>
+        passiveController.signal.aborted && passiveController.signal.reason === PASSIVE_PREEMPTED;
+
+      const pending = this.update(passiveSignal, gen, waitMs);
+      void pending.catch(() => {});
       try {
-        await this.refresh(signal);
+        gotEvents = await awaitWithSignal(pending, passiveSignal);
         consecutiveFailures = 0;
       } catch (error) {
         if (signal.aborted) break;
+        if (wasPreempted()) continue;
         consecutiveFailures++;
         if (consecutiveFailures === 1) {
           this.logger.warn(
@@ -697,29 +832,15 @@ export class ApConversationSession implements AgentSession {
             "AP conversation observation interrupted",
           );
         }
+      } finally {
+        if (this.passiveWaitController === passiveController) {
+          this.passiveWaitController = undefined;
+        }
       }
       if (signal.aborted) break;
-      let waitMs: number;
-      let idle: AbortController | undefined;
-      if (consecutiveFailures > 0) {
-        waitMs = errorBackoffMs(consecutiveFailures);
-      } else if (this.active) {
-        waitMs = ACTIVE_POLL_MS;
-      } else {
-        waitMs = IDLE_POLL_MS;
-        idle = new AbortController();
-      }
-      this.idleSleep = idle;
-      try {
-        await delay(waitMs, undefined, {
-          signal: idle ? AbortSignal.any([signal, idle.signal]) : signal,
-          ref: false,
-        });
-      } catch {
-        // Loop stopped or idle sleep woken by an active run.
-      } finally {
-        if (this.idleSleep === idle) this.idleSleep = undefined;
-      }
+      if (wasPreempted() || gotEvents) continue;
+
+      await this.waitAfterPassivePoll(consecutiveFailures, useLongPoll, startedAt, signal);
     }
   }
 
@@ -740,10 +861,6 @@ export class ApConversationSession implements AgentSession {
       if (this.followerCount === 0) {
         this.followController?.abort();
         this.followController = undefined;
-        if (this.refreshWaiters === 0) {
-          this.lastObservationController?.abort();
-          this.lastObservationController = undefined;
-        }
         loopToDrain = this.followLoop;
       }
       resolve();
@@ -828,9 +945,17 @@ export class ApConversationSession implements AgentSession {
     throw new Error("AP Run cancellation requires an admitted Host request");
   }
   async close() {
+    this.opGeneration++;
     this.stop.abort();
     this.followController?.abort();
+    this.passiveWaitController?.abort();
+    this.refreshController?.abort();
+    this.idleSleep?.abort();
     this.onClose();
-    await Promise.all([this.followLoop?.catch(() => {}), this.refreshInFlight?.catch(() => {})]);
+    await Promise.all([
+      this.followLoop?.catch(() => {}),
+      this.refreshInFlight?.catch(() => {}),
+      this.applyInFlight,
+    ]);
   }
 }

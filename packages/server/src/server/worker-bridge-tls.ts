@@ -22,7 +22,10 @@ export function bindWorkerBridgeTarget(
   return bound;
 }
 
-export async function workerBridgeAgent(target: WorkerBridgeTarget, signal?: AbortSignal): Promise<Agent> {
+export async function workerBridgeAgent(
+  target: WorkerBridgeTarget,
+  signal?: AbortSignal,
+): Promise<Agent> {
   const pool = pools.get(target);
   if (pool) return pool.get(signal);
   const options = await loadWorkerBridgeTlsOptions(target, signal);

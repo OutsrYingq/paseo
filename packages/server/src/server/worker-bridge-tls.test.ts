@@ -1,10 +1,11 @@
 import { once } from "node:events";
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createServer, request } from "node:https";
+import { Agent, createServer, request } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { TLSSocket } from "node:tls";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { PaseoAdmissionClient } from "./paseo-admission.js";
@@ -302,5 +303,215 @@ test("Explicit pool close immediately terminates both current and draining in-fl
   } finally {
     for (const res of pendingResponses) res.destroy();
     await ctx.close();
+  }
+});
+
+test("PaseoAdmissionClient decodes slow structured CP errors past 8s under the 10s timeout", async () => {
+  const worker = {
+    workerId: "ctr-000000000001",
+    serverId: "srv_000000000001",
+    password: "test-password",
+    workerProviders: ["omp"] as const,
+    target: {
+      url: "wss://worker.test/v1/process",
+      podUid: "pod-one",
+      tlsServerName: "worker.test",
+    },
+    conversations: async () => {
+      await delay(8_200);
+      return { status: 409, output: { code: "cursor_expired" } };
+    },
+  };
+  fixture.workers.set("slow.test", worker);
+  const client = await PaseoAdmissionClient.create(fixture.config);
+  const signal = new AbortController().signal;
+  try {
+    const response = await client.requestAgentConversations(
+      worker,
+      "/conv-1/events?after=0&delta=1&waitMs=4000",
+      signal,
+    );
+    expect(response).toEqual({ status: 409, output: { code: "cursor_expired" } });
+  } finally {
+    client.close();
+  }
+}, 20_000);
+
+test("MtlsConnectionPool preserves worker-bridge-tls DNS SAN, Pod UID URI SAN, and serverAuth EKU checks", async () => {
+  const files = fixture.config.bridgeDirectory;
+  const checkRejected = async (
+    label: string,
+    certUid: string,
+    certDns: string,
+    certUsage: string | null,
+    expectedPodUid: string,
+    expectedServerName: string,
+    expectedMessage: string,
+  ) => {
+    const dir = join(home, `tls-reject-${label}`);
+    await fixture.workerCertificate(dir, certUid, certDns, certUsage);
+    const [ca, cert, key] = await Promise.all(
+      ["ca.pem", "server.pem", "server.key"].map((file) => readFile(join(dir, file))),
+    );
+    const server = createServer(
+      { ca, cert, key, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3" },
+      (_req, res) => res.end("ok"),
+    );
+    const listening = once(server, "listening");
+    server.listen(0, "127.0.0.1");
+    await listening;
+    const authority = new AbortController();
+    const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const target = bindWorkerBridgeTarget(
+      {
+        url: baseUrl.replace("https:", "wss:") + "/v1/process",
+        podUid: expectedPodUid,
+        tlsServerName: expectedServerName,
+        workerCaFile: join(files, "worker-ca.pem"),
+        clientCertFile: join(files, "client.pem"),
+        clientKeyFile: join(files, "client.key"),
+      },
+      authority.signal,
+    );
+    try {
+      const agent = await workerBridgeAgent(target);
+      const result = new Promise<string>((resolve, reject) => {
+        request(baseUrl, { agent }, async (response) => {
+          try {
+            let body = "";
+            for await (const chunk of response) body += chunk;
+            resolve(body);
+          } catch (error) {
+            reject(error);
+          }
+        })
+          .once("error", reject)
+          .end();
+      });
+      await expect(result).rejects.toThrow(expectedMessage);
+    } finally {
+      authority.abort();
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
+  };
+
+  // DNS SAN mismatch (servername check).
+  await checkRejected(
+    "dns",
+    "pod-one",
+    "wrong-host.test",
+    "serverAuth",
+    "pod-one",
+    "expected-host.test",
+    "Worker bridge TLS hostname verification failed",
+  );
+  // Pod UID URI SAN mismatch.
+  await checkRejected(
+    "pod-uid",
+    "pod-other",
+    "pod-one.test",
+    "serverAuth",
+    "pod-one",
+    "pod-one.test",
+    "Worker bridge TLS identity verification failed",
+  );
+  // Missing serverAuth EKU (no EKU extension on leaf cert; passes OpenSSL, caught by worker-bridge-tls).
+  await checkRejected(
+    "eku",
+    "pod-one",
+    "pod-one.test",
+    null,
+    "pod-one",
+    "pod-one.test",
+    "Worker bridge TLS identity verification failed",
+  );
+});
+
+test("Node https.Agent with keepAlive and timeout does not prematurely destroy active streams or long-polls", async () => {
+  const dir = join(home, "worker-keepalive-timeout");
+  await fixture.workerCertificate(dir, "pod-one", "pod-one.test");
+  const [ca, cert, key] = await Promise.all(
+    ["ca.pem", "server.pem", "server.key"].map((file) => readFile(join(dir, file))),
+  );
+  const [clientCert, clientKey] = await Promise.all([
+    readFile(join(fixture.config.bridgeDirectory, "client.pem")),
+    readFile(join(fixture.config.bridgeDirectory, "client.key")),
+  ]);
+  const server = createServer(
+    { ca, cert, key, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3" },
+    (req, res) => {
+      if (req.url === "/stream") {
+        res.writeHead(200, { "content-type": "application/x-ndjson" });
+        res.write('{"seq":1}\n');
+        setTimeout(() => {
+          res.write('{"seq":2}\n');
+          res.end();
+        }, 300);
+        return;
+      }
+      if (req.url === "/long-poll") {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ cursor: 1, events: [] }));
+        }, 300);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+  );
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const agent = new Agent({
+    ca,
+    cert: clientCert,
+    key: clientKey,
+    minVersion: "TLSv1.3",
+    maxVersion: "TLSv1.3",
+    rejectUnauthorized: true,
+    keepAlive: true,
+    maxFreeSockets: 2,
+    timeout: 100,
+    servername: "pod-one.test",
+    checkServerIdentity: () => undefined,
+  });
+
+  const readBody = (path: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      request(`${baseUrl}${path}`, { agent }, async (response) => {
+        try {
+          let body = "";
+          for await (const chunk of response) body += chunk;
+          resolve({ status: response.statusCode ?? 0, body });
+        } catch (error) {
+          reject(error);
+        }
+      })
+        .once("error", reject)
+        .end();
+    });
+
+  try {
+    // Both active stream and long-poll exceed the 100ms Agent timeout by 3x without aborting.
+    const [streamResult, longPollResult] = await Promise.all([
+      readBody("/stream"),
+      readBody("/long-poll"),
+    ]);
+    expect(streamResult).toEqual({ status: 200, body: '{"seq":1}\n{"seq":2}\n' });
+    expect(longPollResult).toEqual({
+      status: 200,
+      body: JSON.stringify({ cursor: 1, events: [] }),
+    });
+  } finally {
+    agent.destroy();
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
   }
 });

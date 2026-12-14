@@ -1,5 +1,6 @@
 import { request } from "node:https";
 import type { IncomingMessage } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import type { WorkerBridgeTarget } from "../server/logical-host-config.js";
 import { workerBridgeAgent } from "../server/worker-bridge-tls.js";
 import type { TerminalWorkerConnection } from "./terminal-worker-client.js";
@@ -10,6 +11,13 @@ const capabilityHeader = "x-ap-terminal-codex-activity";
 const streamHeader = "x-ap-terminal-activity-stream";
 const stateMap = { running: "working", idle: "idle", "needs-input": "attention" } as const;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
+const RECONNECT_BACKOFF_MS = [250, 500, 1_000, 2_000, 5_000] as const;
+const STABLE_STREAM_MS = 5_000;
+const NON_RETRYABLE_STATUSES = new Set([401, 403, 404, 405, 409]);
+
+function reconnectDelayMs(attempt: number): number {
+  return RECONNECT_BACKOFF_MS[Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1)]!;
+}
 
 export function readApCodexActivityStreamKey(headers: IncomingMessage["headers"]) {
   const key = headers[streamHeader];
@@ -62,9 +70,33 @@ export function createApCodexActivity({
 }) {
   const settingsUrl = new URL("/v1/terminal/codex-hooks", url);
   const activityUrl = new URL("/v1/terminal/activity", url);
+  interface TunnelBinding {
+    readonly worker: TerminalWorkerConnection;
+    readonly key: string;
+    readonly owner: ActivityOwner;
+    readonly generation: number;
+    readonly onClose: () => void;
+  }
+
   let enabled = false;
-  let tunnel: { worker: TerminalWorkerConnection; key: string; owner: ActivityOwner } | undefined;
-  let stream: AbortController | undefined;
+  let generation = 0;
+  let tunnel: TunnelBinding | undefined;
+  let stream: { controller: AbortController; generation: number } | undefined;
+
+  function isCurrent(
+    current: TunnelBinding,
+    streamGeneration: number,
+    abort: AbortSignal,
+  ): boolean {
+    return (
+      !abort.aborted &&
+      enabled &&
+      tunnel === current &&
+      stream?.generation === streamGeneration &&
+      generation === streamGeneration &&
+      current.worker.connected
+    );
+  }
 
   async function openHttp(endpoint: URL, method: string, abort: AbortSignal, key?: string) {
     const opening = new AbortController();
@@ -97,59 +129,131 @@ export function createApCodexActivity({
     }
   }
 
-  async function consume(current: NonNullable<typeof tunnel>, controller: AbortController) {
-    const abort = AbortSignal.any([signal, controller.signal]);
-    const response = await openHttp(activityUrl, "GET", abort, current.key);
-    if (
-      response.statusCode !== 200 ||
-      response.headers["content-type"] !== "application/x-ndjson"
-    ) {
-      response.destroy();
-      return;
+  async function applyReportLine(
+    line: string,
+    current: TunnelBinding,
+    streamGeneration: number,
+    abort: AbortSignal,
+  ): Promise<"applied" | "ignored" | "invalid" | "stop"> {
+    if (!isCurrent(current, streamGeneration, abort)) return "stop";
+    const report = parseReport(line);
+    if (!report) return "invalid";
+    if (current.owner.validateTerminalActivityToken(report.terminalId, report.token) !== "valid") {
+      return "ignored";
     }
-    let pending = "";
-    response.setEncoding("utf8");
-    for await (const chunk of response) {
-      pending += String(chunk);
-      let newline: number;
-      while ((newline = pending.indexOf("\n")) !== -1) {
-        if (
-          newline > 512 ||
-          abort.aborted ||
-          !enabled ||
-          tunnel !== current ||
-          !current.worker.connected
-        )
-          return;
-        const report = parseReport(pending.slice(0, newline));
-        pending = pending.slice(newline + 1);
-        if (!report) return;
-        if (
-          current.owner.validateTerminalActivityToken(report.terminalId, report.token) === "valid"
-        ) {
-          // Use the owner of this actual v7 connection, never search across hosts.
-          await current.owner.setTerminalActivity(report.terminalId, stateMap[report.state]);
-        }
+    if (!isCurrent(current, streamGeneration, abort)) return "stop";
+    // Use the owner of this actual v7 connection, never search across hosts.
+    await current.owner.setTerminalActivity(report.terminalId, stateMap[report.state]);
+    if (!isCurrent(current, streamGeneration, abort)) return "stop";
+    return "applied";
+  }
+
+  async function consume(
+    current: TunnelBinding,
+    streamGeneration: number,
+    abort: AbortSignal,
+  ): Promise<{ outcome: "retry" | "stop"; resetBackoff: boolean }> {
+    const response = await openHttp(activityUrl, "GET", abort, current.key);
+    let appliedAny = false;
+    let openedAt: number | undefined;
+    const retryResult = () => ({
+      outcome: "retry" as const,
+      resetBackoff:
+        appliedAny || (openedAt !== undefined && Date.now() - openedAt >= STABLE_STREAM_MS),
+    });
+    try {
+      if (
+        response.statusCode !== 200 ||
+        response.headers["content-type"] !== "application/x-ndjson"
+      ) {
+        const stop =
+          response.statusCode !== undefined && NON_RETRYABLE_STATUSES.has(response.statusCode);
+        return { outcome: stop ? "stop" : "retry", resetBackoff: false };
       }
-      if (pending.length > 512) return;
+      openedAt = Date.now();
+      let pending = "";
+      response.setEncoding("utf8");
+      for await (const chunk of response) {
+        pending += String(chunk);
+        let newline: number;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          if (newline > 512) return retryResult();
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          const status = await applyReportLine(line, current, streamGeneration, abort);
+          if (status === "stop") return { outcome: "stop", resetBackoff: false };
+          if (status === "invalid") return retryResult();
+          if (status === "applied") appliedAny = true;
+        }
+        if (pending.length > 512) return retryResult();
+      }
+      return retryResult();
+    } catch {
+      // Activity is best effort; never log a stream line, token, or request headers.
+      return retryResult();
+    } finally {
+      response.destroy();
     }
   }
 
+  async function runStreamLoop(
+    current: TunnelBinding,
+    controller: AbortController,
+    streamGeneration: number,
+  ) {
+    const abort = AbortSignal.any([signal, controller.signal]);
+    let attempt = 0;
+    while (isCurrent(current, streamGeneration, abort)) {
+      let result: { outcome: "retry" | "stop"; resetBackoff: boolean };
+      try {
+        result = await consume(current, streamGeneration, abort);
+      } catch {
+        // Activity is best effort; never log a stream line, token, or request headers.
+        result = { outcome: "retry", resetBackoff: false };
+      }
+      if (result.outcome === "stop" || !isCurrent(current, streamGeneration, abort)) {
+        return;
+      }
+      if (result.resetBackoff) {
+        attempt = 0;
+      }
+      const waitMs = reconnectDelayMs(attempt);
+      attempt++;
+      try {
+        await delay(waitMs, undefined, { signal: abort, ref: false });
+      } catch {
+        return;
+      }
+    }
+  }
+
+  function clearTunnel() {
+    const prior = tunnel;
+    if (!prior) return;
+    tunnel = undefined;
+    prior.worker.off("close", prior.onClose);
+  }
+
   function stopStream() {
-    stream?.abort();
+    generation++;
+    const active = stream;
     stream = undefined;
+    active?.controller.abort();
   }
 
   function startStream() {
     if (stream || !enabled || !tunnel?.worker.connected || signal.aborted) return;
+    const current = tunnel;
     const controller = new AbortController();
-    stream = controller;
-    void consume(tunnel, controller)
+    const streamGeneration = ++generation;
+    const active = { controller, generation: streamGeneration };
+    stream = active;
+    void runStreamLoop(current, controller, streamGeneration)
       .catch(() => {
         // Activity is best effort; never log a stream line, token, or request headers.
       })
       .finally(() => {
-        if (stream === controller) stream = undefined;
+        if (stream === active) stream = undefined;
       });
   }
 
@@ -184,17 +288,28 @@ export function createApCodexActivity({
     },
     bind(worker: TerminalWorkerConnection, key: string | null, owner: ActivityOwner) {
       stopStream();
-      tunnel = key ? { worker, key, owner } : undefined;
-      worker.on("close", () => {
-        if (tunnel?.worker !== worker) return;
+      clearTunnel();
+      if (!key) return;
+      const bindingGeneration = ++generation;
+      const onClose = () => {
+        if (tunnel !== binding) return;
         stopStream();
-        tunnel = undefined;
-      });
+        clearTunnel();
+      };
+      const binding: TunnelBinding = {
+        worker,
+        key,
+        owner,
+        generation: bindingGeneration,
+        onClose,
+      };
+      tunnel = binding;
+      worker.on("close", onClose);
       startStream();
     },
     close() {
       stopStream();
-      tunnel = undefined;
+      clearTunnel();
     },
   };
 }
