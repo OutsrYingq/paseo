@@ -22,6 +22,8 @@ export interface TerminalWorkerConnection {
   disconnect(): void;
   on(event: "message", listener: (message: TerminalWorkerToParentMessage) => void): this;
   on(event: "close", listener: () => void): this;
+  off(event: "message", listener: (message: TerminalWorkerToParentMessage) => void): this;
+  off(event: "close", listener: () => void): this;
 }
 
 export class TerminalWorkerConnectError extends Error {

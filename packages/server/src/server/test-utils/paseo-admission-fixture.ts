@@ -31,7 +31,7 @@ type Worker = Pick<
     suffix: string,
     method: string,
     body: string,
-  ) => { status: number; output: object };
+  ) => { status: number; output: object } | Promise<{ status: number; output: object }>;
 };
 
 export interface PaseoAdmissionFixture {
@@ -43,7 +43,7 @@ export interface PaseoAdmissionFixture {
   rotateBridgeIdentity(): Promise<void>;
   publishWorkerStates(): void;
   disconnectWorkerStateStreams(): void;
-  workerCertificate(dir: string, uid: string, dns?: string): Promise<void>;
+  workerCertificate(dir: string, uid: string, dns?: string, usage?: string | null): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -68,7 +68,13 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     "basicConstraints=critical,CA:TRUE",
   );
 
-  async function issue(dir: string, name: string, extension: string, usage: string, ext = "pem") {
+  async function issue(
+    dir: string,
+    name: string,
+    extension: string,
+    usage: string | null,
+    ext = "pem",
+  ) {
     await openssl(
       dir,
       "req",
@@ -82,8 +88,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       `/CN=${name}`,
       "-addext",
       `subjectAltName=${extension}`,
-      "-addext",
-      `extendedKeyUsage=${usage}`,
+      ...(usage ? ["-addext", `extendedKeyUsage=${usage}`] : []),
     );
     await openssl(
       dir,
@@ -184,7 +189,7 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
       }
       let body = "";
       for await (const chunk of request) body += chunk;
-      const { status, output } = worker.conversations(suffix!, request.method!, body);
+      const { status, output } = await worker.conversations(suffix!, request.method!, body);
       reply(status, output);
       return;
     }
@@ -269,9 +274,14 @@ export async function createPaseoAdmissionFixture(root: string): Promise<PaseoAd
     rotateBridgeIdentity() {
       return issue(bridgeDirectory, "client", `URI:${bridgeUri}/central`, "clientAuth");
     },
-    async workerCertificate(dir: string, uid: string, dns = `${uid}.test`) {
+    async workerCertificate(
+      dir: string,
+      uid: string,
+      dns = `${uid}.test`,
+      usage: string | null = "serverAuth",
+    ) {
       await mkdir(dir);
-      await issue(dir, "server", `DNS:${dns},URI:${bridgeUri}/worker/${uid}`, "serverAuth");
+      await issue(dir, "server", `DNS:${dns},URI:${bridgeUri}/worker/${uid}`, usage);
       await copyFile(join(tlsDirectory, "ca.crt"), join(dir, "ca.pem"));
     },
     async close() {

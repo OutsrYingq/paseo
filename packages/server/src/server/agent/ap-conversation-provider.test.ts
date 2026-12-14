@@ -723,7 +723,8 @@ test("idle AP follow polls less often and returns to the active cadence after an
     expect(events).toContainEqual({ type: "turn_started", provider: "ap-custom", turnId: "run" });
     const afterCatchup = calls.length;
     await vi.advanceTimersByTimeAsync(750);
-    expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1&delta=1"]);
+    expect(calls[0]).toBe("/conversation/events?after=0&delta=1");
+    expect(calls.slice(afterCatchup)).toEqual(["/conversation/events?after=1&delta=1&waitMs=4000"]);
   } finally {
     owner.abort();
     await follow;
@@ -848,7 +849,8 @@ test("follower A disconnecting mid-refresh does not abort follower B's shared re
     const followSession = new ApConversationSession(
       new ApConversations(async (suffix, signal) => {
         signals.push(signal);
-        if (suffix === "/conversation/events?after=0&delta=1") return secondPage.promise;
+        if (suffix === "/conversation/events?after=0&delta=1&waitMs=4000")
+          return secondPage.promise;
         return { status: 200, output: { cursor: 1, events: [] } };
       }),
       {
@@ -984,7 +986,7 @@ test("resumeSession replacing an existing session stops the old observer and pro
         };
       }
       eventPolls++;
-      if (deliverDelta && suffix === "/conversation/events?after=0&delta=1") {
+      if (deliverDelta && suffix === "/conversation/events?after=0&delta=1&waitMs=4000") {
         return {
           status: 200,
           output: {
@@ -1403,6 +1405,455 @@ test("AP assistant textDelta streams incrementally, finalizes usage without repl
       await reopened.close();
     }
   } finally {
+    await session.close();
+  }
+});
+
+test("ApConversations.events appends waitMs only for positive waits without through, never on snapshot backfill or refresh", async () => {
+  const signal = new AbortController().signal;
+  const seen: string[] = [];
+  const api = new ApConversations(async (suffix) => {
+    seen.push(suffix);
+    if (suffix === "/conversation?delta=1") {
+      return {
+        status: 200,
+        output: {
+          conversationId: "conversation",
+          definitionId: "reports",
+          cursor: 1,
+          snapshotCursor: 2,
+          runs: [],
+          events: [{ type: "assistant", id: "a", runId: "run", seq: 1, text: "hi" }],
+        },
+      };
+    }
+    if (suffix === "/conversation/events?after=1&through=2&delta=1") {
+      return {
+        status: 200,
+        output: {
+          cursor: 2,
+          events: [{ type: "assistant", id: "a", runId: "run", seq: 2, textDelta: "!" }],
+        },
+      };
+    }
+    return { status: 200, output: { cursor: 2, events: [] } };
+  });
+
+  await api.snapshot("conversation", signal);
+  await api.events("conversation", 2, signal);
+  await api.events("conversation", 2, signal, undefined, 0);
+  await api.events("conversation", 2, signal, undefined, -100);
+  await api.events("conversation", 2, signal, undefined, 0.9);
+  await api.events("conversation", 2, signal, undefined, Number.NaN);
+  await api.events("conversation", 2, signal, 2, 4_000);
+  await api.events("conversation", 2, signal, undefined, 4_000.8);
+
+  expect(seen).toEqual([
+    "/conversation?delta=1",
+    "/conversation/events?after=1&through=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+    "/conversation/events?after=2&delta=1",
+    "/conversation/events?after=2&through=2&delta=1",
+    "/conversation/events?after=2&delta=1&waitMs=4000",
+  ]);
+});
+
+test("active follow long-polls with 4s waitMs, loops immediately after >=750ms or events, and prevents older-CP 0ms tight-loop spin", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const owner = new AbortController();
+  const seen: string[] = [];
+  let mode: "fast-empty" | "slow-empty" | "clamped-empty" | "event" = "fast-empty";
+  let seq = 0;
+
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix, signal) => {
+      seen.push(suffix);
+      if (mode === "fast-empty") {
+        return { status: 200, output: { cursor: seq, events: [] } };
+      }
+      if (mode === "clamped-empty") {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 200);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+        return { status: 200, output: { cursor: seq, events: [] } };
+      }
+      if (mode === "slow-empty") {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 4_000);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+        return { status: 200, output: { cursor: seq, events: [] } };
+      }
+      seq++;
+      mode = "slow-empty";
+      return {
+        status: 200,
+        output: {
+          cursor: seq,
+          events: [{ type: "assistant", id: "a", runId: "run", seq, textDelta: "chunk" }],
+        },
+      };
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    owner.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+
+  const follow = session.follow(owner.signal);
+  try {
+    // Older CP ignores waitMs and returns empty in 0ms: sleeps full 750ms instead of spinning.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toEqual(["/conversation/events?after=0&delta=1&waitMs=4000"]);
+    await vi.advanceTimersByTimeAsync(749);
+    expect(seen).toHaveLength(1);
+
+    // CP clamped waitMs to 200ms and returned empty: sleeps remaining 550ms (750 - 200).
+    mode = "clamped-empty";
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(549);
+    expect(seen).toHaveLength(2);
+
+    // CP held full 4s long-poll and returned empty: elapsed >= 750ms -> loops immediately (0ms sleep).
+    mode = "slow-empty";
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seen).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(seen).toHaveLength(4);
+
+    // Next long-poll returns a non-empty chunk: loops immediately (0ms sleep) to wait for next chunk.
+    mode = "event";
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(seen).toHaveLength(6);
+    expect(seen[4]).toBe("/conversation/events?after=0&delta=1&waitMs=4000");
+    expect(seen[5]).toBe("/conversation/events?after=1&delta=1&waitMs=4000");
+  } finally {
+    owner.abort();
+    await follow;
+    await session.close();
+    vi.useRealTimers();
+  }
+});
+
+test("explicit refresh preempts passive long-poll without error backoff and ignores late textDelta or 409 responses", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const host = new AbortController();
+  const follower = new AbortController();
+  const requests: { suffix: string; signal: AbortSignal }[] = [];
+  const passiveFirst = Promise.withResolvers<{ status: number; output: unknown }>();
+  const passiveSecond = Promise.withResolvers<{ status: number; output: unknown }>();
+  const refreshHold = Promise.withResolvers<void>();
+  let passiveCount = 0;
+
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix, signal) => {
+      requests.push({ suffix, signal });
+      if (suffix.includes("waitMs=")) {
+        passiveCount++;
+        if (passiveCount === 1) return passiveFirst.promise;
+        if (passiveCount === 2) return passiveSecond.promise;
+        return new Promise(() => {});
+      }
+      if (suffix === "/conversation/events?after=0&delta=1") {
+        await refreshHold.promise;
+        return {
+          status: 200,
+          output: {
+            cursor: 1,
+            events: [{ type: "assistant", id: "a", runId: "run", seq: 1, textDelta: "Hello" }],
+          },
+        };
+      }
+      if (suffix === "/conversation/events?after=1&delta=1") {
+        return { status: 200, output: { cursor: 1, events: [] } };
+      }
+      if (suffix === "/conversation/events?after=2&delta=1") {
+        return { status: 200, output: { cursor: 2, events: [] } };
+      }
+      throw new Error(`Unexpected suffix: ${suffix}`);
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+
+  const streamed: AgentStreamEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  const follow = session.follow(follower.signal);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.suffix).toBe("/conversation/events?after=0&delta=1&waitMs=4000");
+
+    // Explicit refresh preempts the passive long-poll immediately and does NOT pass waitMs.
+    const refreshPromise = session.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests[0]?.signal.aborted).toBe(true);
+    expect(requests[1]?.suffix).toBe("/conversation/events?after=0&delta=1");
+
+    // Passive follow must NOT start another passive long-poll while refreshInFlight is active.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests).toHaveLength(2);
+
+    // Late resolution of the preempted passive long-poll with duplicate textDelta MUST be discarded.
+    passiveFirst.resolve({
+      status: 200,
+      output: {
+        cursor: 1,
+        events: [{ type: "assistant", id: "a", runId: "run", seq: 1, textDelta: "Hello" }],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamed.filter((event) => event.type === "timeline")).toEqual([]);
+
+    // Complete explicit refresh: applies "Hello" once and passive loop immediately resumes long-poll
+    // with waitMs=4000 (proving preemption did NOT increment consecutiveFailures!).
+    refreshHold.resolve();
+    await refreshPromise;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.map((r) => r.suffix)).toEqual([
+      "/conversation/events?after=0&delta=1&waitMs=4000",
+      "/conversation/events?after=0&delta=1",
+      "/conversation/events?after=1&delta=1",
+      "/conversation/events?after=1&delta=1&waitMs=4000",
+    ]);
+
+    // Preempt second passive long-poll and resolve it late with 409: must NOT trigger snapshot or move cursor back.
+    const refresh2 = session.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests[3]?.signal.aborted).toBe(true);
+    passiveSecond.resolve({ status: 409, output: {} });
+    await refresh2;
+    await vi.advanceTimersByTimeAsync(0);
+
+    // History has "Hello" exactly once (no double-appended textDelta) and no spurious 409 replacement.
+    expect(streamed.some((event) => event.type === "provider_history_replaced")).toBe(false);
+    expect(await Array.fromAsync(readHistoryItems(session))).toEqual([
+      { type: "assistant_message", messageId: "a", text: "Hello" },
+    ]);
+  } finally {
+    refreshHold.resolve();
+    passiveFirst.resolve({ status: 200, output: { cursor: 0, events: [] } });
+    passiveSecond.resolve({ status: 200, output: { cursor: 1, events: [] } });
+    follower.abort();
+    await follow;
+    await session.close();
+    vi.useRealTimers();
+  }
+});
+
+test("last follower leaving cancels only passive work while explicit refresh survives and close cancels both", async () => {
+  const host = new AbortController();
+  const follower = new AbortController();
+  const passiveStarted = Promise.withResolvers<AbortSignal>();
+  const refreshStarted = Promise.withResolvers<AbortSignal>();
+  const releaseRefresh = Promise.withResolvers<{ status: number; output: unknown }>();
+  const closeRefreshStarted = Promise.withResolvers<AbortSignal>();
+
+  let refreshCall = 0;
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix, signal) => {
+      if (suffix.includes("waitMs=")) {
+        passiveStarted.resolve(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      refreshCall++;
+      if (refreshCall === 1) {
+        refreshStarted.resolve(signal);
+        return releaseRefresh.promise;
+      }
+      if (refreshCall === 2) {
+        return { status: 200, output: { cursor: 1, events: [] } };
+      }
+      closeRefreshStarted.resolve(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+
+  const follow = session.follow(follower.signal);
+  try {
+    const passiveSignal = await passiveStarted.promise;
+    const explicitRefresh = session.refresh();
+    const refreshSignal = await refreshStarted.promise;
+    expect(passiveSignal.aborted).toBe(true);
+    expect(refreshSignal.aborted).toBe(false);
+
+    // Last follower leaves while explicit refresh is in flight: explicit refresh must NOT abort.
+    follower.abort();
+    await follow;
+    expect(refreshSignal.aborted).toBe(false);
+
+    releaseRefresh.resolve({
+      status: 200,
+      output: {
+        cursor: 1,
+        events: [{ type: "assistant", id: "m1", runId: "run", seq: 1, text: "survived" }],
+      },
+    });
+    await explicitRefresh;
+    expect(await Array.fromAsync(readHistoryItems(session))).toEqual([
+      { type: "assistant_message", messageId: "m1", text: "survived" },
+    ]);
+
+    // close() cancels any in-flight explicit refresh.
+    const closingRefresh = session.refresh();
+    const closeSignal = await closeRefreshStarted.promise;
+    await session.close();
+    expect(closeSignal.aborted).toBe(true);
+    await expect(closingRefresh).rejects.toThrow();
+  } finally {
+    releaseRefresh.resolve({ status: 200, output: { cursor: 0, events: [] } });
+    follower.abort();
+    await follow;
+    await session.close();
+  }
+});
+
+test("passive long-poll reuses the full update emission path including permissions, usage, model_changed, and 409 recovery", async () => {
+  const host = new AbortController();
+  const follower = new AbortController();
+  let step = 0;
+  const session = new ApConversationSession(
+    new ApConversations(async (suffix, signal) => {
+      if (suffix === "/conversation?delta=1") {
+        return {
+          status: 200,
+          output: {
+            conversationId: "conversation",
+            definitionId: "reports",
+            activeRunId: undefined,
+            cursor: 3,
+            snapshotCursor: 3,
+            runs: [{ runId: "run", status: "succeeded" }],
+            events: [
+              { type: "assistant", id: "ans", runId: "run", seq: 1, text: "Done" },
+              {
+                type: "run",
+                id: "run",
+                runId: "run",
+                seq: 3,
+                status: "succeeded",
+              },
+            ],
+          },
+        };
+      }
+      step++;
+      if (step === 1) {
+        expect(suffix).toBe("/conversation/events?after=0&delta=1&waitMs=4000");
+        return {
+          status: 200,
+          output: {
+            cursor: 2,
+            events: [
+              {
+                type: "assistant",
+                id: "ans",
+                runId: "run",
+                seq: 1,
+                textDelta: "Done",
+                usage: {
+                  inputTokens: 10,
+                  outputTokens: 5,
+                  cacheWriteTokens: 3,
+                  thinkingLevel: "high",
+                },
+              },
+              { ...pendingReport, seq: 2 },
+            ],
+          },
+        };
+      }
+      if (step === 2) {
+        expect(suffix).toBe("/conversation/events?after=2&delta=1&waitMs=4000");
+        return { status: 409, output: {} };
+      }
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }),
+    {
+      conversationId: "conversation",
+      definitionId: "reports",
+      activeRunId: "run",
+      cursor: 0,
+      snapshotCursor: 0,
+      runs: [],
+      events: [],
+    },
+    host.signal,
+    pino({ enabled: false }),
+    () => {},
+  );
+
+  const streamed: AgentStreamEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  const follow = session.follow(follower.signal);
+  try {
+    await expect.poll(() => streamed.some((event) => event.type === "turn_completed")).toBe(true);
+    expect(streamed.some((event) => event.type === "permission_requested")).toBe(true);
+    expect(streamed.some((event) => event.type === "usage_updated")).toBe(true);
+    expect(streamed.some((event) => event.type === "model_changed")).toBe(true);
+    expect(streamed.some((event) => event.type === "session_metrics_updated")).toBe(true);
+    expect(streamed.some((event) => event.type === "provider_history_replaced")).toBe(true);
+    expect(streamed.some((event) => event.type === "provider_permission_withdrawn")).toBe(true);
+  } finally {
+    follower.abort();
+    await follow;
     await session.close();
   }
 });

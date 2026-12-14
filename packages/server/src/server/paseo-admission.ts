@@ -9,7 +9,7 @@ import type { LogicalHost } from "./logical-hosts.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import { MtlsConnectionPool } from "./mtls-connection-pool.js";
 
-const REQUEST_TIMEOUT_MS = 8_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const WorkerId = z.string().regex(/^ctr-[a-f0-9]{12}$/);
 const Revision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
