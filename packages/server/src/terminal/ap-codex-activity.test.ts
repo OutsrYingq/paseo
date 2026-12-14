@@ -315,23 +315,42 @@ test("generation isolation guards stale in-flight setTerminalActivity RPCs and c
 
   const worker1 = new FakeWorkerConnection();
   const worker2 = new FakeWorkerConnection();
-  const terminalState = new Map<string, string>();
+  // Model ordered v7 IPC on worker1 (sent -> committed in FIFO order -> ACK may return late)
+  // vs isolated per-connection owner state on worker2.
+  const worker1Committed: string[] = [];
+  const worker1State = new Map<string, string>();
+  const worker2State = new Map<string, string>();
+  const acked: string[] = [];
   const owner1 = {
     validateTerminalActivityToken: () => "valid" as const,
     setTerminalActivity: async (terminalId: string, state: string) => {
       calls.push({ owner: "owner1", terminalId, state });
-      terminalState.set(terminalId, state);
+      // Ordered v7 channel commits this state before any later request on worker1,
+      // while its ACK stays in flight until releaseFirstRpc resolves.
+      worker1Committed.push(`owner1:${state}`);
+      worker1State.set(terminalId, state);
       if (calls.length === 1) {
         firstRpcStarted.resolve();
         await releaseFirstRpc.promise;
       }
+      acked.push(`owner1:${state}`);
+    },
+  };
+  const owner1Rotated = {
+    validateTerminalActivityToken: () => "valid" as const,
+    setTerminalActivity: async (terminalId: string, state: string) => {
+      calls.push({ owner: "owner1Rotated", terminalId, state });
+      worker1Committed.push(`owner1Rotated:${state}`);
+      worker1State.set(terminalId, state);
+      acked.push(`owner1Rotated:${state}`);
     },
   };
   const owner2 = {
     validateTerminalActivityToken: () => "valid" as const,
     setTerminalActivity: async (terminalId: string, state: string) => {
       calls.push({ owner: "owner2", terminalId, state });
-      terminalState.set(terminalId, state);
+      worker2State.set(terminalId, state);
+      acked.push(`owner2:${state}`);
     },
   };
   const activity = createApCodexActivity({
@@ -349,24 +368,22 @@ test("generation isolation guards stale in-flight setTerminalActivity RPCs and c
     await firstRpcStarted.promise;
 
     // Rebind on the SAME worker replaces the close listener without leaking a duplicate.
-    activity.bind(worker1, VALID_KEY_2, owner2);
+    // The new stream's "attention" commits and ACKs while owner1's earlier ACK is still pending.
+    activity.bind(worker1, VALID_KEY_2, owner1Rotated);
     expect(worker1.listenerCount("close")).toBe(1);
+    await expect.poll(() => acked).toEqual(["owner1Rotated:attention"]);
 
-    // Release old stream's in-flight RPC: line 2 ("idle") MUST NOT be dispatched to owner1,
-    // and the final terminal activity state must remain owner2's "attention".
+    // Now release the old stream's late ACK: line 2 ("idle") MUST NOT be dispatched,
+    // and worker1's committed state remains "attention".
     releaseFirstRpc.resolve();
-    await expect
-      .poll(() => calls)
-      .toEqual([
-        { owner: "owner1", terminalId: "term-1", state: "working" },
-        { owner: "owner2", terminalId: "term-1", state: "attention" },
-      ]);
+    await expect.poll(() => acked).toEqual(["owner1Rotated:attention", "owner1:working"]);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(calls).toEqual([
       { owner: "owner1", terminalId: "term-1", state: "working" },
-      { owner: "owner2", terminalId: "term-1", state: "attention" },
+      { owner: "owner1Rotated", terminalId: "term-1", state: "attention" },
     ]);
-    expect(terminalState.get("term-1")).toBe("attention");
+    expect(worker1Committed).toEqual(["owner1:working", "owner1Rotated:attention"]);
+    expect(worker1State.get("term-1")).toBe("attention");
 
     // Rebind to a different worker removes worker1's listener; worker1 closing must not affect worker2.
     activity.bind(worker2, VALID_KEY_2, owner2);
@@ -374,6 +391,7 @@ test("generation isolation guards stale in-flight setTerminalActivity RPCs and c
     expect(worker2.listenerCount("close")).toBe(1);
 
     worker1.disconnect();
+    await expect.poll(() => worker2State.get("term-1")).toBe("attention");
     await expect.poll(() => seenKeys.length).toBeGreaterThanOrEqual(3);
 
     // Binding with null key or calling close() removes worker2's close listener.

@@ -74,7 +74,6 @@ export function createApCodexActivity({
     readonly worker: TerminalWorkerConnection;
     readonly key: string;
     readonly owner: ActivityOwner;
-    readonly generation: number;
     readonly onClose: () => void;
   }
 
@@ -290,7 +289,6 @@ export function createApCodexActivity({
       stopStream();
       clearTunnel();
       if (!key) return;
-      const bindingGeneration = ++generation;
       const onClose = () => {
         if (tunnel !== binding) return;
         stopStream();
@@ -300,7 +298,6 @@ export function createApCodexActivity({
         worker,
         key,
         owner,
-        generation: bindingGeneration,
         onClose,
       };
       tunnel = binding;
