@@ -375,7 +375,11 @@ interface CodexAppServerProcessPort {
 interface CodexAppServerAgentDeps {
   appServerProcess?: CodexAppServerProcessPort;
   observeModelUsage?: ModelUsageObserver;
-  workerBridge?: { launch: (input: WorkerLaunch) => NativeRpcProcess; startupKey: string };
+  workerBridge?: {
+    launch: (input: WorkerLaunch) => NativeRpcProcess;
+    startupKey: string;
+    podUid?: string;
+  };
   environment?: Record<string, string>;
   runtimeSettings?: ProviderRuntimeSettings;
   /** Where update checks learn the newest release; defaults to Codex's own release sources. */
@@ -8528,6 +8532,7 @@ const WORKER_CODEX_CAPABILITIES: AgentCapabilityFlags = {
 
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
+  readonly catalogRefresh?: AgentClient["catalogRefresh"];
   readonly listControls?: AgentClient["listControls"];
   get capabilities(): AgentCapabilityFlags {
     return this.deps.workerBridge ? WORKER_CODEX_CAPABILITIES : CODEX_APP_SERVER_CAPABILITIES;
@@ -8575,7 +8580,10 @@ export class CodexAppServerAgentClient implements AgentClient {
     private readonly runtimeSettings?: ProviderRuntimeSettings,
     private readonly deps: CodexAppServerAgentDeps = {},
   ) {
-    if (deps.workerBridge) this.listControls = (config) => this.listWorkerDraftControls(config);
+    if (deps.workerBridge) {
+      this.listControls = (config) => this.listWorkerDraftControls(config);
+      this.catalogRefresh = "on_demand";
+    }
   }
 
   private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
@@ -8964,20 +8972,25 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
-    if (this.deps.workerBridge && _options.scope === "workspace") return _options.cwd;
+    if (this.deps.workerBridge) return "worker-host";
     // This client discovers through host configuration, independent of project cwd.
     return "host";
+  }
+
+  async getCatalogBinaryFingerprint(): Promise<string | undefined> {
+    return this.deps.workerBridge ? this.deps.workerBridge.podUid : undefined;
   }
 
   async fetchCatalog(
     _options: FetchCatalogOptions,
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
+    // Worker catalogs are shared across the Host; always probe from /workspace so a missing
+    // subdir or project-local .codex/config.toml cannot poison other workspaces or Settings.
+    let workerCwd = _options.scope === "workspace" ? _options.cwd : undefined;
+    if (this.deps.workerBridge) workerCwd = "/workspace";
     const [models, autoReviewEnabled] = await Promise.all([
-      this.fetchModelsFromAppServer(
-        context,
-        _options.scope === "workspace" ? _options.cwd : undefined,
-      ),
+      this.fetchModelsFromAppServer(context, workerCwd),
       runProviderRefreshActivity(context, "version", () =>
         this.resolveAutoReviewEnabled(context?.signal),
       ),

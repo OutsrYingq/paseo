@@ -2075,6 +2075,14 @@ export class VoiceAssistantWebSocketServer {
     }
     pending.identity.sessionId = connection.session.getSessionId();
     this.sendHelloResponse(ws, connection.session, message);
+    if (pending.logicalHost && connection.lifecycle === "reconnectable") {
+      this.scheduleWorkerCatalogWarmUp(
+        pending.logicalHost,
+        message,
+        admitted.permissions,
+        connection.connectionLogger,
+      );
+    }
     connection.connectionLogger.info(
       {
         ...toConnectionLogFields(pending.identity),
@@ -2310,6 +2318,14 @@ export class VoiceAssistantWebSocketServer {
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
     this.sendHelloResponse(ws, existing.session, message);
+    if (existing.logicalHost) {
+      this.scheduleWorkerCatalogWarmUp(
+        existing.logicalHost,
+        message,
+        pending.admission!.permissions,
+        pending.connectionLogger,
+      );
+    }
     pending.connectionLogger.info(
       {
         ...toConnectionLogFields(pending.identity),
@@ -2318,6 +2334,24 @@ export class VoiceAssistantWebSocketServer {
       },
       "Client connected via hello",
     );
+  }
+
+  private scheduleWorkerCatalogWarmUp(
+    host: LogicalHost,
+    message: WSHelloMessage,
+    permissions: readonly DaemonPermission[],
+    logger: pino.Logger,
+  ): void {
+    if (message.clientType !== "browser" && message.clientType !== "mobile") return;
+    if (!permissions.includes("daemon.read")) return;
+    const runtime = host.getWorkerRuntime();
+    if (!runtime) return;
+    const authority = new WorkerAuthority(host, permissions);
+    void host
+      .track(workerAdmission.run(authority, () => runtime.warmUpNativeProviderCatalogs()))
+      .catch((err: unknown) => {
+        logger.warn({ err }, "Worker provider catalog warm-up failed");
+      });
   }
 
   private assignHostSource(

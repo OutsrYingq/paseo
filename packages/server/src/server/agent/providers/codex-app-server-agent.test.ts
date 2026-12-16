@@ -9741,3 +9741,38 @@ describe("legacy empty additions", () => {
     expect(item.detail.unifiedDiff).toContain("diff --git a/second.txt b/second.txt");
   });
 });
+
+test("worker Codex catalog client shares worker-host key, reports podUid fingerprint, and probes from /workspace", async () => {
+  const launchedCwds: string[] = [];
+  const fakeApp = createFakeCodexAppServer({
+    "model/list": () => ({ data: [{ id: "gpt-5.4", displayName: "GPT-5.4" }] }),
+    "config/read": () => ({ config: { model: "gpt-5.4" } }),
+  });
+  const client = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+    workerBridge: {
+      startupKey: "worker:/tmp/host",
+      podUid: "codex-pod-uid-1",
+      launch: (input) => {
+        launchedCwds.push(input.cwd);
+        return fakeApp.child;
+      },
+    },
+  });
+
+  expect(client.catalogRefresh).toBe("on_demand");
+  await expect(
+    client.getCatalogCacheKey({ scope: "workspace", cwd: "/workspace/sub-a", force: false }),
+  ).resolves.toBe("worker-host");
+  await expect(client.getCatalogCacheKey({ scope: "global", force: false })).resolves.toBe(
+    "worker-host",
+  );
+  await expect(client.getCatalogBinaryFingerprint()).resolves.toBe("codex-pod-uid-1");
+
+  const catalog = await client.fetchCatalog({
+    scope: "workspace",
+    cwd: "/workspace/subdir-with-local-codex",
+    force: false,
+  });
+  expect(catalog.models.map((model) => model.id)).toEqual(["gpt-5.4"]);
+  expect(launchedCwds).toEqual(["/workspace"]);
+});

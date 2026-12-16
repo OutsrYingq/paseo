@@ -1,8 +1,10 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
+import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 
 import type { AgentStreamEvent } from "../../agent-sdk-types.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
@@ -12,6 +14,11 @@ import type { OmpUsagePollScheduler } from "./usage-poller.js";
 import { resolveOmpProviderOptions } from "./provider-config.js";
 import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
+import {
+  WorkerBridgeProcess,
+  WorkerBridgeStartError,
+  type WorkerLaunch,
+} from "../../../worker-bridge-process.js";
 import { OmpAgentClient } from "./agent.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import { workerDocumentBlock } from "../../worker-text-input.js";
@@ -2788,4 +2795,123 @@ test("OMP catalog sessions skip startup work that agent sessions keep", async ()
   for (const flag of catalogOnlyFlags) {
     expect(agentLaunch?.argv).not.toContain(flag);
   }
+});
+
+test("worker OMP catalog client pins cwd to /workspace, shares host cache key, and falls back once on invalid_start", async () => {
+  const seenLaunches: Array<{
+    cwd: string;
+    noSession?: boolean;
+    noSkills?: boolean;
+    noTitle?: boolean;
+  }> = [];
+  let failNextInvalidStart = true;
+
+  // Exercise the real OmpCliRuntime -> JsonlRpcProcess -> establishOmpProtocol -> OmpAgentClient
+  // error propagation and cleanup path without spying on OmpCliRuntime.startSession.
+  const launchWorker = (launch: WorkerLaunch): WorkerBridgeProcess => {
+    expect(launch.launch).toBe("omp-rpc-ui");
+    if (launch.launch !== "omp-rpc-ui") throw new Error("unexpected launch kind");
+    seenLaunches.push({
+      cwd: launch.cwd,
+      noSession: launch.omp.noSession,
+      noSkills: launch.omp.noSkills,
+      noTitle: launch.omp.noTitle,
+    });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const shouldRejectStart = failNextInvalidStart;
+    if (failNextInvalidStart) failNextInvalidStart = false;
+    let exited = false;
+    const fake = Object.assign(new EventEmitter(), {
+      stdout,
+      stderr,
+      stdin,
+      intentionallyTerminated: false,
+      writeNative(text: string) {
+        for (const line of text.split("\n")) {
+          if (!line.trim()) continue;
+          const command = JSON.parse(line) as { id?: string; type?: string };
+          if (command.type === "get_available_models") {
+            stdout.write(
+              `${JSON.stringify({
+                type: "response",
+                id: command.id,
+                success: true,
+                data: { models: [{ provider: "anthropic", id: "claude-sonnet-4-6" }] },
+              })}\n`,
+            );
+          }
+        }
+      },
+      async terminate() {
+        if (exited) return;
+        exited = true;
+        stdout.end();
+        stderr.end();
+        if (!shouldRejectStart) {
+          fake.intentionallyTerminated = true;
+          fake.emit("exit", 0, null);
+        }
+      },
+    });
+    Object.setPrototypeOf(fake, WorkerBridgeProcess.prototype);
+    queueMicrotask(() => {
+      if (shouldRejectStart) {
+        exited = true;
+        stdout.end();
+        stderr.end();
+        fake.emit(
+          "error",
+          new WorkerBridgeStartError("invalid_start", "Worker bridge START failed: invalid_start"),
+        );
+      } else {
+        stdout.write(`${JSON.stringify({ type: "ready" })}\n`);
+      }
+    });
+    return fake as unknown as WorkerBridgeProcess;
+  };
+
+  const client = new OmpAgentClient({
+    logger: createTestLogger(),
+    workerPodUid: "pod-uid-1",
+    launchWorker,
+  });
+
+  expect(client.catalogRefresh).toBe("on_demand");
+  await expect(client.getCatalogCacheKey()).resolves.toBe("worker-host");
+  await expect(client.getCatalogBinaryFingerprint()).resolves.toBe("pod-uid-1");
+
+  const first = await client.fetchCatalog({
+    scope: "workspace",
+    cwd: "/workspace/deleted-subdir",
+    force: false,
+  });
+  expect(first.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toEqual([
+    { cwd: "/workspace", noSession: true, noSkills: true, noTitle: true },
+    { cwd: "/workspace", noSession: true, noSkills: undefined, noTitle: undefined },
+  ]);
+
+  // Subsequent refreshes in the same Pod generation skip noSkills/noTitle directly.
+  const second = await client.fetchCatalog({ scope: "global", force: true });
+  expect(second.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toHaveLength(3);
+  expect(seenLaunches[2]).toEqual({
+    cwd: "/workspace",
+    noSession: true,
+    noSkills: undefined,
+    noTitle: undefined,
+  });
+
+  // Once fallback is latched (new flags were not sent), invalid_start does not retry in a loop.
+  failNextInvalidStart = true;
+  await expect(client.fetchCatalog({ scope: "global", force: true })).rejects.toThrow(
+    WorkerBridgeStartError,
+  );
+  expect(seenLaunches).toHaveLength(4);
 });

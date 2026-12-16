@@ -68,7 +68,7 @@ export function createWorkerHostRuntime(
   const extraClients: Record<string, AgentClient> = {
     ...(installedProviders.includes("codex") && {
       codex: new CodexAppServerAgentClient(logger, undefined, {
-        workerBridge: { launch, startupKey: `worker:${host.home}` },
+        workerBridge: { launch, startupKey: `worker:${host.home}`, podUid: target.podUid },
         observeModelUsage: modelUsage?.observer(host.identity.scope, "codex"),
       }),
     }),
@@ -76,6 +76,7 @@ export function createWorkerHostRuntime(
       omp: new OmpAgentClient({
         logger,
         launchWorker: launch,
+        workerPodUid: target.podUid,
         observeModelUsage: modelUsage?.observer(host.identity.scope, "omp"),
       }),
     }),
@@ -90,6 +91,7 @@ export function createWorkerHostRuntime(
   const providerSnapshotManager = new ProviderSnapshotManager({
     logger,
     workerProvidersOnly: true,
+    catalogCachePath: join(host.home, "provider-catalog-cache.json"),
     providerOverrides: host.configStore.get().providers,
     extraProviderDefinitions,
     extraClients,
@@ -171,6 +173,15 @@ export function createWorkerHostRuntime(
     creationService,
     messageReceipts: new MessageReceipts(receipts),
     providerSnapshotManager,
+    async warmUpNativeProviderCatalogs(): Promise<void> {
+      const nativeProviders = (["omp", "codex"] as const).filter((provider) =>
+        installedProviders.includes(provider),
+      );
+      for (const provider of nativeProviders) {
+        if (host.signal.aborted) return;
+        await providerSnapshotManager.warmUpSnapshotForCwd({ providers: [provider] });
+      }
+    },
     async resolveTarget(): Promise<WorkerBridgeTarget> {
       requireAuthority();
       return target;

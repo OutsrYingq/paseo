@@ -58,6 +58,30 @@ import {
 const DEFAULT_OMP_COMMAND: [string, ...string[]] = [process.env.OMP_COMMAND ?? "omp"];
 const DEFAULT_COMMANDS_RPC_NAME = "get_available_commands";
 
+function nonEmpty(value?: string): string | undefined {
+  return value || undefined;
+}
+
+function buildWorkerOmpOptions(
+  input: OmpStartSessionInput,
+  mode: "full" | "write" | "ask" | undefined,
+): Extract<WorkerLaunch, { launch: "omp-rpc-ui" }>["omp"] {
+  const omp: Extract<WorkerLaunch, { launch: "omp-rpc-ui" }>["omp"] = {
+    mode,
+    model: nonEmpty(input.model),
+    thinking: nonEmpty(input.thinkingOptionId),
+    smol: nonEmpty(input.modelRoles?.smolModel),
+    slow: nonEmpty(input.modelRoles?.slowModel),
+    plan: nonEmpty(input.modelRoles?.planModel),
+    sessionFile: nonEmpty(input.session),
+    appendSystemPrompt: nonEmpty(input.systemPrompt?.trim()),
+  };
+  if (input.noSession) omp.noSession = true;
+  if (input.noSkills) omp.noSkills = true;
+  if (input.noTitle) omp.noTitle = true;
+  return omp;
+}
+
 export interface OmpCliRuntimeOptions {
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
@@ -137,17 +161,7 @@ export class OmpCliRuntime implements OmpRuntime {
       cwd: input.cwd,
       launch: "omp-rpc-ui",
       writerKey,
-      omp: {
-        mode,
-        model: input.model || undefined,
-        thinking: input.thinkingOptionId || undefined,
-        smol: input.modelRoles?.smolModel || undefined,
-        slow: input.modelRoles?.slowModel || undefined,
-        plan: input.modelRoles?.planModel || undefined,
-        sessionFile: input.session || undefined,
-        noSession: input.noSession || undefined,
-        appendSystemPrompt: input.systemPrompt?.trim() || undefined,
-      },
+      omp: buildWorkerOmpOptions(input, mode),
     });
     return new JsonlRpcProcess({
       worker,

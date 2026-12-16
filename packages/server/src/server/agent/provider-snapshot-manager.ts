@@ -72,6 +72,10 @@ const USAGE_PROVIDER_ACTIVITY_TTL_MS = 300_000;
 const PROVIDER_REFRESH_DEADLINE_ENV = "PASEO_PROVIDER_REFRESH_TIMEOUT_MS";
 /** How long shutdown waits for aborted probes; a provider ignoring the abort must not hang it. */
 const PROBE_SHUTDOWN_GRACE_MS = 10_000;
+/** Short retry cooldown so transient Worker catalog failures do not stick permanently. */
+const WORKER_ERROR_RETRY_COOLDOWN_MS = 5_000;
+/** Fallback max age for Worker disk catalog cache if an in-place reload misses Central. */
+const WORKER_CATALOG_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const GLOBAL_PROVIDER_SNAPSHOT_KEY = "paseo:global";
 
 function validRefreshDeadline(value: unknown): number | undefined {
@@ -250,6 +254,7 @@ interface CatalogBinding {
 
 interface ProviderCatalog {
   result?: ProviderSnapshotRecord;
+  errorAt?: number;
   stale?: RefreshReason;
   load?: Promise<void>;
 }
@@ -1270,7 +1275,7 @@ export class ProviderSnapshotManager {
     }
     this.publishTargets([snapshotCwd]);
     if (refresh !== "manual" && catalog.load) return catalog.load;
-    if (!refresh && catalog.result && !catalog.stale) return;
+    if (!refresh && catalog.result && !catalog.stale && !this.isWorkerErrorExpired(catalog)) return;
     const effectiveRefresh = strongerRefresh(refresh, catalog.stale);
     const background = effectiveRefresh === "background";
     catalog.stale = undefined;
@@ -1330,6 +1335,7 @@ export class ProviderSnapshotManager {
                 return false;
               }
               current.result = result;
+              current.errorAt = entry.status === "error" ? Date.now() : undefined;
               if (isGlobal && (entry.status === "ready" || entry.status === "unavailable")) {
                 this.usageActivityCache.set(provider, {
                   at: Date.now(),
@@ -1347,6 +1353,33 @@ export class ProviderSnapshotManager {
       });
     current.load = load;
     return load;
+  }
+
+  private isWorkerErrorExpired(catalog: ProviderCatalog): boolean {
+    if (!this.workerProvidersOnly || catalog.result?.entry.status !== "error") return false;
+    return (
+      catalog.errorAt === undefined ||
+      Date.now() - catalog.errorAt >= WORKER_ERROR_RETRY_COOLDOWN_MS
+    );
+  }
+
+  private canHydratePersistedCatalog(
+    persisted: { binaryFingerprint?: string; fetchedAt: string },
+    currentFingerprint: string | undefined,
+  ): boolean {
+    if (!this.workerProvidersOnly) {
+      return (
+        !persisted.binaryFingerprint ||
+        !currentFingerprint ||
+        persisted.binaryFingerprint === currentFingerprint
+      );
+    }
+    if (!persisted.binaryFingerprint || !currentFingerprint) return false;
+    if (persisted.binaryFingerprint !== currentFingerprint) return false;
+    const fetchedAtMs = Date.parse(persisted.fetchedAt);
+    return (
+      Number.isFinite(fetchedAtMs) && Date.now() - fetchedAtMs < WORKER_CATALOG_CACHE_MAX_AGE_MS
+    );
   }
 
   private trackProbe(probe: Promise<void>): Promise<void> {
@@ -1418,11 +1451,7 @@ export class ProviderSnapshotManager {
                     Promise.resolve(undefined),
                 ),
               );
-              const fingerprintMatches =
-                !persisted.binaryFingerprint ||
-                !currentFingerprint ||
-                persisted.binaryFingerprint === currentFingerprint;
-              if (fingerprintMatches) {
+              if (this.canHydratePersistedCatalog(persisted, currentFingerprint)) {
                 return { kind: "hydrated" as const, persisted };
               }
             }
