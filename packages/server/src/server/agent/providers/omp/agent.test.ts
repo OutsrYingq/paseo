@@ -1,8 +1,10 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
+import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 
 import type { AgentStreamEvent } from "../../agent-sdk-types.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
@@ -12,7 +14,11 @@ import type { OmpUsagePollScheduler } from "./usage-poller.js";
 import { resolveOmpProviderOptions } from "./provider-config.js";
 import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
-import { WorkerBridgeStartError } from "../../../worker-bridge-process.js";
+import {
+  WorkerBridgeProcess,
+  WorkerBridgeStartError,
+  type WorkerLaunch,
+} from "../../../worker-bridge-process.js";
 import { OmpAgentClient } from "./agent.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
 import { workerDocumentBlock } from "../../worker-text-input.js";
@@ -2792,43 +2798,88 @@ test("OMP catalog sessions skip startup work that agent sessions keep", async ()
 });
 
 test("worker OMP catalog client pins cwd to /workspace, shares host cache key, and falls back once on invalid_start", async () => {
-  const runtime = new FakeOmp();
-  runtime.queueSessionSetup((session) => {
-    session.models = [{ provider: "anthropic", id: "claude-sonnet-4-6" }];
-  });
-  const seenInputs: Array<{
+  const seenLaunches: Array<{
     cwd: string;
     noSession?: boolean;
     noSkills?: boolean;
     noTitle?: boolean;
   }> = [];
   let failNextInvalidStart = true;
-  const start = vi
-    .spyOn(OmpCliRuntime.prototype, "startSession")
-    .mockImplementation(async (input) => {
-      seenInputs.push({
-        cwd: input.cwd,
-        noSession: input.noSession,
-        noSkills: input.noSkills,
-        noTitle: input.noTitle,
-      });
-      if (failNextInvalidStart) {
-        failNextInvalidStart = false;
-        throw new WorkerBridgeStartError(
-          "invalid_start",
-          "Worker bridge START failed: invalid_start",
-        );
-      }
-      return runtime.startSession(input);
+
+  // Exercise the real OmpCliRuntime -> JsonlRpcProcess -> establishOmpProtocol -> OmpAgentClient
+  // error propagation and cleanup path without spying on OmpCliRuntime.startSession.
+  const launchWorker = (launch: WorkerLaunch): WorkerBridgeProcess => {
+    expect(launch.launch).toBe("omp-rpc-ui");
+    if (launch.launch !== "omp-rpc-ui") throw new Error("unexpected launch kind");
+    seenLaunches.push({
+      cwd: launch.cwd,
+      noSession: launch.omp.noSession,
+      noSkills: launch.omp.noSkills,
+      noTitle: launch.omp.noTitle,
     });
-  onTestFinished(() => start.mockRestore());
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const shouldRejectStart = failNextInvalidStart;
+    if (failNextInvalidStart) failNextInvalidStart = false;
+    let exited = false;
+    const fake = Object.assign(new EventEmitter(), {
+      stdout,
+      stderr,
+      stdin,
+      intentionallyTerminated: false,
+      writeNative(text: string) {
+        for (const line of text.split("\n")) {
+          if (!line.trim()) continue;
+          const command = JSON.parse(line) as { id?: string; type?: string };
+          if (command.type === "get_available_models") {
+            stdout.write(
+              `${JSON.stringify({
+                type: "response",
+                id: command.id,
+                success: true,
+                data: { models: [{ provider: "anthropic", id: "claude-sonnet-4-6" }] },
+              })}\n`,
+            );
+          }
+        }
+      },
+      async terminate() {
+        if (exited) return;
+        exited = true;
+        stdout.end();
+        stderr.end();
+        if (!shouldRejectStart) {
+          fake.intentionallyTerminated = true;
+          fake.emit("exit", 0, null);
+        }
+      },
+    });
+    Object.setPrototypeOf(fake, WorkerBridgeProcess.prototype);
+    queueMicrotask(() => {
+      if (shouldRejectStart) {
+        exited = true;
+        stdout.end();
+        stderr.end();
+        fake.emit(
+          "error",
+          new WorkerBridgeStartError("invalid_start", "Worker bridge START failed: invalid_start"),
+        );
+      } else {
+        stdout.write(`${JSON.stringify({ type: "ready" })}\n`);
+      }
+    });
+    return fake as unknown as WorkerBridgeProcess;
+  };
 
   const client = new OmpAgentClient({
     logger: createTestLogger(),
     workerPodUid: "pod-uid-1",
-    launchWorker: () => {
-      throw new Error("unexpected direct launch");
-    },
+    launchWorker,
   });
 
   expect(client.catalogRefresh).toBe("on_demand");
@@ -2840,16 +2891,17 @@ test("worker OMP catalog client pins cwd to /workspace, shares host cache key, a
     cwd: "/workspace/deleted-subdir",
     force: false,
   });
-  expect(first.models.length).toBeGreaterThan(0);
-  expect(seenInputs).toEqual([
+  expect(first.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toEqual([
     { cwd: "/workspace", noSession: true, noSkills: true, noTitle: true },
     { cwd: "/workspace", noSession: true, noSkills: undefined, noTitle: undefined },
   ]);
 
   // Subsequent refreshes in the same Pod generation skip noSkills/noTitle directly.
-  await client.fetchCatalog({ scope: "global", force: true });
-  expect(seenInputs).toHaveLength(3);
-  expect(seenInputs[2]).toEqual({
+  const second = await client.fetchCatalog({ scope: "global", force: true });
+  expect(second.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toHaveLength(3);
+  expect(seenLaunches[2]).toEqual({
     cwd: "/workspace",
     noSession: true,
     noSkills: undefined,
@@ -2861,5 +2913,5 @@ test("worker OMP catalog client pins cwd to /workspace, shares host cache key, a
   await expect(client.fetchCatalog({ scope: "global", force: true })).rejects.toThrow(
     WorkerBridgeStartError,
   );
-  expect(seenInputs).toHaveLength(4);
+  expect(seenLaunches).toHaveLength(4);
 });
