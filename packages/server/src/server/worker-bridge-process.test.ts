@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { CodexAppServerClient } from "./agent/providers/codex/app-server-transport.js";
 import { JsonlRpcProcess } from "./agent/providers/jsonl-rpc-process.js";
-import { WorkerBridgeProcess } from "./worker-bridge-process.js";
+import { WorkerBridgeProcess, WorkerBridgeStartError } from "./worker-bridge-process.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:fs/promises")>()),
@@ -161,6 +161,43 @@ test("does not send START when the Worker still owns the same writer key", async
         writerKey: "agent-one",
       },
     ]);
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test("encodes omp noSkills/noTitle in START and emits structured WorkerBridgeStartError on invalid_start", async () => {
+  vi.mocked(WebSocket).mockClear();
+  const worker = new WorkerBridgeProcess(target, {
+    cwd: "/workspace",
+    launch: "omp-rpc-ui",
+    writerKey: "catalog-probe",
+    omp: { noSession: true, noSkills: true, noTitle: true },
+  });
+  const errors: Error[] = [];
+  worker.on("error", (error) => errors.push(error));
+  try {
+    const socket = await vi.waitFor(() => {
+      const result = vi.mocked(WebSocket).mock.results[0];
+      expect(result?.type).toBe("return");
+      return result!.value;
+    });
+    socket.emit("open");
+    socket.emit("message", Buffer.from('{"type":"START_PREPARED"}'), false);
+    const sent = vi.mocked(socket.send).mock.calls.map(([data]) => JSON.parse(String(data)));
+    expect(sent[1]).toEqual({
+      type: "START",
+      podUid: target.podUid,
+      cwd: "/workspace",
+      launch: "omp-rpc-ui",
+      omp: { noSession: true, noSkills: true, noTitle: true },
+    });
+    socket.emit("message", Buffer.from('{"type":"START_FAILED","error":"invalid_start"}'), false);
+    await worker.closed;
+    expect(worker.bridgeStartErrorCode).toBe("invalid_start");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(WorkerBridgeStartError);
+    expect((errors[0] as WorkerBridgeStartError).code).toBe("invalid_start");
   } finally {
     await worker.terminate();
   }

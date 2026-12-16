@@ -126,7 +126,11 @@ import { mapOmpAvailableCommandsUpdate, mapOmpRuntimeSlashCommands } from "./com
 import { readOmpHistoryTodoState, streamOmpHistory } from "./history.js";
 import { OmpHistoryMapper } from "./message-history.js";
 import { OMP_HISTORY_MAPPER_HOOKS } from "./history-hooks.js";
-import type { WorkerBridgeProcess, WorkerLaunch } from "../../../worker-bridge-process.js";
+import {
+  WorkerBridgeStartError,
+  type WorkerBridgeProcess,
+  type WorkerLaunch,
+} from "../../../worker-bridge-process.js";
 import { mapOmpTodoReminderEvent, mapOmpTodoState, mapOmpTodoToolResult } from "./todo-mapper.js";
 import { mapOmpRuntimeEventToTimelineItem } from "./event-mapper.js";
 import { mapOmpAdvisorMessageToToolCall } from "./advisor-message.js";
@@ -169,6 +173,7 @@ export interface OmpAgentClientOptions {
   runtime?: OmpRuntime;
   observeModelUsage?: ModelUsageObserver;
   launchWorker?: (launch: WorkerLaunch) => WorkerBridgeProcess;
+  workerPodUid?: string;
   providerIdleScheduler?: OmpProviderIdleScheduler;
   noTurnScheduler?: OmpNoTurnScheduler;
   usagePollScheduler?: OmpUsagePollScheduler;
@@ -2785,6 +2790,7 @@ export class OmpAgentSession implements AgentSession {
 export class OmpAgentClient implements AgentClient {
   readonly provider: AgentProvider = OMP_PROVIDER;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
+  readonly catalogRefresh?: AgentClient["catalogRefresh"];
   readonly installation: AgentClientInstallation;
 
   private readonly logger: Logger;
@@ -2796,6 +2802,8 @@ export class OmpAgentClient implements AgentClient {
   private readonly providerIdleDeadlineMs?: number;
   private readonly runtime?: OmpRuntime;
   private readonly launchWorker?: OmpAgentClientOptions["launchWorker"];
+  private readonly workerPodUid?: string;
+  private workerCatalogFlagsUnsupported = false;
 
   constructor(options: OmpAgentClientOptions) {
     const runtimeSettings = mergeOmpRuntimeSettings(
@@ -2817,6 +2825,10 @@ export class OmpAgentClient implements AgentClient {
     this.providerIdleDeadlineMs = options.providerIdleDeadlineMs;
     this.runtime = options.runtime;
     this.launchWorker = options.launchWorker;
+    this.workerPodUid = options.workerPodUid;
+    if (options.launchWorker) {
+      this.catalogRefresh = "on_demand";
+    }
   }
 
   private async configureNativePaseoTools(
@@ -3155,12 +3167,23 @@ export class OmpAgentClient implements AgentClient {
     };
   }
 
+  async getCatalogCacheKey(): Promise<string | undefined> {
+    return this.launchWorker ? "worker-host" : undefined;
+  }
+
+  async getCatalogBinaryFingerprint(): Promise<string | undefined> {
+    return this.launchWorker ? this.workerPodUid : undefined;
+  }
+
   async fetchCatalog(
     options: FetchCatalogOptions,
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
     const launchMode = this.resolveLaunchMode(undefined, options.providerOptions);
-    const catalogRoot = this.launchWorker ? "/workspace" : homedir();
+    // Worker catalogs are Pod-scoped and shared across workspaces; always probe from
+    // /workspace so a missing workspace subdir cannot poison the shared host cache.
+    let cwd = options.scope === "global" ? homedir() : options.cwd;
+    if (this.launchWorker) cwd = "/workspace";
     let runtimeSession: OmpRuntimeSession | undefined;
     let closePromise: Promise<void> | undefined;
     const closeSession = () => {
@@ -3170,23 +3193,47 @@ export class OmpAgentClient implements AgentClient {
     };
     const handleAbort = () => void closeSession().catch(() => undefined);
     context?.signal.addEventListener("abort", handleAbort, { once: true });
+    const startCatalogSession = (includeLightFlags: boolean) =>
+      this.resolveRuntime(options.providerOptions).startSession({
+        cwd,
+        protocolMode: "rpc-ui",
+        modeId: launchMode.modeId,
+        // Catalogue sessions only answer get_available_models. --no-skills stops OMP's
+        // startup routing-hint compression calls, which the close would cancel every
+        // refresh. Never add --no-tools: it skips provider extensions, and
+        // get_available_models then never answers.
+        ...(this.launchWorker
+          ? {
+              noSession: true,
+              ...(includeLightFlags ? { noSkills: true, noTitle: true } : {}),
+              modelRoles: launchMode.modelRoles,
+            }
+          : {
+              extraArgs: [...launchMode.extraArgs, "--no-skills", "--no-session", "--no-title"],
+            }),
+        signal: context?.signal,
+      });
     try {
       await runProviderRefreshActivity(context, "runtime.start", async () => {
-        runtimeSession = await this.resolveRuntime(options.providerOptions).startSession({
-          cwd: options.scope === "global" ? catalogRoot : options.cwd,
-          protocolMode: "rpc-ui",
-          modeId: launchMode.modeId,
-          // Catalogue sessions only answer get_available_models. --no-skills stops OMP's
-          // startup routing-hint compression calls, which the close would cancel every
-          // refresh. Never add --no-tools: it skips provider extensions, and
-          // get_available_models then never answers.
-          ...(this.launchWorker
-            ? { noSession: true, modelRoles: launchMode.modelRoles }
-            : {
-                extraArgs: [...launchMode.extraArgs, "--no-skills", "--no-session", "--no-title"],
-              }),
-          signal: context?.signal,
-        });
+        const tryLightFlags = Boolean(this.launchWorker && !this.workerCatalogFlagsUnsupported);
+        try {
+          runtimeSession = await startCatalogSession(tryLightFlags);
+        } catch (error) {
+          if (
+            tryLightFlags &&
+            !context?.signal.aborted &&
+            error instanceof WorkerBridgeStartError &&
+            error.code === "invalid_start"
+          ) {
+            this.workerCatalogFlagsUnsupported = true;
+            this.logger.info(
+              "Worker bridge rejected noSkills/noTitle on OMP catalog probe; falling back for this Pod generation",
+            );
+            runtimeSession = await startCatalogSession(false);
+          } else {
+            throw error;
+          }
+        }
         if (context?.signal.aborted) await closeSession();
       });
       if (!runtimeSession) throw new Error("OMP catalog runtime did not start");

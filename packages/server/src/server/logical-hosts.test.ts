@@ -339,3 +339,58 @@ test("conversation capability can recover on the same Host and a lone discovery 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("warmUpNativeProviderCatalogs warms installed native providers sequentially without ap-custom and stops on host retire", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-worker-warmup-order-"));
+  const cp = controlPlane();
+  const hosts = new CentralWorkerHosts(cp.client, home, pino({ level: "silent" }));
+  try {
+    cp.admissions.set(
+      a,
+      Promise.resolve({
+        ...admission(a, 1),
+        workerProviders: ["codex", "omp"],
+        agentConversationsVersion: "1",
+      }),
+    );
+    const { host, release } = await hosts.admit(a, "password", new AbortController().signal);
+    const runtime = host.getWorkerRuntime()!;
+    expect(runtime.providerSnapshotManager.hasProvider("ap-custom")).toBe(true);
+
+    const events: string[] = [];
+    const firstGate = Promise.withResolvers<void>();
+    const spy = vi
+      .spyOn(runtime.providerSnapshotManager, "warmUpSnapshotForCwd")
+      .mockImplementation(async (options) => {
+        const provider = options.providers?.join(",") ?? "all";
+        events.push(`start:${provider}`);
+        if (provider === "omp") await firstGate.promise;
+        events.push(`end:${provider}`);
+      });
+
+    const warmUp = runtime.warmUpNativeProviderCatalogs();
+    await vi.waitFor(() => expect(events).toEqual(["start:omp"]));
+    firstGate.resolve();
+    await warmUp;
+    expect(events).toEqual(["start:omp", "end:omp", "start:codex", "end:codex"]);
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    // Retiring the Host before the second provider stops further warmup calls.
+    events.length = 0;
+    const retireGate = Promise.withResolvers<void>();
+    spy.mockImplementationOnce(async () => {
+      events.push("start:omp-retiring");
+      await retireGate.promise;
+    });
+    const retiringWarmUp = runtime.warmUpNativeProviderCatalogs();
+    await vi.waitFor(() => expect(events).toEqual(["start:omp-retiring"]));
+    host.stopAccepting("retired");
+    retireGate.resolve();
+    await retiringWarmUp;
+    expect(events).toEqual(["start:omp-retiring"]);
+    release();
+  } finally {
+    await hosts.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

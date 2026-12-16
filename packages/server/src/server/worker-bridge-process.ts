@@ -12,6 +12,24 @@ const OPEN_TIMEOUT_MS = 10_000;
 const TERMINATE_TIMEOUT_MS = 8_000;
 const STDIN_QUEUE_LIMIT = 128 * 1024 * 1024 + WINDOW;
 
+export type WorkerBridgeStartErrorCode =
+  | "invalid_start"
+  | "target_mismatch"
+  | "invalid_launch"
+  | "writer_busy"
+  | "invalid_workspace"
+  | "spawn_failed";
+
+export class WorkerBridgeStartError extends Error {
+  constructor(
+    readonly code: WorkerBridgeStartErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "WorkerBridgeStartError";
+  }
+}
+
 export type WorkerLaunch = { cwd: string; writerKey: string } & (
   | { launch: "codex-app-server"; codex?: { goals: boolean } }
   | {
@@ -25,6 +43,8 @@ export type WorkerLaunch = { cwd: string; writerKey: string } & (
         plan?: string;
         sessionFile?: string;
         noSession?: boolean;
+        noSkills?: boolean;
+        noTitle?: boolean;
         appendSystemPrompt?: string;
       };
     }
@@ -35,6 +55,25 @@ interface PendingWrite {
   data: Buffer;
   offset: number;
   complete(error?: Error): void;
+}
+
+function parseStartErrorCode(
+  error: unknown,
+  preparing: boolean,
+): WorkerBridgeStartErrorCode | undefined {
+  switch (error) {
+    case "invalid_start":
+    case "target_mismatch":
+    case "invalid_launch":
+      return error;
+    case "writer_busy":
+      return preparing ? error : undefined;
+    case "invalid_workspace":
+    case "spawn_failed":
+      return preparing ? undefined : error;
+    default:
+      return undefined;
+  }
 }
 
 function encodeStart(
@@ -77,6 +116,7 @@ export class WorkerBridgeProcess extends EventEmitter<{
   private eofRequested = false;
   private terminating = false;
   private terminatedByRequest = false;
+  private startErrorCode?: WorkerBridgeStartErrorCode;
   private resolveClosed!: () => void;
   readonly closed = new Promise<void>((resolve) => {
     this.resolveClosed = resolve;
@@ -116,6 +156,10 @@ export class WorkerBridgeProcess extends EventEmitter<{
 
   get intentionallyTerminated(): boolean {
     return this.terminatedByRequest;
+  }
+
+  get bridgeStartErrorCode(): WorkerBridgeStartErrorCode | undefined {
+    return this.startErrorCode;
   }
 
   // The native producer supplies whole JSON lines; credit slices the writes, not the JSON.
@@ -254,21 +298,20 @@ export class WorkerBridgeProcess extends EventEmitter<{
     control: Record<string, unknown>,
     authority: WorkerAuthority | undefined,
   ): void {
-    if (
-      control.type === "START_FAILED" &&
-      typeof control.error === "string" &&
-      (control.error === "invalid_start" ||
-        control.error === "target_mismatch" ||
-        control.error === "invalid_launch" ||
-        (this.state === "preparing"
-          ? control.error === "writer_busy"
-          : control.error === "invalid_workspace" || control.error === "spawn_failed"))
-    ) {
+    const startCode =
+      control.type === "START_FAILED"
+        ? parseStartErrorCode(control.error, this.state === "preparing")
+        : undefined;
+    if (startCode) {
+      this.startErrorCode = startCode;
       const guidance =
-        control.error === "invalid_launch" && this.launchKind === "omp-rpc-ui"
+        startCode === "invalid_launch" && this.launchKind === "omp-rpc-ui"
           ? ". Check the Worker OMP startup parameters and projected background-work extension"
           : "";
-      const error = new Error(`Worker bridge START failed: ${control.error}${guidance}`);
+      const error = new WorkerBridgeStartError(
+        startCode,
+        `Worker bridge START failed: ${startCode}${guidance}`,
+      );
       return this.finish(undefined, error, true);
     }
     if (this.state === "preparing") {
