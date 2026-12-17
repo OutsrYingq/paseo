@@ -115,6 +115,13 @@ test.each([
       "/tool:Lookup now",
       "/tool:lookup-other now",
       `/tool:${"a".repeat(65)} now`,
+      "/skill:.",
+      "/skill:..",
+      "/skill:.hidden",
+      "/skill:_lead",
+      "/skill:-lead",
+      "/skill:Upper",
+      `/skill:${"a".repeat(64)} check`,
     ]) {
       await expect(api.start({ ...draft, input }, signal)).rejects.toThrow("Invalid AP command");
       await expect(api.startRun("c", { ...draft, input }, signal)).rejects.toThrow(
@@ -133,12 +140,21 @@ test.each([
       "/command-turns",
       "/c/command-turns",
     ]);
-    for (const input of ["Discuss /tool:lookup now", "/tool:save_report legacy"]) {
+    const ordinaryInputs = [
+      "Discuss /tool:lookup now",
+      "/tool:save_result summary",
+      "/tool:save_report legacy",
+      "/skill:01-audit check this",
+      "/skill:code_review check this",
+      "/skill:api.v2 check this",
+      "/skill:release-notes check this",
+    ];
+    for (const input of ordinaryInputs) {
       const ordinary = { ...draft, input };
       await api.start(ordinary, signal);
       await api.startRun("c", ordinary, signal);
     }
-    expect(writes.slice(4)).toEqual(["", "/c/runs", "", "/c/runs"]);
+    expect(writes.slice(4)).toEqual(ordinaryInputs.flatMap(() => ["", "/c/runs"]));
   },
 );
 

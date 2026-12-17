@@ -116,7 +116,7 @@ const pendingReport: ApConversationEvent = {
   runId: "run",
   seq: 1,
   status: "pending",
-  toolName: "save_report",
+  toolName: "save_result",
   input: { name: "daily.md", size: 24, sha256: "digest", expiresAt: "2026-01-01T00:00:00Z" },
 };
 
@@ -124,12 +124,12 @@ const reportApproval = {
   id: JSON.stringify([pendingReport.runId, pendingReport.id]),
   provider: "ap-custom",
   kind: "tool",
-  name: "save_report",
+  name: "save_result",
   detail: { type: "unknown", input: pendingReport.input, output: null },
 };
 
 test.each(["snapshot", "live"] as const)(
-  "a pending save_report becomes a wire approval via %s",
+  "a pending save_result becomes a wire approval via %s",
   async (arrival) => {
     const cursor = arrival === "snapshot" ? 1 : 0;
     const owner = new AbortController();
@@ -303,11 +303,11 @@ test.each(["cancelled", "unknown"])(
       runs: [],
       events: [],
     };
-    const toolBase = { type: "tool" as const, runId, toolName: "save_report" };
+    const toolBase = { type: "tool" as const, runId, toolName: "save_result" };
     const tools = [
       { ...toolBase, seq: 1, id: "open", status: "running" },
       { ...toolBase, seq: 2, id: "done", status: "completed" },
-      { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Report failed" },
+      { ...toolBase, seq: 3, id: "broken", status: "failed", text: "Result failed" },
     ];
     const terminal = {
       seq: 4,
@@ -334,7 +334,7 @@ test.each(["cancelled", "unknown"])(
     session.subscribe((event) => streamed.push(event));
     const expected = tools.map((tool) => ({
       type: "tool_call",
-      name: "save_report",
+      name: "save_result",
       callId: tool.id,
       status: tool.status,
       detail: { type: "unknown", input: null, output: null },
@@ -351,7 +351,7 @@ test.each(["cancelled", "unknown"])(
 
       const unresolvedTool =
         runStatus === "unknown"
-          ? { type: "notification", level: "info", message: "save_report (open): result unknown" }
+          ? { type: "notification", level: "info", message: "save_result (open): result unknown" }
           : { ...expected[0], status: "failed", error: "Tool interrupted; result unknown" };
       const afterTerminal = [
         unresolvedTool,
@@ -1857,3 +1857,62 @@ test("passive long-poll reuses the full update emission path including permissio
     await session.close();
   }
 });
+
+test.each([
+  [
+    "worker_tool_policy_overrides_unavailable",
+    "Update this Worker to use the tool policies configured for this profile.",
+  ],
+  [
+    "worker_skill_dirs_unavailable",
+    "Update the Worker and its OMP asset before using directory skills.",
+  ],
+  [
+    "save_result_approval_required_before_prompt",
+    "save_result_approval_required_before_prompt: unattended runs cannot prompt for save_result approval.",
+  ],
+  [
+    "mcp_source_invalid",
+    "mcp_source_invalid: this capability is unavailable. Check the current definition and enabled source.",
+  ],
+] as const)(
+  "AP failed run event formats %s in timeline notification",
+  async (failureCode, expectedDetail) => {
+    const owner = new AbortController();
+    const session = new ApConversationSession(
+      new ApConversations(async () => ({ status: 200, output: { cursor: 1, events: [] } })),
+      {
+        conversationId: "conversation",
+        definitionId: "writer",
+        cursor: 1,
+        snapshotCursor: 1,
+        runs: [{ runId: "run-1", status: "failed", revision: 2 }],
+        events: [
+          {
+            seq: 1,
+            runId: "run-1",
+            type: "run",
+            id: "run-1",
+            status: "failed",
+            revision: 2,
+            text: failureCode,
+          },
+        ],
+      },
+      owner.signal,
+      pino({ level: "silent" }),
+      () => {},
+    );
+    try {
+      expect(await Array.fromAsync(readHistoryItems(session))).toEqual([
+        {
+          type: "notification",
+          level: "error",
+          message: `AP Run run-1 · failed · revision 2 · ${expectedDetail}`,
+        },
+      ]);
+    } finally {
+      await session.close();
+    }
+  },
+);

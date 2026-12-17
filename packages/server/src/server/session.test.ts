@@ -2878,7 +2878,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
                 {
                   definitionId: "other",
                   model: "test",
-                  commands: [{ name: "tool:save_report", kind: "command" }],
+                  commands: [{ name: "tool:save_result", kind: "command" }],
                 },
                 {
                   definitionId: "profile",
@@ -2886,7 +2886,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
                   commands: [
                     { name: "compact", kind: "command" },
                     { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
-                    { name: "tool:save_report", kind: "command" },
+                    { name: "tool:save_result", kind: "command" },
                     {
                       name: "tool:double",
                       kind: "command",
@@ -2957,11 +2957,11 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     workerAdmission.run(authority, () => session.handleMessage(message, socket));
   try {
     for (const [legacy, definitionId, names] of [
-      [false, "profile", ["skill:daily", "tool:save_report", "tool:double"]],
-      [false, "other", ["tool:save_report"]],
+      [false, "profile", ["skill:daily", "tool:save_result", "tool:double"]],
+      [false, "other", ["tool:save_result"]],
       [false, "missing&definitionId=other", []],
-      [true, "profile", ["skill:daily", "tool:save_report", "tool:double"]],
-      [true, "other", ["tool:save_report"]],
+      [true, "profile", ["skill:daily", "tool:save_result", "tool:double"]],
+      [true, "other", ["tool:save_result"]],
       [true, "missing", []],
     ] as const) {
       legacyDefinitions = legacy;
@@ -3015,7 +3015,7 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
           commands: [
             { name: "compact", kind: "command", description: "", argumentHint: "" },
             { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
-            { name: "tool:save_report", kind: "command", description: "", argumentHint: "" },
+            { name: "tool:save_result", kind: "command", description: "", argumentHint: "" },
             {
               name: "tool:double",
               kind: "command",
@@ -3092,7 +3092,9 @@ test("AP controls bind to the sending socket's delivered Run, and timeline obser
     expect(writes).toEqual([]);
     for (const [text, expected] of [
       ["/skill:daily today", "idle conversation"],
+      ["/skill:api.v2 check", "idle conversation"],
       ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
+      ["/tool:save_result hello", "idle conversation"],
       ["/tool:save_report hello", "idle conversation"],
       ["/tool:double 2", "idle conversation"],
       ["/mcp", "Invalid AP command"],
