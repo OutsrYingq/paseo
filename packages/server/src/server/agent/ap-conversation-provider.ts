@@ -219,34 +219,42 @@ function toolStatus(status: string | undefined) {
   }
 }
 
+const CAPABILITY_UNAVAILABLE_SUFFIX =
+  ": this capability is unavailable. Check the current definition and enabled source.";
+const MCP_UNAUTHORIZED_SUFFIX = ": the MCP call was not authorized.";
+
+const COMMAND_FAILURE_MESSAGES: Readonly<Record<string, string>> = {
+  mcp_result_unknown:
+    "MCP tool outcome unknown. Check the remote result before sending another command.",
+  mcp_summary_unavailable:
+    "The MCP tool completed. Its result is in the tool event. The model summary is unavailable.",
+  worker_run_commands_unavailable: "Update the Worker and its OMP asset before using this command.",
+  worker_tool_policy_overrides_unavailable:
+    "Update this Worker to use the tool policies configured for this profile.",
+  worker_skill_dirs_unavailable:
+    "Update the Worker and its OMP asset before using directory skills.",
+  save_result_approval_required_before_prompt:
+    "save_result_approval_required_before_prompt: unattended runs cannot prompt for save_result approval.",
+  run_command_not_selected: `run_command_not_selected${CAPABILITY_UNAVAILABLE_SUFFIX}`,
+  mcp_tool_not_selected: `mcp_tool_not_selected${CAPABILITY_UNAVAILABLE_SUFFIX}`,
+  mcp_source_unavailable: `mcp_source_unavailable${CAPABILITY_UNAVAILABLE_SUFFIX}`,
+  mcp_source_invalid: `mcp_source_invalid${CAPABILITY_UNAVAILABLE_SUFFIX}`,
+  mcp_tool_unavailable: `mcp_tool_unavailable${CAPABILITY_UNAVAILABLE_SUFFIX}`,
+  unsupported_transport: "unsupported_transport: custom agents require a managed HTTP MCP source.",
+  run_command_invalid: "Invalid command arguments. Check the command's argument hint.",
+  mcp_approval_denied: `mcp_approval_denied${MCP_UNAUTHORIZED_SUFFIX}`,
+  mcp_policy_denied: `mcp_policy_denied${MCP_UNAUTHORIZED_SUFFIX}`,
+  mcp_connection_failed: "mcp_connection_failed",
+  mcp_call_failed: "mcp_call_failed",
+  mcp_event_unavailable: "mcp_event_unavailable",
+};
+
 function commandFailure(event: ApConversationEvent): string {
-  if (event.status !== "failed" && event.status !== "unknown") return "";
-  switch (event.text) {
-    case "mcp_result_unknown":
-      return " · MCP tool outcome unknown. Check the remote result before sending another command.";
-    case "mcp_summary_unavailable":
-      return " · The MCP tool completed. Its result is in the tool event. The model summary is unavailable.";
-    case "worker_run_commands_unavailable":
-      return " · Update the Worker and its OMP asset before using this command.";
-    case "run_command_not_selected":
-    case "mcp_tool_not_selected":
-    case "mcp_source_unavailable":
-    case "mcp_tool_unavailable":
-      return ` · ${event.text}: this capability is unavailable. Check the current definition and enabled source.`;
-    case "unsupported_transport":
-      return " · unsupported_transport: custom agents require a managed HTTP MCP source.";
-    case "run_command_invalid":
-      return " · Invalid command arguments. Check the command's argument hint.";
-    case "mcp_approval_denied":
-    case "mcp_policy_denied":
-      return ` · ${event.text}: the MCP call was not authorized.`;
-    case "mcp_connection_failed":
-    case "mcp_call_failed":
-    case "mcp_event_unavailable":
-      return ` · ${event.text}`;
-    default:
-      return "";
-  }
+  if ((event.status !== "failed" && event.status !== "unknown") || !event.text) return "";
+  const detail = Object.hasOwn(COMMAND_FAILURE_MESSAGES, event.text)
+    ? COMMAND_FAILURE_MESSAGES[event.text]
+    : undefined;
+  return detail ? ` · ${detail}` : "";
 }
 
 function timelineItem(

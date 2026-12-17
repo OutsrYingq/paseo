@@ -86,9 +86,10 @@ export function apRunCommand(
   if (input === "/compact") return "compact";
   const head = /^\S+/.exec(input)![0];
   const args = input.slice(head.length).trimStart();
-  if (/^\/skill:[a-z][a-z0-9-]{0,62}$/.test(head)) return "skill";
+  if (/^\/skill:[a-z0-9][a-z0-9._-]{0,62}$/.test(head)) return "skill";
   if (/^\/tool:[a-z][a-z0-9_]{0,63}$/.test(head) && args) {
-    return head === "/tool:save_report" ? "tool" : "custom-tool";
+    // Route save_result (and legacy save_report for older AP control planes) on the ordinary turn path.
+    return head === "/tool:save_result" || head === "/tool:save_report" ? "tool" : "custom-tool";
   }
   if (/^\/mcp:mcp-[0-9a-f]{24}:[A-Za-z0-9_.-]{1,128}$/.test(head)) {
     if (!args) return "mcp";
