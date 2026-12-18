@@ -4,7 +4,12 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import { AgentManager } from "./agent-manager.js";
+import {
+  AgentManager,
+  WorkerRefreshNextStartError,
+  WorkerRefreshRejectedError,
+  WorkerRefreshScopeChangedError,
+} from "./agent-manager.js";
 import { ensureAgentLoaded } from "./agent-loading.js";
 import { startAgentRun } from "./agent-prompt.js";
 import { AgentStorage } from "./agent-storage.js";
@@ -655,3 +660,197 @@ test.each(["mode", "thinking", "rewind"])(
   },
   30000,
 );
+
+test("Worker refresh classifies stopped error sessions and read-only history views as next-start while rejecting unsettled or mismatched sessions", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-refresh-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClients().codex!;
+  const resumePurposes: Array<string | undefined> = [];
+  const manager = new AgentManager({
+    registry: storage,
+    logger,
+    resolveWorkerWorkspaceCwd: async () => root,
+    clients: {
+      codex: {
+        provider: base.provider,
+        capabilities: base.capabilities,
+        createSession: base.createSession.bind(base),
+        fetchCatalog: base.fetchCatalog.bind(base),
+        isAvailable: base.isAvailable.bind(base),
+        async resumeSession(handle, config, context, options) {
+          resumePurposes.push(options?.purpose ?? "interactive");
+          const session = await base.resumeSession(handle, config, context);
+          session.canStopRuntime = async () => true;
+          return session;
+        },
+      },
+    },
+  });
+
+  const now = new Date().toISOString();
+  const scope = { workspaceId: "wks_1", provider: "codex" as const, cwd: root };
+  const makeRecord = (
+    id: string,
+    overrides: Partial<Awaited<ReturnType<AgentStorage["get"]>> & object> = {},
+  ) => ({
+    id,
+    provider: "codex" as const,
+    cwd: root,
+    workspaceId: "wks_1",
+    createdAt: now,
+    updatedAt: now,
+    labels: {},
+    lastStatus: "error" as const,
+    archivedAt: null,
+    persistence: {
+      provider: "codex" as const,
+      sessionId: `native-${id}`,
+      nativeHandle: `native-${id}`,
+      metadata: { cwd: root },
+    },
+    ...overrides,
+  });
+
+  const errorStoppedId = "00000000-0000-4000-8000-000000000701";
+  const historyErrorId = "00000000-0000-4000-8000-000000000702";
+  const runningUnsettledId = "00000000-0000-4000-8000-000000000703";
+  const internalId = "00000000-0000-4000-8000-000000000704";
+  const missingHandleId = "00000000-0000-4000-8000-000000000705";
+  const activeIdleId = "00000000-0000-4000-8000-000000000706";
+
+  try {
+    await storage.upsert(makeRecord(errorStoppedId, { lastStatus: "error" }));
+    await storage.upsert(makeRecord(historyErrorId, { lastStatus: "error" }));
+    await storage.upsert(makeRecord(runningUnsettledId, { lastStatus: "running" }));
+    await storage.upsert(makeRecord(internalId, { lastStatus: "error", internal: true }));
+    await storage.upsert(makeRecord(missingHandleId, { lastStatus: "error", persistence: null }));
+
+    // 1. Stopped persisted session with lastStatus: error -> next-start without rewriting status or spawning runtime.
+    await expect(
+      manager.refreshWorkerAgentSession(errorStoppedId, () => false, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshNextStartError);
+    expect(manager.getAgent(errorStoppedId)).toBeNull();
+    expect((await storage.get(errorStoppedId))?.lastStatus).toBe("error");
+    expect(resumePurposes).toEqual([]);
+
+    // Scope mismatch on stopped error session -> scope-changed (never next-start).
+    await expect(
+      manager.refreshWorkerAgentSession(errorStoppedId, () => false, false, {
+        ...scope,
+        workspaceId: "wks_other",
+      }),
+    ).rejects.toBeInstanceOf(WorkerRefreshScopeChangedError);
+
+    // Pending delivery on stopped error session -> rejected as busy.
+    await expect(
+      manager.refreshWorkerAgentSession(errorStoppedId, () => true, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+
+    // Resuming the stopped session afterwards loads interactively through resumeSession.
+    const resumed = await ensureAgentLoaded(errorStoppedId, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      purpose: "interactive",
+    });
+    expect(resumed.id).toBe(errorStoppedId);
+    expect(resumePurposes).toEqual(["interactive"]);
+    await manager.closeAgent(errorStoppedId);
+
+    // 2. Read-only historySessions view -> next-start without launching an interactive runtime.
+    resumePurposes.length = 0;
+    await ensureAgentLoaded(historyErrorId, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      purpose: "history",
+    });
+    expect(resumePurposes).toEqual(["history"]);
+
+    await expect(
+      manager.refreshWorkerAgentSession(historyErrorId, () => false, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshNextStartError);
+    expect(resumePurposes).toEqual(["history"]);
+
+    // History view with pending delivery -> rejected.
+    await expect(
+      manager.refreshWorkerAgentSession(historyErrorId, () => true, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+
+    // History view with scope drift -> scope-changed.
+    await expect(
+      manager.refreshWorkerAgentSession(historyErrorId, () => false, false, {
+        ...scope,
+        cwd: "/workspace/different",
+      }),
+    ).rejects.toBeInstanceOf(WorkerRefreshScopeChangedError);
+
+    // 3. Unsettled running record with no live agent -> still rejected (not folded into next-start).
+    await expect(
+      manager.refreshWorkerAgentSession(runningUnsettledId, () => false, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+
+    // 4. Internal and missing-handle sessions -> still rejected.
+    await expect(
+      manager.refreshWorkerAgentSession(internalId, () => false, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+    await expect(
+      manager.refreshWorkerAgentSession(missingHandleId, () => false, false, scope),
+    ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+
+    // 5. Mixed sessions: active idle session still reloads normally while stopped & history return next-start.
+    const created = await manager.createAgent({ provider: "codex", cwd: root }, activeIdleId, {
+      workspaceId: "wks_1",
+    });
+    created.session!.canStopRuntime = async () => true;
+    const reloaded = await manager.refreshWorkerAgentSession(
+      activeIdleId,
+      () => false,
+      false,
+      scope,
+    );
+    expect(reloaded.id).toBe(activeIdleId);
+    expect(reloaded.session).not.toBe(created.session);
+
+    // 6. Session replaced/closed while refresh is queued -> rejected instead of refreshing new session or folding to next-start.
+    const closing = manager.closeAgent(activeIdleId);
+    const queuedRefresh = manager.refreshWorkerAgentSession(
+      activeIdleId,
+      () => false,
+      false,
+      scope,
+    );
+    await expect(queuedRefresh).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+    await closing;
+
+    // 7. Stopped record transitions from error -> running between first and second registry read -> rejected (not next-start).
+    const origGet = storage.get.bind(storage);
+    let errorReadCount = 0;
+    storage.get = async (id: string) => {
+      const rec = await origGet(id);
+      if (id === errorStoppedId && rec) {
+        errorReadCount += 1;
+        if (errorReadCount >= 2) {
+          return { ...rec, lastStatus: "running" };
+        }
+      }
+      return rec;
+    };
+    try {
+      await expect(
+        manager.refreshWorkerAgentSession(errorStoppedId, () => false, false, scope),
+      ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+      expect(errorReadCount).toBe(2);
+    } finally {
+      storage.get = origGet;
+    }
+  } finally {
+    await manager.closeAgent(errorStoppedId).catch(() => undefined);
+    await manager.closeAgent(historyErrorId).catch(() => undefined);
+    await manager.closeAgent(activeIdleId).catch(() => undefined);
+    await manager.flush();
+    await storage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
