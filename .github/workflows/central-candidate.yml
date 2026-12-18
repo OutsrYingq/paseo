@@ -1,37 +1,7 @@
 name: Central candidate image
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/central-candidate.yml"
-      - ".dockerignore"
-      - ".npmrc"
-      - "docker/base/**"
-      - "package.json"
-      - "package-lock.json"
-      - "tsconfig*.json"
-      - "patches/**"
-      - "scripts/postinstall-patches.mjs"
-      - "scripts/is-main-module.mjs"
-      - "scripts/trace-daemon.mjs"
-      - "scripts/build-daemon-web-ui.mjs"
-      - "scripts/clean-package-dist.mjs"
-      - "packages/*/package.json"
-      - "packages/app/**"
-      - "packages/cli/**"
-      - "packages/client/**"
-      - "packages/expo-two-way-audio/**"
-      - "packages/highlight/**"
-      - "packages/plugin/**"
-      - "packages/protocol/**"
-      - "packages/react-native-enriched-markdown/**"
-      - "packages/relay/**"
-      - "packages/server/**"
-      - "plugins/**"
-      - "skills/**"
-      - "!**/*.test.*"
-      - "!**/e2e/**"
+  workflow_dispatch:
 
 concurrency:
   group: central-candidate-${{ github.ref }}
