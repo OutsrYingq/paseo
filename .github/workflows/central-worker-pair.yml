@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       central_image:
-        description: Central image by digest from the Central candidate artifact
+        description: Central image by digest from AP (ghcr.io/lorelum/agent-platform/paseo-central@sha256:...) or manual fork candidate
         required: true
         type: string
       worker_image:
@@ -31,7 +31,7 @@ jobs:
     steps:
       - name: Validate the candidate pair
         run: |
-          [[ "$PASEO_TEST_CENTRAL_IMAGE" =~ ^ghcr\.io/outsryingq/paseo-central@sha256:[0-9a-f]{64}$ ]]
+          [[ "$PASEO_TEST_CENTRAL_IMAGE" =~ ^ghcr\.io/(lorelum/agent-platform|outsryingq)/paseo-central@sha256:[0-9a-f]{64}$ ]]
           [[ "$PASEO_TEST_WORKER_BRIDGE_IMAGE" =~ ^ghcr\.io/lorelum/agent-platform/resident-worker@sha256:[0-9a-f]{64}$ ]]
           {
             printf 'Central `%s`\n\nWorker `%s`\n\n' "$PASEO_TEST_CENTRAL_IMAGE" "$PASEO_TEST_WORKER_BRIDGE_IMAGE"
@@ -56,11 +56,20 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d)
           export DOCKER_CONFIG
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          printf '%s' "$CENTRAL_GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker pull --platform linux/amd64 "$PASEO_TEST_CENTRAL_IMAGE"
-          if [[ -n "$AP_GHCR_READ_TOKEN" ]]; then
-            : "${AP_GHCR_USERNAME:?Set AP_GHCR_READ_USERNAME to the read-only GHCR credential owner}"
-            printf '%s' "$AP_GHCR_READ_TOKEN" | docker login ghcr.io --username "$AP_GHCR_USERNAME" --password-stdin
+          login_ap() {
+            if [[ -n "$AP_GHCR_READ_TOKEN" ]]; then
+              : "${AP_GHCR_USERNAME:?Set AP_GHCR_READ_USERNAME to the read-only GHCR credential owner}"
+              printf '%s' "$AP_GHCR_READ_TOKEN" | docker login ghcr.io --username "$AP_GHCR_USERNAME" --password-stdin
+            fi
+          }
+          if [[ "$PASEO_TEST_CENTRAL_IMAGE" == ghcr.io/outsryingq/paseo-central@* ]]; then
+            printf '%s' "$CENTRAL_GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            docker pull --platform linux/amd64 "$PASEO_TEST_CENTRAL_IMAGE"
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            login_ap
+          else
+            login_ap
+            docker pull --platform linux/amd64 "$PASEO_TEST_CENTRAL_IMAGE"
           fi
           docker pull --platform linux/amd64 "$PASEO_TEST_WORKER_BRIDGE_IMAGE"
 
