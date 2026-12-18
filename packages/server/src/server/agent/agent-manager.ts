@@ -218,6 +218,10 @@ function assertWorkerRefreshScope(
 /** A persisted Worker session is stopped and will load configuration when reopened. */
 export class WorkerRefreshNextStartError extends Error {}
 
+function isSettledStoppedWorkerStatus(status: AgentLifecycleStatus): boolean {
+  return status === "idle" || status === "closed" || status === "error";
+}
+
 type RunCancellationCause = "reload" | "replace" | "rewind" | "stop";
 
 export class AgentRunCancellationError extends Error {
@@ -2438,12 +2442,45 @@ export class AgentManager {
           !existing?.workspaceId ||
           existing.session !== requestedSession ||
           existing.internal ||
-          !handle ||
-          this.historySessions.has(existing.session)
+          !handle
         ) {
           throw ineligible();
         }
         assertWorkerRefreshScope(agentId, existing, expected);
+
+        if (this.historySessions.has(existing.session)) {
+          const assertHistoryViewIdle = () => {
+            if (
+              this.agents.get(agentId)?.session !== requestedSession ||
+              !this.historySessions.has(requestedSession) ||
+              existing.activeForegroundTurnId !== null ||
+              existing.activeTurnId !== null ||
+              existing.pendingReplacement ||
+              existing.pendingPermissions.size > 0 ||
+              existing.inFlightPermissionResponses.size > 0 ||
+              existing.session.hasPendingWakeup?.() ||
+              existing.session.getPendingPermissions().length > 0 ||
+              hasPendingDelivery() ||
+              this.hasInFlightLifecycleActivity(agentId)
+            ) {
+              throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
+            }
+          };
+          assertHistoryViewIdle();
+          const record = await this.requireRegisteredWorkerAgent(
+            agentId,
+            existing.workspaceId,
+            handle,
+            expected,
+          );
+          if (!isSettledStoppedWorkerStatus(record.lastStatus)) {
+            throw ineligible();
+          }
+          assertHistoryViewIdle();
+          throw new WorkerRefreshNextStartError(
+            `Agent is viewing read-only history and will load configuration on next start: ${agentId}`,
+          );
+        }
 
         const assertIdle = () => {
           if (
@@ -2482,6 +2519,20 @@ export class AgentManager {
     );
   }
 
+  private hasInFlightLifecycleActivity(agentId: string): boolean {
+    return (
+      this.runs.hasRun(agentId) ||
+      this.inFlightAgentCloses.has(agentId) ||
+      this.collectingRuntimes.has(agentId) ||
+      this.pendingCancellations.has(agentId) ||
+      this.foregroundMutationTails.has(agentId) ||
+      this.replacementMutationTails.has(agentId) ||
+      this.sessionEventTails.has(agentId) ||
+      this.agentsAwaitingInitialSnapshotPersist.has(agentId) ||
+      this.providerSubagents.list(agentId).some((child) => child.status === "running")
+    );
+  }
+
   private async checkStoppedWorkerRefresh(
     agentId: string,
     hasPendingDelivery: () => boolean,
@@ -2494,14 +2545,21 @@ export class AgentManager {
       record.archivedAt ||
       record.internal ||
       !record.workspaceId ||
-      (record.lastStatus !== "idle" && record.lastStatus !== "closed") ||
+      !isSettledStoppedWorkerStatus(record.lastStatus) ||
       !saved
     ) {
       return;
     }
-    if (hasPendingDelivery())
+    if (hasPendingDelivery() || this.hasInFlightLifecycleActivity(agentId))
       throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
     await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved, expected);
+    if (
+      this.agents.has(agentId) ||
+      hasPendingDelivery() ||
+      this.hasInFlightLifecycleActivity(agentId)
+    ) {
+      throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
+    }
     throw new WorkerRefreshNextStartError(
       `Agent is stopped and will load configuration on next start: ${agentId}`,
     );
@@ -2512,7 +2570,7 @@ export class AgentManager {
     workspaceId: string,
     handle: AgentPersistenceHandle,
     expected: WorkerRefreshScope | undefined,
-  ): Promise<void> {
+  ): Promise<StoredAgentRecord> {
     const record = await this.requireRegistry().get(agentId);
     if (
       !record ||
@@ -2527,6 +2585,7 @@ export class AgentManager {
       );
     }
     assertWorkerRefreshScope(agentId, record, expected);
+    return record;
   }
 
   private reloadAgentSessionInternal(
