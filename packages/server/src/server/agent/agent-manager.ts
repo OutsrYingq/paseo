@@ -2552,7 +2552,17 @@ export class AgentManager {
     }
     if (hasPendingDelivery() || this.hasInFlightLifecycleActivity(agentId))
       throw new WorkerRefreshRejectedError(`Agent is busy or has pending work: ${agentId}`);
-    await this.requireRegisteredWorkerAgent(agentId, record.workspaceId, saved, expected);
+    const latest = await this.requireRegisteredWorkerAgent(
+      agentId,
+      record.workspaceId,
+      saved,
+      expected,
+    );
+    if (!isSettledStoppedWorkerStatus(latest.lastStatus)) {
+      throw new WorkerRefreshRejectedError(
+        `Agent is not an eligible persisted Codex or OMP agent on this Worker Host: ${agentId}`,
+      );
+    }
     if (
       this.agents.has(agentId) ||
       hasPendingDelivery() ||

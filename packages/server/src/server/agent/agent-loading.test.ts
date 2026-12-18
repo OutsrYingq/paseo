@@ -823,6 +823,28 @@ test("Worker refresh classifies stopped error sessions and read-only history vie
     );
     await expect(queuedRefresh).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
     await closing;
+
+    // 7. Stopped record transitions from error -> running between first and second registry read -> rejected (not next-start).
+    const origGet = storage.get.bind(storage);
+    let errorReadCount = 0;
+    storage.get = async (id: string) => {
+      const rec = await origGet(id);
+      if (id === errorStoppedId && rec) {
+        errorReadCount += 1;
+        if (errorReadCount >= 2) {
+          return { ...rec, lastStatus: "running" };
+        }
+      }
+      return rec;
+    };
+    try {
+      await expect(
+        manager.refreshWorkerAgentSession(errorStoppedId, () => false, false, scope),
+      ).rejects.toBeInstanceOf(WorkerRefreshRejectedError);
+      expect(errorReadCount).toBe(2);
+    } finally {
+      storage.get = origGet;
+    }
   } finally {
     await manager.closeAgent(errorStoppedId).catch(() => undefined);
     await manager.closeAgent(historyErrorId).catch(() => undefined);
