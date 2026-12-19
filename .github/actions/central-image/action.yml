@@ -8,7 +8,7 @@ inputs:
     description: Npm registry for the Central build stages
     required: true
   export-cache:
-    description: Update the candidate cache on trusted manual builds only
+    description: Refresh the Central cache on main pushes and manual candidate builds
     default: 'false'
 runs:
   using: composite
@@ -75,6 +75,13 @@ runs:
           fi
           sleep 1
         done
+        status=$(docker exec "$container" curl -sS --max-time 5 --noproxy '*' \
+          --cacert /etc/paseo-admission/ca.crt --resolve workerops.test:6767:127.0.0.1 \
+          -o /dev/null -w '%{http_code}' https://workerops.test:6767/)
+        if [[ "$status" != 404 ]]; then
+          echo "Expected headless Central to return 404 for GET /, got $status"
+          exit 1
+        fi
         docker exec -u 1000:1000 -i "$container" node --input-type=module <<'NODE'
         import { randomUUID } from "node:crypto";
         import { once } from "node:events";
@@ -82,6 +89,10 @@ runs:
         import { createServer } from "node:https";
         import { createRequire } from "node:module";
         import { pathToFileURL } from "node:url";
+        // A missing web bundle alone also produces 404.
+        if (process.env.PASEO_WEB_UI_ENABLED !== "false") {
+          throw new Error("Central image must explicitly disable the Web UI");
+        }
         const require = createRequire(readFileSync("/etc/paseo-server-entry", "utf8").trim());
         const { WebSocket } = require("ws");
         const { DaemonClient } = await import(pathToFileURL(require.resolve("@getpaseo/client/internal/daemon-client")));

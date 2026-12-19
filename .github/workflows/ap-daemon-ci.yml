@@ -50,6 +50,7 @@ jobs:
           filters: |
             workflows:
               - '.github/workflows/{ap-daemon-ci,central-candidate,central-worker-pair}.yml'
+              - '.github/actions/central-image/**'
             image:
               - '.github/actions/central-image/**'
               - '.github/workflows/{ap-daemon-ci,central-candidate}.yml'
@@ -57,6 +58,12 @@ jobs:
               - 'docker/base/**'
               - 'package.json'
               - 'package-lock.json'
+              - 'patches/**'
+              - 'scripts/postinstall-patches.mjs'
+              - 'scripts/build-daemon-web-ui.mjs'
+              - 'plugins/package.json'
+              - 'packages/*/package.json'
+              - 'packages/react-native-enriched-markdown/postinstall.mjs'
             pair:
               - '.github/workflows/central-worker-pair.yml'
               - 'packages/server/src/server/worker-host-runtime.local.e2e.test.ts'
@@ -221,6 +228,7 @@ jobs:
         with:
           image: paseo-central:ci
           npm-registry: ${{ vars.CI_NPM_REGISTRY || 'https://registry.npmjs.org' }}
+          export-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
   acceptance:
     name: AP acceptance
