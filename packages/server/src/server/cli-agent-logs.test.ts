@@ -299,7 +299,13 @@ test("one-shot logs preserve history order across pages and exit when a page tim
         limit?: number;
         cursor?: { epoch: string; seq: number };
       }> = [];
-      let dropTimelineRequests = false;
+      // Keep the real RPC deadline and CLI exit check, but let pagination run while it expires.
+      const stalled = await ctx.client.createAgent({
+        provider: "codex",
+        cwd: ctx.daemon.paseoHome,
+        title: "stalled logs",
+      });
+      let stalledRequests = 0;
       proxy.on("connection", (downstream) => {
         const upstream = new WebSocket(`ws://127.0.0.1:${ctx.daemon.port}/ws`);
         upstreams.push(upstream);
@@ -317,12 +323,15 @@ test("one-shot logs preserve history order across pages and exit when a page tim
           try {
             const frame = binary ? undefined : JSON.parse(data.toString());
             if (frame?.message?.type === "fetch_agent_timeline_request") {
+              if (frame.message.agentId === stalled.id) {
+                stalledRequests++;
+                return;
+              }
               requests.push({
                 direction: frame.message.direction,
                 limit: frame.message.limit,
                 cursor: frame.message.cursor,
               });
-              if (dropTimelineRequests) return;
             }
             upstream.send(data, { binary });
           } catch {
@@ -362,7 +371,6 @@ test("one-shot logs preserve history order across pages and exit when a page tim
         `127.0.0.1:${address.port}`,
         "agent",
         "logs",
-        agent.id,
       ];
       const cases = [
         {
@@ -411,8 +419,8 @@ test("one-shot logs preserve history order across pages and exit when a page tim
           json: false,
         },
       ];
-      const runLogs = (flags: string[], timeout = 30_000) =>
-        promisify(execFile)(process.execPath, [...prefix, ...flags], {
+      const runLogs = (agentId: string, flags: string[], timeout = 30_000) =>
+        promisify(execFile)(process.execPath, [...prefix, agentId, ...flags], {
           cwd: ctx.daemon.paseoHome,
           env: {
             ...Object.fromEntries(
@@ -424,10 +432,15 @@ test("one-shot logs preserve history order across pages and exit when a page tim
           maxBuffer: 8 * 1024 * 1024,
           timeout,
         });
+      const stalledExit = runLogs(stalled.id, ["--tail", "5"], 75_000).then(
+        () => null,
+        (error: { code: number | null; signal: string | null; stdout: string; stderr: string }) =>
+          error,
+      );
       const observed: Array<typeof requests> = [];
       for (const entry of cases) {
         requests.length = 0;
-        const { stdout, stderr } = await runLogs(entry.flags);
+        const { stdout, stderr } = await runLogs(agent.id, entry.flags);
         const parsed = entry.json
           ? (JSON.parse(stdout) as { agentId: string; items: Array<{ text: string }> })
           : undefined;
@@ -478,15 +491,9 @@ test("one-shot logs preserve history order across pages and exit when a page tim
       assert.deepStrictEqual(observed[9], []);
       assert.deepStrictEqual(observed[10], []);
 
-      // Leave the connection open and withhold only the timeline reply.
-      requests.length = 0;
-      dropTimelineRequests = true;
-      const timedOut = await runLogs(["--tail", "5"], 75_000).then(
-        () => assert.fail("The CLI should exit with an error when the daemon does not reply"),
-        (error: { code: number | null; signal: string | null; stdout: string; stderr: string }) =>
-          error,
-      );
-      assert.strictEqual(requests.length, 1);
+      const timedOut = await stalledExit;
+      assert(timedOut, "The CLI should exit with an error when the daemon does not reply");
+      assert.strictEqual(stalledRequests, 1);
       assert.strictEqual(timedOut.stdout, "");
       assert.match(timedOut.stderr, /No response to fetch_agent_timeline_request after 60000ms/);
       assert.strictEqual(timedOut.signal, null, "CLI remained running after printing the timeout");
