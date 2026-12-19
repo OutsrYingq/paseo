@@ -3,6 +3,7 @@ name: AP daemon CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
   workflow_dispatch:
@@ -21,23 +22,59 @@ env:
   NPM_CONFIG_FUND: "false"
 
 jobs:
-  verify:
-    if: github.repository == 'OutsrYingq/paseo'
+  changes:
+    if: github.repository == 'OutsrYingq/paseo' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      verify: ${{ steps.route.outputs.verify }}
+      daemon: ${{ steps.route.outputs.daemon }}
+      shared: ${{ steps.route.outputs.shared }}
+      app: ${{ steps.route.outputs.app }}
+      desktop: ${{ steps.route.outputs.desktop }}
+      image: ${{ steps.route.outputs.image }}
+      unit: ${{ steps.route.outputs.unit }}
+      tests: ${{ steps.paths.outputs.unit_files }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 2
           persist-credentials: false
-
-      - name: Route daemon and Desktop contracts
-        id: changes
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: paths
         if: github.event_name != 'workflow_dispatch'
-        uses: dorny/paths-filter@d1c1ffe0248fe513906c8e24db8ea791d46f8590 # v3.0.3
         with:
-          base: ${{ github.ref }}
+          base: ${{ github.event_name == 'push' && github.ref || '' }}
+          predicate-quantifier: some-with-excludes
+          list-files: json
           filters: |
+            workflows:
+              - '.github/workflows/{ap-daemon-ci,central-candidate,central-worker-pair}.yml'
+            image:
+              - '.github/actions/central-image/**'
+              - '.github/workflows/{ap-daemon-ci,central-candidate}.yml'
+              - '.dockerignore'
+              - 'docker/base/**'
+              - 'package.json'
+              - 'package-lock.json'
+            pair:
+              - '.github/workflows/central-worker-pair.yml'
+              - 'packages/server/src/server/worker-host-runtime.local.e2e.test.ts'
+            unit:
+              - added|modified|copied: 'packages/server/src/**/*.test.ts'
+              - '!packages/server/src/**/*.e2e.test.ts'
+            removed:
+              - deleted: 'packages/server/src/**/*.test.ts'
+            e2e:
+              - 'packages/server/src/**/*.e2e.test.ts'
+              - '!packages/server/src/server/worker-host-runtime.local.e2e.test.ts'
+            daemon:
+              - 'packages/{server,cli,relay,highlight}/**'
+              - '!packages/server/src/**/*.test.ts'
+              - 'plugins/**'
+              - 'skills/**'
+              - 'scripts/{daemon-launch-contract.test,clean-package-dist,is-main-module,trace-daemon,build-daemon-web-ui}.mjs'
+              - 'packages/website/public/schemas/paseo.config.v1.json'
             shared:
               - '.github/workflows/ap-daemon-ci.yml'
               - '.npmrc'
@@ -49,13 +86,6 @@ jobs:
               - 'tsconfig*.json'
               - 'vitest.config.ts'
               - 'packages/{client,protocol,plugin}/**'
-            daemon:
-              - 'docker/base/**'
-              - 'packages/{server,cli,relay,highlight}/**'
-              - 'plugins/**'
-              - 'skills/**'
-              - 'scripts/{daemon-launch-contract.test,clean-package-dist,is-main-module,trace-daemon,build-daemon-web-ui}.mjs'
-              - 'packages/website/public/schemas/paseo.config.v1.json'
             app:
               - 'packages/app/{package.json,*config.ts,vitest.setup.ts}'
               - 'packages/app/src/agent-commands/**'
@@ -68,46 +98,150 @@ jobs:
               - 'packages/desktop/{package.json,tsconfig.json}'
               - 'packages/desktop/src/{main,preload}.ts'
               - 'packages/desktop/src/{daemon,features/browser-automation}/**'
+      - name: Validate AP workflows
+        if: github.event_name == 'workflow_dispatch' || steps.paths.outputs.workflows == 'true'
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes= .github/workflows/{ap-daemon-ci,central-candidate,central-worker-pair}.yml
+      # Both runIf contracts require the protected image pair. Don't report skips as E2E passes.
+      - uses: actions/setup-node@v6
+        if: github.event_name == 'workflow_dispatch' || steps.paths.outputs.pair == 'true'
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Check pair harness syntax without image credentials
+        if: github.event_name == 'workflow_dispatch' || steps.paths.outputs.pair == 'true'
+        run: |
+          node --experimental-strip-types --check packages/server/src/server/worker-host-runtime.local.e2e.test.ts
+          echo 'Syntax only. Run Central and Worker candidate acceptance on main with both digests for the real image checks.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Select checks
+        id: route
+        env:
+          FULL: ${{ github.event_name == 'workflow_dispatch' }}
+          SHARED: ${{ steps.paths.outputs.shared }}
+          DAEMON: ${{ steps.paths.outputs.daemon }}
+          REMOVED: ${{ steps.paths.outputs.removed }}
+          E2E: ${{ steps.paths.outputs.e2e }}
+          UNIT: ${{ steps.paths.outputs.unit }}
+          IMAGE: ${{ steps.paths.outputs.image }}
+          PAIR: ${{ steps.paths.outputs.pair }}
+          APP: ${{ steps.paths.outputs.app }}
+          DESKTOP: ${{ steps.paths.outputs.desktop }}
+        run: |
+          if [[ $FULL == true ]]; then
+            SHARED=true IMAGE=true UNIT=false
+          else
+            for flag in "$SHARED" "$DAEMON" "$REMOVED" "$E2E" "$UNIT" "$IMAGE" "$PAIR" "$APP" "$DESKTOP"; do
+              [[ $flag == true || $flag == false ]] || exit 1
+            done
+          fi
+          if [[ $SHARED == true ]]; then DAEMON=true APP=true DESKTOP=true; fi
+          if [[ $REMOVED == true || $E2E == true ]]; then DAEMON=true; fi
+          verify=false
+          if [[ "$DAEMON $UNIT $APP $DESKTOP" == *true* ]]; then verify=true; fi
+          {
+            echo "verify=$verify"
+            echo "daemon=$DAEMON"
+            echo "shared=$SHARED"
+            echo "app=$APP"
+            echo "desktop=$DESKTOP"
+            echo "image=$IMAGE"
+            echo "unit=$UNIT"
+          } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v4
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
+  verify:
+    needs: changes
+    if: needs.changes.outputs.verify == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.daemon == 'true' && '[1,2]' || '[1]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
-
       - name: Install dependencies
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
         run: node scripts/npm-retry.mjs ci
-
       - name: Build workspace dependencies
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.changes != '[]'
         run: npm run build:server-deps
-
-      - name: Install Claude CLI required by daemon unit tests
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.daemon == 'true'
-        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code
-
-      - name: Build and test daemon and CLI contracts
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.daemon == 'true'
+      - name: Build daemon and CLI for server tests
+        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.unit == 'true'
         run: |
+          node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code
           git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
           npm run build --workspace=@getpaseo/server
           npm run build --workspace=@getpaseo/cli
+      - name: Server unit tests (${{ matrix.shard }}/2)
+        if: needs.changes.outputs.daemon == 'true'
+        run: npm run test:unit --workspace=@getpaseo/server -- --shard=${{ matrix.shard }}/2
+      - name: Changed server unit tests only
+        if: needs.changes.outputs.daemon == 'false' && needs.changes.outputs.unit == 'true'
+        env:
+          TESTS: ${{ needs.changes.outputs.tests }}
+        run: |
+          mapfile -d '' files < <(jq -jr '.[] | ltrimstr("packages/server/") + "\u0000"' <<< "$TESTS")
+          (( ${#files[@]} > 0 ))
+          npm run test:unit --workspace=@getpaseo/server -- "${files[@]}"
+      # The two slowest POSIX plugin suites and the terminal manager currently land on shard 2.
+      # Keep one-off contracts on shard 1, which is also the only shard on app-only changes.
+      - name: Daemon launch and subscription contracts
+        if: matrix.shard == 1 && needs.changes.outputs.daemon == 'true'
+        run: |
           node --test scripts/daemon-launch-contract.test.mjs
-          npm run test:unit --workspace=@getpaseo/server
           npm exec --workspace=@getpaseo/server -- vitest run src/server/owned-subscriptions-client.e2e.test.ts
-
       - name: Test shared browser protocol
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true'
+        if: matrix.shard == 1 && needs.changes.outputs.shared == 'true'
         run: npm exec --workspace=@getpaseo/protocol -- vitest run
-
       - name: Test Desktop connection, browser routing and settings
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.app == 'true'
+        if: matrix.shard == 1 && needs.changes.outputs.app == 'true'
         run: |
           npx playwright install chromium
           npm run build --workspace=@getpaseo/expo-two-way-audio
           npm run test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts src/desktop/browser/proxy/internal/use-host-browser-proxy.test.ts src/desktop/browser/store/state.test.ts src/screens/settings/paseo-tools-card.browser.test.tsx src/utils/agent-command-autocomplete.test.ts
-
       - name: Test Electron browser bridge and daemon paths
-        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.shared == 'true' || steps.changes.outputs.desktop == 'true'
+        if: matrix.shard == 1 && needs.changes.outputs.desktop == 'true'
         run: npm exec --workspace=@getpaseo/desktop -- vitest run src/features/browser-automation src/daemon/runtime-paths.test.ts
+
+  central:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/central-image
+        with:
+          image: paseo-central:ci
+          npm-registry: ${{ vars.CI_NPM_REGISTRY || 'https://registry.npmjs.org' }}
+
+  acceptance:
+    name: AP acceptance
+    needs: [changes, verify, central]
+    if: always() && github.repository == 'OutsrYingq/paseo' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every selected group
+        env:
+          ROUTE: ${{ needs.changes.result }}
+          VERIFY: ${{ needs.changes.outputs.verify }}
+          IMAGE: ${{ needs.changes.outputs.image }}
+          TEST_RESULT: ${{ needs.verify.result }}
+          IMAGE_RESULT: ${{ needs.central.result }}
+        run: |
+          [[ $ROUTE == success ]]
+          require() {
+            echo "$1: required=$2 result=$3"
+            [[ $2 == true && $3 == success || $2 == false && $3 == skipped ]]
+          }
+          require verify "$VERIFY" "$TEST_RESULT"
+          require central "$IMAGE" "$IMAGE_RESULT"

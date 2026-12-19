@@ -534,8 +534,8 @@ Package imports resolve through package exports to compiled `dist/` output, not 
 Use the named root build targets instead of remembering workspace dependency chains:
 
 ```bash
-npm run build:client       # protocol -> client
-npm run build:server-deps  # highlight -> relay -> protocol -> client
+npm run build:client       # protocol -> relay -> client
+npm run build:server-deps  # build:client, then highlight and plugin in parallel
 npm run build:server       # server-deps -> server -> cli
 npm run build:app-deps     # highlight -> protocol -> client -> expo-two-way-audio
 ```
