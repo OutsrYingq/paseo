@@ -2986,7 +2986,6 @@ export class VoiceAssistantWebSocketServer {
               agentRequestReceipts: true,
               nonAgentMessageQueue: true,
               agentMessageQueue: true,
-              uploadedImageAttachments: true,
               agentActiveTurnBehaviors: true,
               projectAdd: true,
               projectCreateDirectory: true,

@@ -17,6 +17,7 @@ import {
   type PaseoWorkerSnapshot,
 } from "./paseo-admission.js";
 import { AdmissionError } from "./paseo-admission.js";
+import { hasPendingWorkerSend, trackWorkerSend } from "./session/worker/worker-refresh-session.js";
 import { sendWorkerMessage } from "./worker-message-send.js";
 import { createPersistedWorkspaceRecord } from "./workspace-registry.js";
 
@@ -1228,6 +1229,205 @@ test("Worker fail_unknown recovery ignores rejected timeline rows with matching 
       expect(await runtime.messageReceipts.getState(agentId, msgId, fp)).toBe("pending");
     });
     expect(await runtime.messageReceipts.getState(agentId, msgId, fp)).not.toBe("completed");
+  } finally {
+    await host.close();
+    await removeTempDir(root);
+  }
+});
+
+test("Stop-held Worker queue releases Host idle lease and AP refresh busy lock after markHeld persists, preserves held item across reconnect, and re-tracks on release", async () => {
+  const root = await createTempDir("paseo-stop-held-idle-", { cleanup: "manual" });
+  const workspaceId = "wks_0000000000000004";
+  const agentId = "agent-held-idle";
+  const msgId = "m-held-idle";
+  const now = new Date().toISOString();
+  let idleCount = 0;
+
+  let host = new LogicalHost(
+    { workerId: a, scope: a, serverId: "srv_a", hostname: a },
+    root,
+    pino({ level: "silent" }),
+    {
+      target: {
+        url: "wss://worker.test/v1/process",
+        tlsServerName: "worker.test",
+        podUid: "pod-1",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+      providers: ["codex"],
+    },
+    () => {
+      idleCount += 1;
+    },
+  );
+  try {
+    await host.start();
+    const runtime = host.getWorkerRuntime()!;
+    await host.workspaces.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId,
+        serverId: host.identity.serverId,
+        projectId: "proj-1",
+        displayName: "Workspace",
+        cwd: "/workspace/app",
+        kind: "directory",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    await host.agents.upsert({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      config: {},
+      createdAt: now,
+      updatedAt: now,
+      persistence: { provider: "codex", sessionId: "thr-held-idle" },
+    });
+    await host.agents.flush();
+
+    const releaseSession = host.retainSession();
+    vi.spyOn(runtime.agentManager, "hasInFlightRun").mockReturnValue(true);
+    vi.spyOn(runtime.agentManager, "getAgent").mockReturnValue({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      lifecycle: "running",
+      title: "Worker agent",
+    } as never);
+
+    const authority = {
+      host,
+      workerId: a,
+      podUid: "pod-1",
+      signal: host.signal,
+      assertAllowed: () => {},
+    };
+    const promptHeld = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "stay held after stop",
+    });
+    const admission = host.admitSend(agentId, () =>
+      workerAdmission.run(authority, () =>
+        sendWorkerMessage({
+          host,
+          agentId,
+          msg: {
+            type: "send_agent_message_request",
+            requestId: "r-held-1",
+            agentId,
+            messageId: msgId,
+            text: "stay held after stop",
+            activeTurnBehavior: "queue",
+          },
+          prompt: promptHeld,
+          agentManager: runtime.agentManager,
+          agentMessages: runtime.agentMessages,
+          messageReceipts: runtime.messageReceipts,
+          prepare: async () => {},
+          logger: pino({ level: "silent" }),
+        }),
+      ),
+    );
+    trackWorkerSend(runtime.agentManager, agentId, admission);
+    await admission;
+
+    // While actively queued (not held): AP refresh sees busy, and disconnecting client does NOT idle-retire Host.
+    expect(
+      hasPendingWorkerSend(runtime.agentManager, agentId) ||
+        runtime.agentMessages.hasPending(agentId),
+    ).toBe(true);
+    releaseSession();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(idleCount).toBe(0);
+
+    // User clicks Stop -> queue moves to held and persists -> AP refresh is unblocked AND Host becomes idle!
+    runtime.agentMessages.holdRecipient(agentId);
+    expect(hasPendingWorkerSend(runtime.agentManager, agentId)).toBe(false);
+    expect(runtime.agentMessages.hasPending(agentId)).toBe(false);
+    await vi.waitFor(() => expect(idleCount).toBe(1), { timeout: 5_000 });
+    await host.close();
+
+    // Reopen Host on same Pod -> held message survives in SQLite and does NOT auto-execute.
+    let idleCount2 = 0;
+    host = new LogicalHost(
+      { workerId: a, scope: a, serverId: "srv_a", hostname: a },
+      root,
+      pino({ level: "silent" }),
+      {
+        target: {
+          url: "wss://worker.test/v1/process",
+          tlsServerName: "worker.test",
+          podUid: "pod-1",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+        providers: ["codex"],
+      },
+      () => {
+        idleCount2 += 1;
+      },
+    );
+    const runtime2 = host.getWorkerRuntime()!;
+    let inFlight2 = false;
+    const dispatchedPrompts: unknown[] = [];
+    vi.spyOn(runtime2.agentManager, "hasInFlightRun").mockImplementation(() => inFlight2);
+    vi.spyOn(runtime2.agentManager, "getAgent").mockReturnValue({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      lifecycle: "idle",
+      title: "Worker agent",
+    } as never);
+    vi.spyOn(runtime2.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        dispatchedPrompts.push(prompt);
+        promptStart?.bind({
+          token: "tok-held-release",
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: "turn-held-release" },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    await host.start();
+    const listAfterRestart = await runtime2.agentMessages.list(agentId);
+    expect(listAfterRestart.held).toBe(true);
+    expect(listAfterRestart.items.map((item) => item.id)).toEqual([msgId]);
+    expect(dispatchedPrompts).toEqual([]);
+    expect(runtime2.agentMessages.hasPending(agentId)).toBe(false);
+
+    // Explicitly release held while a turn is running -> Host re-tracks active lease until drained, then executes once!
+    inFlight2 = true;
+    const releaseSession2 = host.retainSession();
+    await runtime2.agentMessages.releaseHeld(agentId);
+    expect(runtime2.agentMessages.hasPending(agentId)).toBe(true);
+    releaseSession2();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(idleCount2).toBe(0);
+
+    inFlight2 = false;
+    runtime2.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(dispatchedPrompts).toEqual(["stay held after stop"]), {
+      timeout: 5_000,
+    });
+    await vi.waitFor(() => expect(idleCount2).toBe(1), { timeout: 5_000 });
   } finally {
     await host.close();
     await removeTempDir(root);

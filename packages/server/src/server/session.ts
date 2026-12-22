@@ -6483,40 +6483,40 @@ export class Session {
 
       const { snapshot, liveSnapshot, initialPromptStarted, initialPromptError } =
         await createAgentCommand(
-        {
-          agentManager: this.agentManager,
-          agentStorage: this.agentStorage,
-          logger: this.sessionLogger,
-          paseoHome: this.paseoHome,
-          worktreesRoot: this.worktreesRoot,
-          providerSnapshotManager: this.providerSnapshotManager,
-        },
-        {
-          kind: "session",
-          onAgentReady: async (agent) => {
-            createdAgentId = agent.id;
-            await onAgentReady?.(await this.buildAgentPayload(agent));
+          {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            logger: this.sessionLogger,
+            paseoHome: this.paseoHome,
+            worktreesRoot: this.worktreesRoot,
+            providerSnapshotManager: this.providerSnapshotManager,
           },
-          agentId,
-          config: resolvedIntent.config,
-          workspaceId: resolvedIntent.intent.workspaceId,
-          background: resolvedIntent.background,
-          initialPrompt,
-          source: msg.callerAgentId
-            ? { kind: "agent-message", agentId: msg.callerAgentId }
-            : undefined,
-          clientMessageId,
-          outputSchema,
-          images,
-          attachments,
-          resolvedPrompt,
-          labels: resolvedIntent.intent.labels,
-          metadata: msg.metadata,
-          env,
-          provisionalTitle,
-          firstAgentContext,
-        },
-      );
+          {
+            kind: "session",
+            onAgentReady: async (agent) => {
+              createdAgentId = agent.id;
+              await onAgentReady?.(await this.buildAgentPayload(agent));
+            },
+            agentId,
+            config: resolvedIntent.config,
+            workspaceId: resolvedIntent.intent.workspaceId,
+            background: resolvedIntent.background,
+            initialPrompt,
+            source: msg.callerAgentId
+              ? { kind: "agent-message", agentId: msg.callerAgentId }
+              : undefined,
+            clientMessageId,
+            outputSchema,
+            images,
+            attachments,
+            resolvedPrompt,
+            labels: resolvedIntent.intent.labels,
+            metadata: msg.metadata,
+            env,
+            provisionalTitle,
+            firstAgentContext,
+          },
+        );
       createdAgentId = snapshot.id;
       // `snapshot` predates the initial prompt; subscribers keep the last state they receive.
       await this.agentUpdates.forwardLiveAgent(
@@ -6798,7 +6798,8 @@ export class Session {
       agentStorage: this.agentStorage,
       agentMessages: this.agentMessages,
       logger: this.sessionLogger,
-      restoreLegacyWorkspace: (agentId) => this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId),
+      restoreLegacyWorkspace: (agentId) =>
+        this.restoreOwningWorkspaceForLegacyAgentRefresh(agentId),
       refreshLocalAgent: (agentId) => this.refreshAgentFromPersistence(agentId),
       forwardLiveAgent: (agent) => this.agentUpdates.forwardLiveAgent(agent),
       forwardStoredAgent: (record) => this.agentUpdates.forwardStoredAgent(record),
@@ -6880,7 +6881,8 @@ export class Session {
           agentId,
         );
         if (this.workerHost) {
-          const delivery = this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
+          const delivery =
+            this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
           if ("holdRecipient" in delivery && typeof delivery.holdRecipient === "function") {
             delivery.holdRecipient(agentId);
           }
@@ -12184,7 +12186,6 @@ export class Session {
             agentMessages: worker.agentMessages,
             messageReceipts: worker.messageReceipts,
             prepare: () => this.prepareAgentMessage(agentId, msg.text),
-            track: (sent) => trackWorkerSend(this.agentManager, agentId, sent),
             logger: this.sessionLogger,
           }),
         );

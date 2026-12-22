@@ -1,8 +1,4 @@
-import {
-  BUILTIN_TOOL_GROUPS,
-  type BuiltInToolGroup,
-  type DaemonPermission,
-} from "@getpaseo/protocol/messages";
+import type { BuiltInToolGroup, DaemonPermission } from "@getpaseo/protocol/messages";
 
 export type PaseoToolGroup = BuiltInToolGroup | "voice" | "plugin";
 export type PaseoToolScope = "agent" | "top-level" | "both";
@@ -13,7 +9,16 @@ export interface PaseoToolMetadata {
   readonly permission: DaemonPermission;
 }
 
-const BUILTIN_TOOL_GROUP_SET: ReadonlySet<string> = new Set(BUILTIN_TOOL_GROUPS);
+// Keep runtime imports free of `@getpaseo/protocol/messages` so lightweight server entrypoints
+// (supervisor, daemon-control, daemon-files, configuration) never pull in wire schemas.
+const BUILTIN_TOOL_GROUP_MAP: Record<BuiltInToolGroup, true> = {
+  orchestration: true,
+  schedules: true,
+  changeRequests: true,
+  browser: true,
+};
+
+const BUILTIN_TOOL_GROUP_SET: ReadonlySet<string> = new Set(Object.keys(BUILTIN_TOOL_GROUP_MAP));
 
 export function isBuiltInToolGroup(group: PaseoToolGroup): group is BuiltInToolGroup {
   return BUILTIN_TOOL_GROUP_SET.has(group);

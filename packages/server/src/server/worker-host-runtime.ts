@@ -155,10 +155,15 @@ export function createWorkerHostRuntime(
     deferMarkDispatching: true,
     refreshWorkerBinding: (binding) => ({ ...binding, podUid: target.podUid }),
     onActiveDelivery: (dispatched) => {
+      if (host.signal.aborted) return;
+      let onAbort: (() => void) | undefined;
       const hostAborted = new Promise<void>((resolve) => {
-        if (host.signal.aborted) resolve();
-        else host.signal.addEventListener("abort", () => resolve(), { once: true });
+        onAbort = () => resolve();
+        host.signal.addEventListener("abort", onAbort, { once: true });
       });
+      const cleanup = () => {
+        if (onAbort) host.signal.removeEventListener("abort", onAbort);
+      };
       host.track(
         Promise.race([
           dispatched.then(
@@ -166,7 +171,7 @@ export function createWorkerHostRuntime(
             () => undefined,
           ),
           hostAborted,
-        ]),
+        ]).finally(cleanup),
       );
     },
     defaultWorkerAuthority,

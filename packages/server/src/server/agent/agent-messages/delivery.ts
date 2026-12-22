@@ -113,6 +113,8 @@ interface Admitted extends QueuedContent {
   /** True once the record exists in the store (for ordering concurrent lazy saves). */
   persisted: boolean;
   dispatchAttemptedAt?: string;
+  /** Resolves once this message leaves active (non-held) delivery: settled, durably held, or closed. */
+  activeLease?: { promise: Promise<void>; resolve: () => void };
   receipt: AgentMessageReceipt;
   resolve(disposition: PromptDispatchDisposition): void;
   reject(error: unknown): void;
@@ -820,8 +822,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
   }
 
   /** The message reached its end: delivered, failed, or withdrawn. */
+  type ActiveLease = NonNullable<Admitted["activeLease"]>;
+
+  function acquireActiveLease(message: Admitted): void {
+    if (message.activeLease || closed) return;
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const lease: ActiveLease = { promise, resolve };
+    message.activeLease = lease;
+    dependencies.onActiveDelivery?.(lease.promise);
+  }
+
+  function releaseActiveLease(message: Admitted, expected?: ActiveLease): void {
+    const lease = message.activeLease;
+    if (!lease) return;
+    if (expected && lease !== expected) return;
+    message.activeLease = undefined;
+    lease.resolve();
+  }
+
   function settle(message: Admitted, state: "claimed" | "rejected" | "withdrawn"): void {
     message.state = state;
+    releaseActiveLease(message);
     const inbox = inboxes.get(message.recipientId);
     const index = inbox?.messages.indexOf(message) ?? -1;
     if (!inbox || index < 0) return;
@@ -1441,6 +1465,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       inbox.phase = "held";
       return;
     }
+    acquireActiveLease(item);
     const batchesInQuietWindow =
       item.source?.kind === "agent-notification" && item.urgency !== "interrupt";
     if (item.urgency && !batchesInQuietWindow) {
@@ -1582,12 +1607,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     clearCap(inbox);
     inbox.phase = "held";
     inbox.stops++;
+    const heldLeases: Array<{ message: Admitted; lease: ActiveLease }> = [];
     for (const message of inbox.messages) {
       message.urgency = null;
       message.promoted = false;
       message.held = true;
+      if (message.activeLease) {
+        heldLeases.push({ message, lease: message.activeLease });
+      }
     }
-    void write(store.markHeld(recipientId), recipientId);
+    const markHeldWrite = write(store.markHeld(recipientId), recipientId);
+    if (heldLeases.length) {
+      const release = () => {
+        for (const { message, lease } of heldLeases) {
+          if (message.held) releaseActiveLease(message, lease);
+        }
+      };
+      void markHeldWrite.then(release, release);
+    }
     notifyIfFollowUpCleared(recipientId);
   }
 
@@ -1604,7 +1641,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         message.workerBinding = refreshed;
         updatedBindings.set(message.id, refreshed);
       }
-      dependencies.onActiveDelivery?.(message.receipt.dispatched);
+      acquireActiveLease(message);
     }
     inbox.phase = "waiting";
     if (inbox.messages.length) {
@@ -1760,7 +1797,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     inboxes.set(recipientId, inbox);
     for (const item of restored) {
       if (!item.held) {
-        dependencies.onActiveDelivery?.(item.receipt.dispatched);
+        acquireActiveLease(item);
       }
     }
     const interrupted = restored.filter((_, index) => saved[index]!.state === "dispatching");
@@ -2072,10 +2109,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       }
       const promoted = new Set(result.promoted.map((record) => record.id));
       for (const message of inbox.messages) {
-        if (!promoted.has(message.id)) continue;
-        message.urgency = urgency;
-        message.held = false;
-        message.promoted = true;
+        if (promoted.has(message.id)) {
+          message.urgency = urgency;
+          message.held = false;
+          message.promoted = true;
+        }
+        acquireActiveLease(message);
       }
       inbox.cancelTimer();
       clearCap(inbox);
@@ -2248,7 +2287,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         clearCap(inbox);
         dependencies.onFollowUpCleared?.(recipientId);
       }
-      closing = drain();
+      closing = drain().finally(() => {
+        for (const inbox of inboxes.values()) {
+          for (const message of inbox.messages) releaseActiveLease(message);
+        }
+      });
       return closing;
     },
   };
