@@ -36,10 +36,45 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the tested image and report its digest
+        env:
+          NPM_REGISTRY: ${{ vars.CI_NPM_REGISTRY || 'https://registry.npmjs.org' }}
         run: |
-          push_log=$(docker push "$IMAGE")
-          printf '%s\n' "$push_log"
-          digest=$(awk -v tag="${IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' <<< "$push_log")
+          set -euo pipefail
+          tested_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          push_log=$(mktemp)
+          meta_file=$(mktemp)
+          trap 'rm -f "$push_log" "$meta_file"' EXIT
+
+          digest=
+          if docker push "$IMAGE" 2>&1 | tee "$push_log"; then
+            digest=$(awk -v tag="${IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' "$push_log")
+          else
+            echo "::warning::docker push failed; retrying push from the warm BuildKit cache and verifying config digest matches tested image (${tested_id})"
+            node_image=$(awk -F= '/^[[:space:]]*NODE_IMAGE=/{print $2; exit}' .github/actions/central-image/action.yml)
+            [[ -n "$node_image" ]]
+            docker buildx build \
+              --platform linux/amd64 \
+              --file docker/base/Dockerfile \
+              --build-arg "NODE_IMAGE=${node_image}" \
+              --build-arg "NPM_REGISTRY=${NPM_REGISTRY}" \
+              --build-arg SKIP_WEB_UI=true \
+              --build-arg PASEO_WEB_UI_ENABLED=false \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --cache-from type=gha,scope=paseo-central \
+              --provenance=false \
+              --sbom=false \
+              --metadata-file "$meta_file" \
+              --tag "$IMAGE" \
+              --push .
+            pushed_config=$(jq -r '."containerimage.config.digest"' "$meta_file")
+            if [[ "$pushed_config" != "$tested_id" ]]; then
+              echo "Pushed config digest ${pushed_config} does not match smoke-tested image ${tested_id}" >&2
+              exit 1
+            fi
+            digest=$(jq -r '."containerimage.digest"' "$meta_file")
+          fi
+
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'Central image `%s@%s` from commit `%s`\n' \
             "${IMAGE%:*}" "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
