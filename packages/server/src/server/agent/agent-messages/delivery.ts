@@ -268,7 +268,8 @@ export interface AgentMessageDeliveryDependencies {
   batchScope?: (recipientId: string, messageId: string) => unknown;
   /**
    * Called synchronously when held messages are explicitly released (`reopenHeld` / `promote`)
-   * so Worker mode can re-attach the resuming client's live authority when present.
+   * or reactivated by a newly persisted human queued message (`save`), so Worker mode can
+   * re-attach the resuming client's live authority when present.
    */
   onMessagesReleased?: (
     recipientId: string,
@@ -1640,6 +1641,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       // A dispatch the store never saw removed already reached the recipient.
       if (result.status === "duplicate" && result.record.state === "dispatching")
         claim(item, "turn_started");
+      if (
+        !item.source &&
+        !item.held &&
+        item.state === "queued" &&
+        dependencies.onMessagesReleased
+      ) {
+        const inbox = inboxes.get(recipientId);
+        const index = inbox ? inbox.messages.indexOf(item) : -1;
+        if (inbox && index > 0) {
+          const releasedHeld = inbox.messages
+            .slice(0, index)
+            .filter((entry) => isQueued(entry) && entry.held)
+            .map((entry) => ({ id: entry.id, dispatched: entry.receipt.dispatched }));
+          if (releasedHeld.length) {
+            dependencies.onMessagesReleased(recipientId, releasedHeld);
+          }
+        }
+      }
       changed(recipientId);
     } catch (error) {
       fail(item, error);

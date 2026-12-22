@@ -2164,7 +2164,179 @@ test("Worker queue isolates batches by WorkerAuthority and re-attaches Desktop b
       ok: true,
       result: { command: "list_tabs", tabs: [{ title: "desktop-A-reconnected" }] },
     });
-    expect(executedBy).toEqual(["desktop-A", "desktop-B", "desktop-A-reconnected"]);
+
+    // 3. Re-queue a held image prompt -> Stop -> Host closes (idle retire) -> Desktop reconnects ->
+    //    a failed new queue admission must NOT reopen or rebind it, while a valid new queue request
+    //    via sendWorkerMessage rebinds the held message to the reconnected Desktop in FIFO order
+    //    (even when separateImagePrompts dispatches the held message in its own turn ahead of it).
+    let reconnectedInFlight = true;
+    vi.spyOn(runtimeReconnected.agentManager, "hasInFlightRun").mockImplementation(
+      () => reconnectedInFlight,
+    );
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+    const heldImagePrompt = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "inspect screenshot on browser after queue reopen",
+      images: [{ data: tinyPngBase64, mimeType: "image/png" }],
+    });
+    await host.admitSend(agentId, () =>
+      workerAdmission.run(authorityReconnected, () =>
+        sendWorkerMessage({
+          host,
+          agentId,
+          msg: {
+            type: "send_agent_message_request",
+            requestId: "req-browser-held-newq",
+            agentId,
+            messageId: "m-browser-held-newq",
+            text: "inspect screenshot on browser after queue reopen",
+            images: [{ data: tinyPngBase64, mimeType: "image/png" }],
+            activeTurnBehavior: "queue",
+          },
+          prompt: heldImagePrompt,
+          agentManager: runtimeReconnected.agentManager,
+          agentMessages: runtimeReconnected.agentMessages,
+          messageReceipts: runtimeReconnected.messageReceipts,
+          prepare: async () => {},
+          logger: pino({ level: "silent" }),
+        }),
+      ),
+    );
+    expect(await runtimeReconnected.agentMessages.holdRecipient(agentId)).toBe(true);
+    await host.close();
+
+    host = createWorkerHost(root, a, "pod-1", ["codex"]);
+    const runtimeReconnected2 = host.getWorkerRuntime()!;
+    const authorityReconnected2 = new WorkerAuthority(host, [
+      "daemon.read",
+      "workspace.read",
+      "workspace.write",
+    ]);
+    runtimeReconnected2.browserGrants.registerDesktop(
+      authorityReconnected2,
+      makeDesktopClient("desktop-A-reconnected-2", runtimeReconnected2) as never,
+      new AbortController().signal,
+    );
+
+    const newQueueRuns: Array<{ prompt: unknown; authority: WorkerAuthority | undefined }> = [];
+    vi.spyOn(runtimeReconnected2.agentManager, "hasInFlightRun").mockReturnValue(false);
+    vi.spyOn(runtimeReconnected2.agentManager, "getAgent").mockReturnValue({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      lifecycle: "idle",
+      title: "Worker agent",
+    } as never);
+    vi.spyOn(runtimeReconnected2.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        newQueueRuns.push({ prompt, authority: workerAdmission.getStore() });
+        promptStart?.bind({
+          token: `tok-auth-newq-${newQueueRuns.length}`,
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: `turn-auth-newq-${newQueueRuns.length}` },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    await host.start();
+    // Failed new queue admission must leave the held message paused without dispatching.
+    const emptyPrompt = await resolveAgentPrompt({ paseoHome: host.home, text: "   " });
+    await expect(
+      host.admitSend(agentId, () =>
+        workerAdmission.run(authorityReconnected2, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg: {
+              type: "send_agent_message_request",
+              requestId: "req-empty-fail",
+              agentId,
+              messageId: "m-empty-fail",
+              text: "   ",
+              activeTurnBehavior: "queue",
+            },
+            prompt: emptyPrompt,
+            agentManager: runtimeReconnected2.agentManager,
+            agentMessages: runtimeReconnected2.agentMessages,
+            messageReceipts: runtimeReconnected2.messageReceipts,
+            prepare: async () => {},
+            logger: pino({ level: "silent" }),
+          }),
+        ),
+      ),
+    ).rejects.toThrow("Agent message is empty");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(newQueueRuns).toEqual([]);
+    expect((await runtimeReconnected2.agentMessages.list(agentId)).held).toBe(true);
+
+    // Valid new queue request reopens the held message in FIFO order under authorityReconnected2.
+    const followUpPrompt = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "then summarize the page",
+    });
+    await host.admitSend(agentId, () =>
+      workerAdmission.run(authorityReconnected2, () =>
+        sendWorkerMessage({
+          host,
+          agentId,
+          msg: {
+            type: "send_agent_message_request",
+            requestId: "req-new-queue",
+            agentId,
+            messageId: "m-new-queue",
+            text: "then summarize the page",
+            activeTurnBehavior: "queue",
+          },
+          prompt: followUpPrompt,
+          agentManager: runtimeReconnected2.agentManager,
+          agentMessages: runtimeReconnected2.agentMessages,
+          messageReceipts: runtimeReconnected2.messageReceipts,
+          prepare: async () => {},
+          logger: pino({ level: "silent" }),
+        }),
+      ),
+    );
+
+    // Turn 1: held image prompt runs ALONE first under desktop-A-reconnected-2.
+    await vi.waitFor(() => expect(newQueueRuns).toHaveLength(1), { timeout: 5_000 });
+    expect(JSON.stringify(newQueueRuns[0]?.prompt)).toContain(
+      "inspect screenshot on browser after queue reopen",
+    );
+    expect(JSON.stringify(newQueueRuns[0]?.prompt)).not.toContain("then summarize the page");
+    expect(newQueueRuns[0]?.authority).toBe(authorityReconnected2);
+    const resReconnected2 = await runtimeReconnected2.browserGrants.execute(
+      newQueueRuns[0]!.authority!,
+      { workspaceId, cwd: "/workspace/app", command: { command: "list_tabs", args: {} } },
+      () => {},
+    );
+    expect(resReconnected2).toMatchObject({
+      ok: true,
+      result: { command: "list_tabs", tabs: [{ title: "desktop-A-reconnected-2" }] },
+    });
+
+    // Turn 2: new queue follow-up runs second under authorityReconnected2.
+    runtimeReconnected2.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(newQueueRuns).toHaveLength(2), { timeout: 5_000 });
+    expect(String(newQueueRuns[1]?.prompt)).toContain("then summarize the page");
+    expect(newQueueRuns[1]?.authority).toBe(authorityReconnected2);
+    expect(executedBy).toEqual([
+      "desktop-A",
+      "desktop-B",
+      "desktop-A-reconnected",
+      "desktop-A-reconnected-2",
+    ]);
   } finally {
     await host.close();
     await removeTempDir(root);
