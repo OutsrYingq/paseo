@@ -1,0 +1,53 @@
+name: Central candidate image
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: central-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    if: github.repository == 'OutsrYingq/paseo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/outsryingq/paseo-central:sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/central-image
+        with:
+          image: ${{ env.IMAGE }}
+          npm-registry: ${{ vars.CI_NPM_REGISTRY || 'https://registry.npmjs.org' }}
+          export-cache: 'true'
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image and report its digest
+        run: |
+          push_log=$(docker push "$IMAGE")
+          printf '%s\n' "$push_log"
+          digest=$(awk -v tag="${IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' <<< "$push_log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Central image `%s@%s` from commit `%s`\n' \
+            "${IMAGE%:*}" "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s@%s\n' "${IMAGE%:*}" "$digest" > central-candidate.txt
+
+      - name: Deliver the tested Central image reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-candidate-${{ github.run_attempt }}
+          path: central-candidate.txt
+          if-no-files-found: error

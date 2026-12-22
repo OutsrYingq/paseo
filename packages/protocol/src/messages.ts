@@ -2322,6 +2322,19 @@ export const RefreshAgentRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+export const RefreshActiveAgentRequestMessageSchema = RefreshAgentRequestMessageSchema.extend({
+  type: z.literal("refresh_active_agent_request"),
+});
+
+export const RefreshScopedActiveAgentRequestMessageSchema = RefreshAgentRequestMessageSchema.extend({
+  type: z.literal("refresh_scoped_active_agent_request"),
+  expected: z.object({
+    provider: z.enum(["codex", "omp"]),
+    workspaceId: z.string().min(1),
+    cwd: z.string().min(1),
+  }),
+});
+
 export const CancelAgentRequestMessageSchema = z.object({
   type: z.literal("cancel_agent_request"),
   agentId: z.string(),
@@ -4207,6 +4220,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ResumeAgentRequestMessageSchema,
   ImportAgentRequestMessageSchema,
   RefreshAgentRequestMessageSchema,
+  RefreshActiveAgentRequestMessageSchema,
+  RefreshScopedActiveAgentRequestMessageSchema,
   CancelAgentRequestMessageSchema,
   ShutdownServerRequestMessageSchema,
   RestartServerRequestMessageSchema,
