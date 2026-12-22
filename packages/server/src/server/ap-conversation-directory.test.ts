@@ -45,6 +45,7 @@ test("AP conversations are normal agents inside their background workspace", asy
   const agents = new AgentDirectory({
     storage: host.agents,
     workspaces: host.workspaces,
+    manager: { listAgents: () => [] },
     projectLive: () => {
       throw new Error("No live agent in the directory");
     },

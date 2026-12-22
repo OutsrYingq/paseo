@@ -16,7 +16,7 @@ const centralUri = "spiffe://agent-platform/paseo-admission/central";
 const bridgeUri = "spiffe://agent-platform/worker-bridge";
 const keyArgs = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
 const openssl = async (cwd: string, ...args: string[]) => {
-  await run("openssl", args, { cwd, timeout: 10_000 });
+  await run("openssl", args, { cwd, timeout: 10_000, windowsHide: true });
 };
 
 type Worker = Pick<
