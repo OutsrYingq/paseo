@@ -21,6 +21,9 @@ export interface ManagedAgentMessageDeliveryOptions {
   paseoHome?: string;
   separateImagePrompts?: boolean;
   reconcileUnknownPolicy?: ReconcileUnknownPolicy;
+  deferMarkDispatching?: boolean;
+  refreshWorkerBinding?: AgentMessageDeliveryDependencies["refreshWorkerBinding"];
+  onActiveDelivery?: AgentMessageDeliveryDependencies["onActiveDelivery"];
   checkPersistedReceipt?: AgentMessageDeliveryDependencies["checkPersistedReceipt"];
   onIndeterminateRecovery?: AgentMessageDeliveryDependencies["onIndeterminateRecovery"];
   classifyRestoredRecord?: AgentMessageDeliveryDependencies["classifyRestoredRecord"];
@@ -29,7 +32,10 @@ export interface ManagedAgentMessageDeliveryOptions {
   readHistory?: AgentMessageDeliveryDependencies["readHistory"];
   onDelivered?: AgentMessageDeliveryDependencies["onDelivered"];
   validateDispatch?: (recipientId: string) => void;
-  beforeDispatchBatch?: (recipientId: string, messageIds: readonly string[]) => Promise<void> | void;
+  beforeDispatchBatch?: (
+    recipientId: string,
+    messageIds: readonly string[],
+  ) => Promise<void> | void;
   defaultWorkerAuthority?: WorkerAuthority;
   awaitStartSignal?: AbortSignal;
   onError?: AgentMessageDeliveryDependencies["onError"];
@@ -72,6 +78,9 @@ export function createManagedAgentMessageDelivery(
     paseoHome: options.paseoHome,
     separateImagePrompts: options.separateImagePrompts ?? false,
     reconcileUnknownPolicy: options.reconcileUnknownPolicy,
+    deferMarkDispatching: options.deferMarkDispatching,
+    refreshWorkerBinding: options.refreshWorkerBinding,
+    onActiveDelivery: options.onActiveDelivery,
     checkPersistedReceipt: options.checkPersistedReceipt,
     onIndeterminateRecovery: options.onIndeterminateRecovery,
     classifyRestoredRecord: options.classifyRestoredRecord,
@@ -128,9 +137,15 @@ export function createManagedAgentMessageDelivery(
           validate: options.validateDispatch
             ? () => options.validateDispatch!(batch.recipientId)
             : undefined,
-          beforeDispatch: options.beforeDispatchBatch
-            ? () => Promise.resolve(options.beforeDispatchBatch!(batch.recipientId, batch.messageIds))
-            : undefined,
+          beforeDispatch:
+            options.beforeDispatchBatch || batch.markAttempted
+              ? async () => {
+                  await options.beforeDispatchBatch?.(batch.recipientId, batch.messageIds);
+                  if (batch.markAttempted && !(await batch.markAttempted())) {
+                    throw new Error("Queued agent message was withdrawn");
+                  }
+                }
+              : undefined,
           sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
@@ -169,9 +184,10 @@ export function createManagedAgentMessageDelivery(
       try {
         const receipt = await delivery.enqueue({ ...message, messageId });
         if (authority) {
-          void receipt.dispatched.finally(() => {
+          const cleanup = () => {
             if (capturedAuthorities.get(key) === authority) capturedAuthorities.delete(key);
-          });
+          };
+          receipt.dispatched.then(cleanup, cleanup);
         }
         return receipt;
       } catch (error) {

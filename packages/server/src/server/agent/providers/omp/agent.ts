@@ -3391,9 +3391,8 @@ export class OmpAgentClient implements AgentClient {
     requestedModel: string | undefined;
   }): Promise<string | null> {
     const { runtime, startInput, requestedModel } = input;
-    let probe: OmpRuntimeSession | undefined;
-    try {
-      probe = await runtime.startSession({
+    const startProbe = (includeLightFlags: boolean) =>
+      runtime.startSession({
         cwd: startInput.cwd,
         protocolMode: "rpc-ui",
         noSession: true,
@@ -3402,11 +3401,31 @@ export class OmpAgentClient implements AgentClient {
         modeId: startInput.modeId,
         ...(this.launchWorker
           ? {
-              ...(this.workerCatalogFlagsUnsupported ? {} : { noSkills: true, noTitle: true }),
+              ...(includeLightFlags ? { noSkills: true, noTitle: true } : {}),
               modelRoles: startInput.modelRoles,
             }
           : { extraArgs: [...(startInput.extraArgs ?? []), "--no-skills", "--no-title"] }),
       });
+    let probe: OmpRuntimeSession | undefined;
+    try {
+      const tryLightFlags = Boolean(this.launchWorker && !this.workerCatalogFlagsUnsupported);
+      try {
+        probe = await startProbe(tryLightFlags);
+      } catch (error) {
+        if (
+          tryLightFlags &&
+          error instanceof WorkerBridgeStartError &&
+          error.code === "invalid_start"
+        ) {
+          this.workerCatalogFlagsUnsupported = true;
+          this.logger.info(
+            "Worker bridge rejected noSkills/noTitle on OMP resume fallback probe; falling back for this Pod generation",
+          );
+          probe = await startProbe(false);
+        } else {
+          throw error;
+        }
+      }
       const requested = parseModelReference(requestedModel ?? null);
       const available = await probe.getAvailableModels();
       const requestedIsAvailable = available.some(

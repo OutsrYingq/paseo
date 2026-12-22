@@ -3637,3 +3637,67 @@ test("Worker OMP replays session history through async OmpHistoryMapper via getM
     }),
   ]);
 });
+
+test("Worker OMP resume fallback probe retries without noSkills/noTitle on legacy invalid_start before catalog warmup", async () => {
+  const seenLaunches: Array<{
+    noSession?: boolean;
+    noSkills?: boolean;
+    noTitle?: boolean;
+    model?: string;
+  }> = [];
+  const runtime = new FakeOmp();
+  const setupFallback = (native: { state: { model: unknown }; models: unknown[] }) => {
+    native.state.model = { provider: "openai", id: "gpt-5.4" };
+    native.models = [{ provider: "openai", id: "gpt-5.4" }];
+  };
+  runtime.queueSessionSetup(setupFallback);
+  runtime.queueSessionSetup(setupFallback);
+  const start = vi
+    .spyOn(OmpCliRuntime.prototype, "startSession")
+    .mockImplementation(async (input) => {
+      seenLaunches.push({
+        noSession: input.noSession,
+        noSkills: input.noSkills,
+        noTitle: input.noTitle,
+        model: input.model,
+      });
+      if (!input.noSession && !input.model) {
+        throw new Error("Could not restore model openai/removed-model");
+      }
+      if (input.noSession && (input.noSkills || input.noTitle)) {
+        throw new WorkerBridgeStartError("invalid_start", "unknown omp fields: noSkills, noTitle");
+      }
+      return runtime.startSession(input);
+    });
+  onTestFinished(() => start.mockRestore());
+
+  const client = new OmpAgentClient({
+    logger: createTestLogger(),
+    launchWorker: () => {
+      throw new Error("unexpected launch");
+    },
+  });
+  const session = await client.resumeSession(
+    {
+      provider: "omp",
+      sessionId: "worker-omp-fallback",
+      nativeHandle: "/root/.omp/agent/sessions/worker-omp-fallback.jsonl",
+      metadata: { cwd: "/workspace/project" },
+    },
+    { model: "openai/removed-model" },
+    { agentId: "worker-agent-fallback" },
+  );
+  onTestFinished(() => session.close());
+
+  expect(seenLaunches).toEqual([
+    { noSession: undefined, noSkills: undefined, noTitle: undefined, model: undefined },
+    { noSession: true, noSkills: true, noTitle: true, model: undefined },
+    { noSession: true, noSkills: undefined, noTitle: undefined, model: undefined },
+    {
+      noSession: undefined,
+      noSkills: undefined,
+      noTitle: undefined,
+      model: "openai/gpt-5.4",
+    },
+  ]);
+});

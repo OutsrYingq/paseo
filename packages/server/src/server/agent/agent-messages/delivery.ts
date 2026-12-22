@@ -40,7 +40,7 @@ const MAX_COLLECTING_MS = 10_000;
 export const workerMessageHeld = new Error("Worker message held by Stop");
 
 export type ReconcileUnknownPolicy = "retry" | "fail_unknown";
-export type PersistedReceiptCheckResult = "completed" | "unknown";
+export type PersistedReceiptCheckResult = "completed" | "conflict" | "unknown";
 export type RestoredRecordDisposition = "restore_live" | "restore_held" | "drop";
 
 export interface QueuedMessageRecoveryRecord {
@@ -164,6 +164,11 @@ interface DispatchRequest {
    * the recipient first invalidates it.
    */
   admit(): boolean;
+  /**
+   * When `deferMarkDispatching` is enabled, transitions the batch to durable `dispatching`
+   * immediately before provider submission. Returns false if invalidated before transition.
+   */
+  markAttempted?: () => Promise<boolean>;
   sessionMode?: string;
   /** Set when the batch is the one message that carries it. */
   providerSwitch?: QueuedProviderSwitch;
@@ -239,6 +244,15 @@ export interface AgentMessageDeliveryDependencies {
     recipientId: string,
     record: PersistedQueuedMessage,
   ) => Promise<RestoredRecordDisposition> | RestoredRecordDisposition;
+  /**
+   * Defer durable `markDispatching()` until `request.markAttempted()` runs immediately before
+   * provider submission, keeping pre-dispatch loading/mode prep recoverable on restart.
+   */
+  deferMarkDispatching?: boolean;
+  /** Rebind held Worker messages to the current admitted generation when released. */
+  refreshWorkerBinding?: (binding: WorkerQueueBinding) => WorkerQueueBinding;
+  /** Track restored or released live deliveries so the owning host stays alive until drain. */
+  onActiveDelivery?: (dispatched: Promise<unknown>) => void;
   /** What startup recovery may do with a recipient's saved messages. Absent: active. */
   recipientStatus?: (recipientId: string) => Promise<RecipientStartupStatus>;
   /** Called after startup recovery confirms durable removal of `clearedMessageIds` rows. */
@@ -649,9 +663,7 @@ function toIndeterminateOutcomeError(cause?: unknown): Error {
  * dispatching before a provider can receive it, and removed once the provider admitted it.
  * The in-memory list decides order and timing; the store decides what survives the daemon.
  */
-export function createAgentMessageDelivery(
-  dependencies: Dependencies,
-): WorkerAgentMessageDelivery {
+export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAgentMessageDelivery {
   const { store } = dependencies;
   const failUnknownOnIndeterminate =
     (dependencies.reconcileUnknownPolicy ?? "retry") === "fail_unknown";
@@ -1126,12 +1138,16 @@ export function createAgentMessageDelivery(
     for (;;) {
       const prepared = await prepare(recipientId, batch);
       if (!prepared.length || stopped() || closed) return;
-      const dispatching = await markDispatching(recipientId, prepared);
+      const deferAttempt = dependencies.deferMarkDispatching === true;
+      const dispatching = deferAttempt ? prepared : await markDispatching(recipientId, prepared);
       if (!dispatching.length) return;
       const messages = messagesOf(dispatching);
-      if (stopped() || closed) return handBack(recipientId, messages);
+      if (stopped() || closed) {
+        if (!deferAttempt) await handBack(recipientId, messages);
+        return;
+      }
       if (messages.some(isWithdrawn)) {
-        await handBack(recipientId, messages);
+        if (!deferAttempt) await handBack(recipientId, messages);
         continue;
       }
       const { request, wasAdmitRejected } = createDispatchRequest(
@@ -1141,17 +1157,34 @@ export function createAgentMessageDelivery(
         options,
       );
       let dispatchAttempted = false;
+      let deferredAdmitRejected = false;
+      if (deferAttempt) {
+        request.markAttempted = async () => {
+          if (stopped() || closed || messages.some(isWithdrawn)) {
+            deferredAdmitRejected = true;
+            return false;
+          }
+          const marked = await markDispatching(recipientId, dispatching);
+          if (marked.length !== dispatching.length) {
+            if (marked.length) await handBack(recipientId, messagesOf(marked));
+            deferredAdmitRejected = true;
+            return false;
+          }
+          dispatchAttempted = true;
+          return true;
+        };
+      }
       try {
         for (const message of messages) await message.beforeDispatch?.();
         if (stopped() || closed) {
-          await handBack(recipientId, messages);
+          if (!deferAttempt) await handBack(recipientId, messages);
           return;
         }
         if (messages.some(isWithdrawn)) {
-          await handBack(recipientId, messages);
+          if (!deferAttempt) await handBack(recipientId, messages);
           continue;
         }
-        dispatchAttempted = true;
+        if (!deferAttempt) dispatchAttempted = true;
         const disposition = await dependencies.dispatch(request);
         await complete(recipientId, messages, disposition);
         options.onDispatched?.(idsOf(messages));
@@ -1164,7 +1197,7 @@ export function createAgentMessageDelivery(
           request,
           stopped,
           dispatchAttempted,
-          admitRejected: wasAdmitRejected(),
+          admitRejected: wasAdmitRejected() || deferredAdmitRejected,
         });
         if (outcome === "retry") continue;
         return;
@@ -1563,10 +1596,22 @@ export function createAgentMessageDelivery(
     const inbox = inboxes.get(recipientId);
     if (closed || stopped() || !inbox) return;
     if (inbox.phase !== "held" && !inbox.messages.some((message) => message.held)) return;
-    for (const message of inbox.messages) message.held = false;
+    const updatedBindings = new Map<string, WorkerQueueBinding>();
+    for (const message of inbox.messages) {
+      message.held = false;
+      if (dependencies.refreshWorkerBinding && message.workerBinding) {
+        const refreshed = dependencies.refreshWorkerBinding(message.workerBinding);
+        message.workerBinding = refreshed;
+        updatedBindings.set(message.id, refreshed);
+      }
+      dependencies.onActiveDelivery?.(message.receipt.dispatched);
+    }
     inbox.phase = "waiting";
     if (inbox.messages.length) {
-      await write(store.clearHeld(recipientId), recipientId);
+      await write(
+        store.clearHeld(recipientId, updatedBindings.size ? updatedBindings : undefined),
+        recipientId,
+      );
     } else {
       changed(recipientId);
     }
@@ -1598,6 +1643,7 @@ export function createAgentMessageDelivery(
     if (!queued.length) return;
 
     const confirmedByReceipt: Admitted[] = [];
+    const conflictedByReceipt: Admitted[] = [];
     const remaining: Admitted[] = [];
     if (dependencies.checkPersistedReceipt) {
       for (const message of queued) {
@@ -1607,6 +1653,7 @@ export function createAgentMessageDelivery(
             toRecoveryRecord(message),
           );
           if (status === "completed") confirmedByReceipt.push(message);
+          else if (status === "conflict") conflictedByReceipt.push(message);
           else remaining.push(message);
         } catch (error) {
           report(error, recipientId, [message.id]);
@@ -1619,6 +1666,9 @@ export function createAgentMessageDelivery(
 
     if (confirmedByReceipt.length) {
       await complete(recipientId, confirmedByReceipt, "turn_started");
+    }
+    if (conflictedByReceipt.length) {
+      await discard(recipientId, conflictedByReceipt, new Error("agent_request_key_conflict"));
     }
 
     const stillQueuedAfterReceipt = remaining.filter(isQueued);
@@ -1644,7 +1694,11 @@ export function createAgentMessageDelivery(
     }
 
     const submitted =
-      historyError === undefined ? findSubmitted(history, stillQueued) : new Set<string>();
+      historyError === undefined
+        ? findSubmitted(history, stillQueued, {
+            allowTextFallback: !failUnknownOnIndeterminate,
+          })
+        : new Set<string>();
     const confirmedByHistory = stillQueued.filter((message) => submitted.has(message.id));
     const unconfirmed = stillQueued.filter((message) => !submitted.has(message.id));
     if (confirmedByHistory.length) {
@@ -1704,6 +1758,11 @@ export function createAgentMessageDelivery(
     inbox.messages.unshift(...restored);
     inbox.restoring = true;
     inboxes.set(recipientId, inbox);
+    for (const item of restored) {
+      if (!item.held) {
+        dependencies.onActiveDelivery?.(item.receipt.dispatched);
+      }
+    }
     const interrupted = restored.filter((_, index) => saved[index]!.state === "dispatching");
     if (interrupted.length) run(recipientId, () => reconcile(recipientId, interrupted));
     void Promise.resolve(waitForResume?.(recipientId))
@@ -1847,41 +1906,55 @@ export function createAgentMessageDelivery(
         }
         const surviving = records.filter((record) => !purged.includes(record));
         const toRestore: PersistedQueuedMessage[] = [];
-        if (dependencies.classifyRestoredRecord) {
-          const droppedIds: string[] = [];
-          let needsMarkHeld = false;
-          let needsClearHeld = false;
-          for (const record of surviving) {
-            if (record.state !== "queued") {
-              toRestore.push(record);
+        const droppedIds: string[] = [];
+        let needsMarkHeld = false;
+        let needsClearHeld = false;
+        for (const record of surviving) {
+          if (record.state !== "queued") {
+            toRestore.push(record);
+            continue;
+          }
+          if (dependencies.checkPersistedReceipt) {
+            const receiptStatus = await Promise.resolve(
+              dependencies.checkPersistedReceipt(recipientId, record),
+            ).catch((error: unknown) => {
+              report(error, recipientId, [record.id]);
+              return "unknown" as const;
+            });
+            if (receiptStatus === "completed" || receiptStatus === "conflict") {
+              droppedIds.push(record.id);
               continue;
             }
-            const disposition = await dependencies.classifyRestoredRecord(recipientId, record);
-            if (disposition === "drop") {
-              droppedIds.push(record.id);
-            } else if (disposition === "restore_held") {
-              if (!record.held || record.urgency !== null) needsMarkHeld = true;
-              toRestore.push({ ...record, held: true, urgency: null });
-            } else {
-              if (record.held) needsClearHeld = true;
-              toRestore.push({ ...record, held: false });
-            }
           }
-          if (droppedIds.length) {
-            await store.remove(recipientId, droppedIds);
-            changed(recipientId);
+          if (!dependencies.classifyRestoredRecord) {
+            toRestore.push(record);
+            continue;
           }
-          if (toRestore.length > 0 && needsMarkHeld && toRestore.every((record) => record.held)) {
-            await store.markHeld(recipientId);
-          } else if (
-            toRestore.length > 0 &&
-            needsClearHeld &&
-            toRestore.every((record) => !record.held)
-          ) {
-            await store.clearHeld(recipientId);
+          const disposition = await dependencies.classifyRestoredRecord(recipientId, record);
+          if (disposition === "drop") {
+            droppedIds.push(record.id);
+            continue;
           }
-        } else {
-          toRestore.push(...surviving);
+          if (disposition === "restore_held") {
+            needsMarkHeld = needsMarkHeld || !record.held || record.urgency !== null;
+            toRestore.push({ ...record, held: true, urgency: null });
+            continue;
+          }
+          needsClearHeld = needsClearHeld || record.held;
+          toRestore.push({ ...record, held: false });
+        }
+        if (droppedIds.length) {
+          await store.remove(recipientId, droppedIds);
+          changed(recipientId);
+        }
+        if (toRestore.length > 0 && needsMarkHeld && toRestore.every((record) => record.held)) {
+          await store.markHeld(recipientId);
+        } else if (
+          toRestore.length > 0 &&
+          needsClearHeld &&
+          toRestore.every((record) => !record.held)
+        ) {
+          await store.clearHeld(recipientId);
         }
         restore(recipientId, toRestore, waitForResume);
       }

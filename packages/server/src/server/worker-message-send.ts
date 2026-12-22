@@ -93,11 +93,13 @@ export async function sendWorkerMessage(input: {
 
   const requested = msg.activeTurnBehavior ?? "interrupt";
   const messageId = msg.messageId;
-  // Preserve exact v0.18.2 request shape (client-uploaded images only, excluding random
-  // inline-image upload IDs) so retries and rollback to v0.18.2 compute identical SHA-256.
+  // Preserve exact v0.18.2 request shape (un-preprocessed inline images + client-uploaded images
+  // only, excluding random inline-image upload IDs) so retries and rollback compute identical SHA-256.
   const request = {
-    prompt: prompt.prompt,
-    ...(prompt.clientUploadedImages.length ? { uploadedImages: prompt.clientUploadedImages } : {}),
+    prompt: prompt.fingerprintPrompt,
+    ...(prompt.fingerprintUploadedImages.length
+      ? { uploadedImages: prompt.fingerprintUploadedImages }
+      : {}),
     sessionMode: msg.sessionMode,
     activeTurnBehavior: requested,
   };
@@ -114,20 +116,19 @@ export async function sendWorkerMessage(input: {
   };
 
   const trackDispatched = (dispatched: Promise<unknown>) => {
-    if (!input.track) return;
     const hostAborted = new Promise<void>((resolve) => {
       if (host.signal.aborted) resolve();
       else host.signal.addEventListener("abort", () => resolve(), { once: true });
     });
-    input.track(
-      Promise.race([
-        dispatched.then(
-          () => undefined,
-          () => undefined,
-        ),
-        hostAborted,
-      ]),
-    );
+    const tracked = Promise.race([
+      dispatched.then(
+        () => undefined,
+        () => undefined,
+      ),
+      hostAborted,
+    ]);
+    host.track(tracked);
+    input.track?.(tracked);
   };
 
   if (requested === "queue") {
@@ -188,7 +189,7 @@ export async function sendWorkerMessage(input: {
     };
 
     if (messageId) {
-      await messageReceipts.accept({ agentId, messageId, request, admit });
+      await messageReceipts.accept({ agentId, messageId, request, persistPending: true, admit });
     } else {
       await admit();
     }

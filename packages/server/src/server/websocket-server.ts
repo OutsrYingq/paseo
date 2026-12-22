@@ -3023,7 +3023,11 @@ export class VoiceAssistantWebSocketServer {
         backgroundWorkspaces: true,
         backgroundAgents: true,
         providerShownModels: true,
-        daemonToolsConfig: true,
+        // Withhold `daemonToolsConfig` on Worker Logical Hosts: the unmodified official v0.22.2
+        // client renders all four tool-group toggles (including unsupported `schedules` and
+        // `changeRequests`) whenever `daemonToolsConfig: true` is advertised. Leaving it unset
+        // renders only the Master + Browser toggles cleanly while `patchConfig()` still accepts
+        // both `tools` and legacy `mcp`/`browserTools` patches and pins unsupported groups false.
       },
     };
   }

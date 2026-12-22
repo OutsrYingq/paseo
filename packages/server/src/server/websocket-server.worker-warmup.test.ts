@@ -399,7 +399,6 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       backgroundWorkspaces: true,
       backgroundAgents: true,
       providerShownModels: true,
-      daemonToolsConfig: true,
       creationLifecycle: true,
       agentRequestReceipts: true,
       nonAgentMessageQueue: true,
@@ -439,6 +438,7 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
 
     // Unadapted v0.22.2 features MUST NOT be emitted.
     for (const unadapted of [
+      "daemonToolsConfig",
       "providerSwitching",
       "timelineRewindOperations",
       "rewind",

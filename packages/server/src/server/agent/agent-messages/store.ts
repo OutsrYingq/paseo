@@ -83,7 +83,10 @@ export interface AgentMessageQueueStore {
   ): Promise<PersistedQueuedMessage[]>;
   revertDispatching(recipientId: string, ids: readonly string[]): Promise<void>;
   markHeld(recipientId: string): Promise<PersistedQueuedMessage[]>;
-  clearHeld(recipientId: string): Promise<void>;
+  clearHeld(
+    recipientId: string,
+    updatedBindings?: ReadonlyMap<string, WorkerQueueBinding>,
+  ): Promise<void>;
   clearUrgency(recipientId: string, ids: readonly string[]): Promise<void>;
   promote(
     recipientId: string,

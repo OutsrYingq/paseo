@@ -283,6 +283,7 @@ export class LogicalHost {
   }
 
   async close(): Promise<void> {
+    this.stopAccepting("LogicalHost closing");
     await this.terminals?.closeTerminals().catch((err: unknown) => {
       this.logger.warn({ err }, "Could not close retired Worker terminals");
     });
@@ -342,10 +343,14 @@ export class LogicalHost {
       tools !== undefined &&
       (Object.keys(tools).some((key) => key !== "enabled" && key !== "groups") ||
         (tools.groups !== undefined &&
-          (tools.groups.schedules !== undefined ||
-            tools.groups.changeRequests !== undefined ||
+          (tools.groups.schedules === true ||
+            tools.groups.changeRequests === true ||
             Object.keys(tools.groups).some(
-              (key) => key !== "orchestration" && key !== "browser",
+              (key) =>
+                key !== "orchestration" &&
+                key !== "browser" &&
+                key !== "schedules" &&
+                key !== "changeRequests",
             ))));
     if (
       Object.keys(unsupported).length > 0 ||

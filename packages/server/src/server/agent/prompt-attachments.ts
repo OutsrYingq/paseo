@@ -15,9 +15,13 @@ export { renderPromptAttachmentAsText };
 
 export interface ResolvedAgentPrompt {
   prompt: AgentPromptInput;
+  /** Un-preprocessed v0.18.2-compatible prompt input for rollback-safe receipt fingerprinting. */
+  fingerprintPrompt: AgentPromptInput;
   uploadedImages: UploadedImage[];
   /** The uploaded images the client sent, without the files just saved from inline images. */
   clientUploadedImages: UploadedImage[];
+  /** Un-sniffed v0.18.2-compatible client uploaded image descriptors for receipt fingerprinting. */
+  fingerprintUploadedImages: UploadedImage[];
   /** What a queued message saves: inline images as uploaded files, then the sent attachments. */
   attachments: AgentAttachment[];
 }
@@ -96,7 +100,10 @@ export async function resolveAgentPrompt(input: {
     }
   }
 
+  const savedInlineImageIds = new Set(savedInlineImages.map((image) => image.id));
   const uploadedPayloads: Array<{ data: string; mimeType: string }> = [];
+  const rawFingerprintImages: Array<{ data: string; mimeType: string }> = [...inlineImages];
+  const fingerprintUploadedImages: UploadedImage[] = [];
   if (uploadedImageAttachments.length > 0) {
     if (!input.paseoHome) {
       throw new Error("paseoHome is required to resolve uploaded image attachments.");
@@ -113,11 +120,23 @@ export async function resolveAgentPrompt(input: {
         paseoHome: input.paseoHome,
         uploadedImage,
       });
+      const base64 = file.bytes.toString("base64");
       const storedMimeType = sniffRasterMimeType(file.bytes) ?? attachment.mimeType;
       uploadedPayloads.push({
-        data: file.bytes.toString("base64"),
+        data: base64,
         mimeType: storedMimeType,
       });
+      if (!savedInlineImageIds.has(attachment.id)) {
+        rawFingerprintImages.push({
+          data: base64,
+          mimeType: attachment.mimeType,
+        });
+        fingerprintUploadedImages.push({
+          ...uploadedImage,
+          size: file.size,
+          path: file.resolvedPath,
+        });
+      }
       uploadedImages.push({
         ...uploadedImage,
         mimeType: storedMimeType,
@@ -132,11 +151,12 @@ export async function resolveAgentPrompt(input: {
       ? ((await preprocessImages({ images: uploadedPayloads, logger: input.logger })) ?? [])
       : [];
 
-  const savedInlineImageIds = new Set(savedInlineImages.map((image) => image.id));
   return {
     prompt: buildAgentPrompt(input.text, processedImages, remainingAttachments),
+    fingerprintPrompt: buildAgentPrompt(input.text, rawFingerprintImages, remainingAttachments),
     uploadedImages,
     clientUploadedImages: uploadedImages.filter((image) => !savedInlineImageIds.has(image.id)),
+    fingerprintUploadedImages,
     attachments,
   };
 }

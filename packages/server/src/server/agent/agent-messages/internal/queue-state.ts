@@ -328,7 +328,10 @@ export function markHeldInQueue(
   };
 }
 
-export function clearHeldInQueue(current: RecipientQueueState): TransitionOutcome<void> {
+export function clearHeldInQueue(
+  current: RecipientQueueState,
+  updatedBindings?: ReadonlyMap<string, import("../store.js").WorkerQueueBinding>,
+): TransitionOutcome<void> {
   if (current.items.length === 0) {
     return { nextState: current, changed: false, result: undefined };
   }
@@ -338,6 +341,11 @@ export function clearHeldInQueue(current: RecipientQueueState): TransitionOutcom
     const copy = cloneQueuedMessage(item);
     if (copy.held) {
       copy.held = false;
+      changed = true;
+    }
+    const nextBinding = updatedBindings?.get(copy.id);
+    if (nextBinding) {
+      copy.workerBinding = { ...nextBinding };
       changed = true;
     }
     return copy;

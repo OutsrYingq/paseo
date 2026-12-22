@@ -4443,9 +4443,9 @@ test("fail_unknown reconcile never hands back unconfirmed dispatching messages w
       ],
     });
     expect(await baseStore.listAll()).toEqual([]);
-    expect(errors.some((err) => err instanceof Error && err.message === "agent_request_outcome_unknown")).toBe(
-      true,
-    );
+    expect(
+      errors.some((err) => err instanceof Error && err.message === "agent_request_outcome_unknown"),
+    ).toBe(true);
   }
 });
 
@@ -4849,4 +4849,167 @@ test("separateImagePrompts isolates worker documents and uploaded images into se
   await delivery.close();
 
   expect(dispatched).toEqual([["plain-1"], ["doc-1"], ["plain-2"]]);
+});
+
+test("fail_unknown recovery rejects text-only fallback, drops already-completed queued rows, rebinds released held Pod UID, and defers markDispatching until markAttempted", async () => {
+  const clock = createClock();
+  const store = createMemoryAgentMessageQueueStore();
+  const now = new Date().toISOString();
+  const baseBinding = {
+    podUid: "pod-1",
+    workspaceId: "ws-1",
+    cwd: "/workspace/app",
+    workspaceCreatedAt: now,
+    agentCreatedAt: now,
+  };
+
+  // 1. Interrupted dispatching row whose text matches an earlier unrelated user message WITHOUT
+  //    clientMessageId MUST NOT be false-completed under fail_unknown.
+  await store.enqueue({
+    id: "m-text-collision",
+    recipientId: "agent-1",
+    enqueuedAt: now,
+    text: "continue",
+    attachments: [],
+    source: null,
+    unarchive: true,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-collision",
+    workerBinding: baseBinding,
+  });
+  await store.markDispatching("agent-1", ["m-text-collision"], now);
+
+  // 2. Stale queued row whose persisted receipt is already completed MUST be dropped without dispatch.
+  await store.enqueue({
+    id: "m-already-completed",
+    recipientId: "agent-1",
+    enqueuedAt: now,
+    text: "ran on old central",
+    attachments: [],
+    source: null,
+    unarchive: true,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-completed",
+    workerBinding: baseBinding,
+  });
+
+  // 3. Held row from pod-1 survives rollover to pod-2; releasing it MUST persist podUid = "pod-2".
+  await store.enqueue({
+    id: "m-held-rebind",
+    recipientId: "agent-1",
+    enqueuedAt: now,
+    text: "held on pod-1",
+    attachments: [],
+    source: null,
+    unarchive: true,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: true,
+    fingerprint: "fp-held",
+    workerBinding: baseBinding,
+  });
+
+  const indeterminate: string[] = [];
+  const completed: string[] = [];
+  const dispatched: string[] = [];
+  let running = true;
+
+  const deliveryPod2 = createAgentMessageDelivery({
+    store,
+    schedule: clock.schedule,
+    reconcileUnknownPolicy: "fail_unknown",
+    deferMarkDispatching: true,
+    refreshWorkerBinding: (binding) => ({ ...binding, podUid: "pod-2" }),
+    isRunning: () => running,
+    checkPersistedReceipt: (_recipientId, record) =>
+      record.id === "m-already-completed" ? "completed" : "unknown",
+    onIndeterminateRecovery: (_recipientId, records) => {
+      indeterminate.push(...records.map((r) => r.id));
+    },
+    classifyRestoredRecord: (_recipientId, record) => {
+      if (record.held) return "restore_held";
+      return record.workerBinding?.podUid === "pod-2" ? "restore_live" : "drop";
+    },
+    readHistory: async () => [{ type: "user_message", text: "continue" }],
+    onDelivered: async (msg) => {
+      completed.push(msg.id);
+    },
+    dispatch: async (request) => {
+      dispatched.push(...request.messageIds);
+      await request.markAttempted?.();
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+
+  await deliveryPod2.start();
+  await vi.waitFor(() => expect(indeterminate).toEqual(["m-text-collision"]));
+  expect(completed).toEqual([]);
+  expect(dispatched).toEqual([]);
+
+  // Release held message on pod-2, then simulate Central restart BEFORE it dispatches.
+  await deliveryPod2.releaseHeld("agent-1");
+  const afterRelease = await store.listByRecipient("agent-1");
+  expect(
+    afterRelease.map((r) => ({ id: r.id, held: r.held, podUid: r.workerBinding?.podUid })),
+  ).toEqual([{ id: "m-held-rebind", held: false, podUid: "pod-2" }]);
+  await deliveryPod2.close();
+
+  // Restart Central on pod-2 while pre-dispatch loading blocks BEFORE markAttempted().
+  running = false;
+  let releasePrep!: () => void;
+  const prepStarted = Promise.withResolvers<void>();
+  const prepBlocked = new Promise<void>((resolve) => {
+    releasePrep = resolve;
+  });
+  const deliveryPrepCrash = createAgentMessageDelivery({
+    store,
+    schedule: clock.schedule,
+    reconcileUnknownPolicy: "fail_unknown",
+    deferMarkDispatching: true,
+    classifyRestoredRecord: (_recipientId, record) =>
+      record.workerBinding?.podUid === "pod-2" ? "restore_live" : "drop",
+    dispatch: async (request) => {
+      prepStarted.resolve();
+      await prepBlocked;
+      await request.markAttempted?.();
+      dispatched.push(...request.messageIds);
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+  await deliveryPrepCrash.start();
+  await prepStarted.promise;
+  // Row MUST still be "queued" (not "dispatching") while blocked in pre-dispatch prep!
+  const duringPrep = await store.listByRecipient("agent-1");
+  expect(duringPrep.map((r) => ({ id: r.id, state: r.state }))).toEqual([
+    { id: "m-held-rebind", state: "queued" },
+  ]);
+  const closing = deliveryPrepCrash.close();
+  releasePrep();
+  await closing;
+
+  // Third boot on pod-2 recovers the unattempted row and dispatches it once.
+  const deliveryFinal = createAgentMessageDelivery({
+    store,
+    schedule: clock.schedule,
+    reconcileUnknownPolicy: "fail_unknown",
+    deferMarkDispatching: true,
+    classifyRestoredRecord: (_recipientId, record) =>
+      record.workerBinding?.podUid === "pod-2" ? "restore_live" : "drop",
+    dispatch: async (request) => {
+      await request.markAttempted?.();
+      dispatched.push(...request.messageIds);
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+  await deliveryFinal.start();
+  await vi.waitFor(() => expect(dispatched).toEqual(["m-held-rebind"]));
+  expect(await store.listAll()).toEqual([]);
+  await deliveryFinal.close();
 });

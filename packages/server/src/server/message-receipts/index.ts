@@ -31,6 +31,8 @@ interface AcceptMessageInput {
   request: unknown;
   /** Saves the message with its new owner. */
   admit: () => Promise<void>;
+  /** When true, persist a v0.18.2-compatible durable `pending` receipt upon admission. */
+  persistPending?: boolean;
 }
 
 /** The identity `send` and `accept` compare a retried request against. */
@@ -58,7 +60,16 @@ export class MessageReceipts {
   accept(input: AcceptMessageInput): Promise<void> {
     const key = receiptKey(input);
     return this.exclusive(key, async () => {
-      if (!(await this.isDelivered(key, digest(input.request)))) await input.admit();
+      const fingerprint = digest(input.request);
+      if (await this.isDelivered(key, fingerprint)) return;
+      await input.admit();
+      if (input.persistPending) {
+        await writeJsonFileAtomic(this.file(key), {
+          fingerprint,
+          agentId: input.agentId,
+          state: "pending",
+        });
+      }
     });
   }
 
@@ -88,11 +99,7 @@ export class MessageReceipts {
   }
 
   /** Inspects the persisted receipt state for `(agentId, messageId)` against `fingerprint`. */
-  getState(
-    agentId: string,
-    messageId: string,
-    fingerprint: string,
-  ): Promise<MessageReceiptState> {
+  getState(agentId: string, messageId: string, fingerprint: string): Promise<MessageReceiptState> {
     const key = receiptKey({ agentId, messageId });
     return this.exclusive(key, async () => {
       const existing = await readReceipt(this.file(key));

@@ -152,6 +152,23 @@ export function createWorkerHostRuntime(
     paseoHome: host.home,
     separateImagePrompts: true,
     reconcileUnknownPolicy: "fail_unknown",
+    deferMarkDispatching: true,
+    refreshWorkerBinding: (binding) => ({ ...binding, podUid: target.podUid }),
+    onActiveDelivery: (dispatched) => {
+      const hostAborted = new Promise<void>((resolve) => {
+        if (host.signal.aborted) resolve();
+        else host.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      host.track(
+        Promise.race([
+          dispatched.then(
+            () => undefined,
+            () => undefined,
+          ),
+          hostAborted,
+        ]),
+      );
+    },
     defaultWorkerAuthority,
     awaitStartSignal: host.signal,
     recipientStatus: async (agentId) => {
@@ -167,7 +184,9 @@ export function createWorkerHostRuntime(
     checkPersistedReceipt: async (recipientId, message) => {
       if (!message.fingerprint) return "unknown";
       const state = await messageReceipts.getState(recipientId, message.id, message.fingerprint);
-      return state === "completed" ? "completed" : "unknown";
+      if (state === "completed") return "completed";
+      if (state === "conflict") return "conflict";
+      return "unknown";
     },
     onIndeterminateRecovery: async (recipientId, records) => {
       for (const record of records) {
@@ -219,7 +238,9 @@ export function createWorkerHostRuntime(
         logger,
         purpose: "history",
       });
-      return agentManager.getTimeline(agentId);
+      return (await agentManager.getTimelineRows(agentId))
+        .filter((row) => !row.rejected)
+        .map((row) => row.item);
     },
     onDelivered: async ({ recipientId, id, fingerprint }) => {
       if (fingerprint) {

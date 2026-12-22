@@ -11,11 +11,15 @@ interface Candidate {
 export function findSubmitted(
   history: readonly AgentTimelineItem[],
   candidates: readonly Candidate[],
+  options?: { allowTextFallback?: boolean },
 ): Set<string> {
   const projected = new Set(history.flatMap(projectedMessageIds));
   const submitted = new Set(
     candidates.filter(({ id }) => projected.has(id)).map((candidate) => candidate.id),
   );
+  if (options?.allowTextFallback === false) {
+    return submitted;
+  }
   // A person's prompt sent alone carries no marker, and not every provider keeps its
   // clientMessageId. The history's last user message being that exact text is the evidence left.
   const [only] = candidates;

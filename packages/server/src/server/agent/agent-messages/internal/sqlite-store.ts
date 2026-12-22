@@ -408,13 +408,26 @@ export function createSqliteAgentMessageQueueStore(
       });
     },
 
-    async clearHeld(recipientId: string): Promise<void> {
+    async clearHeld(
+      recipientId: string,
+      updatedBindings?: ReadonlyMap<string, WorkerQueueBinding>,
+    ): Promise<void> {
       assertValidRecipientId(recipientId);
       database.write((sql) => {
         sql.run(
           "UPDATE agent_message_queue_items SET held = 0 WHERE recipient_id = ? AND held = 1",
           recipientId,
         );
+        if (updatedBindings?.size) {
+          for (const [id, binding] of updatedBindings) {
+            sql.run(
+              "UPDATE agent_message_queue_items SET worker_binding_json = ? WHERE recipient_id = ? AND id_json = ?",
+              JSON.stringify(binding),
+              recipientId,
+              encodeText(id),
+            );
+          }
+        }
       });
     },
 
