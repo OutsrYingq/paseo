@@ -403,7 +403,6 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       agentRequestReceipts: true,
       nonAgentMessageQueue: true,
       agentMessageQueue: true,
-      uploadedImageAttachments: true,
       agentActiveTurnBehaviors: true,
       projectAdd: true,
       projectCreateDirectory: true,
@@ -439,6 +438,7 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
     // Unadapted v0.22.2 features MUST NOT be emitted.
     for (const unadapted of [
       "daemonToolsConfig",
+      "uploadedImageAttachments",
       "providerSwitching",
       "timelineRewindOperations",
       "rewind",

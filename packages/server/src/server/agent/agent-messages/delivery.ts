@@ -113,6 +113,8 @@ interface Admitted extends QueuedContent {
   /** True once the record exists in the store (for ordering concurrent lazy saves). */
   persisted: boolean;
   dispatchAttemptedAt?: string;
+  /** Resolves once this message leaves active (non-held) delivery: settled, durably held, or closed. */
+  activeLease?: { promise: Promise<void>; resolve: () => void };
   receipt: AgentMessageReceipt;
   resolve(disposition: PromptDispatchDisposition): void;
   reject(error: unknown): void;
@@ -253,6 +255,28 @@ export interface AgentMessageDeliveryDependencies {
   refreshWorkerBinding?: (binding: WorkerQueueBinding) => WorkerQueueBinding;
   /** Track restored or released live deliveries so the owning host stays alive until drain. */
   onActiveDelivery?: (dispatched: Promise<unknown>) => void;
+  /** Called when `store.markHeld` fails so the runtime can durably guard against replay on rebuild. */
+  onHoldPersistFailed?: (
+    recipientId: string,
+    messages: readonly QueuedMessageRecoveryRecord[],
+    error: unknown,
+  ) => Promise<void> | void;
+  /**
+   * Optional grouping scope per queued message (e.g., Worker execution authority).
+   * Messages with different scopes are never coalesced into the same dispatch batch.
+   */
+  batchScope?: (recipientId: string, messageId: string) => unknown;
+  /**
+   * Called synchronously when held messages are explicitly released (`reopenHeld` / `promote`)
+   * or reactivated by a newly persisted human queued message (`save`), so Worker mode can
+   * re-attach the resuming client's live authority when present.
+   */
+  onMessagesReleased?: (
+    recipientId: string,
+    messages: readonly { id: string; dispatched: Promise<unknown> }[],
+  ) => void;
+  /** Called once a recipient's held state is durably persisted, reopened, or cleared. */
+  onHoldCleared?: (recipientId: string, messageIds?: readonly string[]) => Promise<void> | void;
   /** What startup recovery may do with a recipient's saved messages. Absent: active. */
   recipientStatus?: (recipientId: string) => Promise<RecipientStartupStatus>;
   /** Called after startup recovery confirms durable removal of `clearedMessageIds` rows. */
@@ -401,13 +425,29 @@ export interface AgentMessageDelivery {
 
 /** Worker-aware extensions over `AgentMessageDelivery` for explicit held-queue control. */
 export interface WorkerAgentMessageDelivery extends AgentMessageDelivery {
-  /** Place the recipient's queue into held phase and persist `held = true`. */
-  holdRecipient(recipientId: string): void;
+  /**
+   * Place the recipient's queue into held phase and persist `held = true`.
+   * Resolves to `true` once SQLite (or a durable hold-guard fallback) confirms persistence,
+   * or `false` if neither persisted and the hold only exists in memory.
+   */
+  holdRecipient(recipientId: string): Promise<boolean>;
   /** Explicitly reopen a held queue after binding checks succeed. */
   releaseHeld(recipientId: string): Promise<void>;
 }
 
 const isQueued = (message: Admitted): boolean => message.state === "queued";
+
+/**
+ * Queued prefix eligible for automatic delivery: everything up to and including the last
+ * non-held message. Preserves FIFO delivery of earlier held items reopened by a newer
+ * enqueued message (`queue → stop → queue`), while never sweeping trailing held items left
+ * behind by a partial prefix `promote()` after `separateImagePrompts` splits the prefix.
+ */
+function deliverablePrefix(ahead: readonly Admitted[]): Admitted[] {
+  const lastActive = ahead.findLastIndex((message) => isQueued(message) && !message.held);
+  if (lastActive < 0) return [];
+  return ahead.slice(0, lastActive + 1).filter(isQueued);
+}
 const isWithdrawn = (message: Admitted): boolean => message.state === "withdrawn";
 const isUrgent = (message: Admitted): boolean => isQueued(message) && message.urgency !== null;
 const isHumanQueued = (message: Admitted): boolean =>
@@ -475,6 +515,7 @@ interface DispatchBoundary {
   readonly sessionMode?: string;
   readonly providerSwitch?: QueuedProviderSwitch;
   readonly attachments?: readonly AgentAttachment[];
+  readonly scope?: unknown;
 }
 
 function hasImageOrWorkerDocumentAttachment(
@@ -529,6 +570,7 @@ function dispatchGroups<Entry>(input: {
   const groups: Entry[][] = [];
   let group: Entry[] = [];
   let mode: string | undefined;
+  let scope: unknown;
   for (const entry of input.entries) {
     const boundary = input.boundaryOf(entry);
     if (travelsAlone(boundary, input.separateImagePrompts)) {
@@ -536,18 +578,22 @@ function dispatchGroups<Entry>(input: {
         groups.push(group);
         group = [];
         mode = undefined;
+        scope = undefined;
       }
       groups.push([entry]);
       continue;
     }
     if (
       group.length > 0 &&
-      hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode })
+      (scope !== boundary.scope ||
+        hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode }))
     ) {
       groups.push(group);
       group = [];
       mode = undefined;
+      scope = undefined;
     }
+    if (group.length === 0) scope = boundary.scope;
     group.push(entry);
     mode ??= boundary.sessionMode;
   }
@@ -555,20 +601,28 @@ function dispatchGroups<Entry>(input: {
   return groups;
 }
 
-function boundaryOfAdmitted(message: Admitted): DispatchBoundary {
+function boundaryOfAdmitted(
+  message: Admitted,
+  batchScope?: (recipientId: string, messageId: string) => unknown,
+): DispatchBoundary {
   return {
     prompt: message.text,
     source: message.source,
     sessionMode: message.sessionMode,
     providerSwitch: message.providerSwitch,
     attachments: message.attachments,
+    ...(batchScope ? { scope: batchScope(message.recipientId, message.id) } : {}),
   };
 }
 
-function modeGroups(messages: readonly Admitted[], separateImagePrompts = false): Admitted[][] {
+function modeGroups(
+  messages: readonly Admitted[],
+  separateImagePrompts = false,
+  batchScope?: (recipientId: string, messageId: string) => unknown,
+): Admitted[][] {
   return dispatchGroups({
     entries: messages,
-    boundaryOf: boundaryOfAdmitted,
+    boundaryOf: (message) => boundaryOfAdmitted(message, batchScope),
     separateImagePrompts,
   });
 }
@@ -678,6 +732,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
   const releasing = new Map<string, Promise<void>>();
   /** Store writes that no caller awaits. Shutdown waits for them. */
   const writes = new Set<Promise<void>>();
+  /** In-flight Stop `hold()` durability promises keyed by recipient. */
+  const holdWrites = new Map<string, Promise<boolean>>();
+  /** Recipients whose Stop `markHeld` write failed and must be retried before shutdown. */
+  const unpersistedHolds = new Set<string>();
   const changeListeners = new Set<(recipientId: string) => void>();
   const enqueuedListeners = new Set<Parameters<AgentMessageDelivery["onEnqueued"]>[0]>();
   const withdrawnListeners = new Set<Parameters<AgentMessageDelivery["onWithdrawn"]>[0]>();
@@ -820,13 +878,39 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
   }
 
   /** The message reached its end: delivered, failed, or withdrawn. */
+  type ActiveLease = NonNullable<Admitted["activeLease"]>;
+
+  function acquireActiveLease(message: Admitted): void {
+    if (message.activeLease || closed) return;
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const lease: ActiveLease = { promise, resolve };
+    message.activeLease = lease;
+    dependencies.onActiveDelivery?.(lease.promise);
+  }
+
+  function releaseActiveLease(message: Admitted, expected?: ActiveLease): void {
+    const lease = message.activeLease;
+    if (!lease) return;
+    if (expected && lease !== expected) return;
+    message.activeLease = undefined;
+    lease.resolve();
+  }
+
   function settle(message: Admitted, state: "claimed" | "rejected" | "withdrawn"): void {
     message.state = state;
+    releaseActiveLease(message);
     const inbox = inboxes.get(message.recipientId);
     const index = inbox?.messages.indexOf(message) ?? -1;
     if (!inbox || index < 0) return;
     inbox.messages.splice(index, 1);
-    if (!inbox.messages.length) retire(message.recipientId, inbox);
+    if (!inbox.messages.length) {
+      retire(message.recipientId, inbox);
+    } else if (inbox.messages.every((entry) => entry.held)) {
+      syncHeldPhaseIfAllHeld(message.recipientId);
+    }
     notifyIfFollowUpCleared(message.recipientId);
   }
 
@@ -1302,7 +1386,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     if (!head) return false;
     const now = head.providerSwitch
       ? [head]
-      : (modeGroups(released, dependencies.separateImagePrompts)[0] ?? []);
+      : (modeGroups(released, dependencies.separateImagePrompts, dependencies.batchScope)[0] ?? []);
     // A non-steering provider keeps agent/finish steer messages queued until turn end rather
     // than interrupting it. Human promotions ("Send now") and interrupts still replace it.
     if (running && behavior === "steer" && !replaceActiveTurn && !canSteer(recipientId)) {
@@ -1346,19 +1430,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
     const running = (): boolean => waiting() && isRunning(recipientId);
+    const eligible = deliverablePrefix(ahead);
     if (running())
-      await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running, onDispatched);
+      await offerOutOfBand(recipientId, beforeSwitch(eligible), stopped, running, onDispatched);
     // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(
-        recipientId,
-        modeGroups(ahead.filter(isQueued), dependencies.separateImagePrompts)[0] ?? [],
-        stopped,
-        {
+    if (waiting() && !isRunning(recipientId)) {
+      const nextGroup =
+        modeGroups(eligible, dependencies.separateImagePrompts, dependencies.batchScope)[0] ?? [];
+      if (nextGroup.length) {
+        await deliver(recipientId, nextGroup, stopped, {
           idleOnly: true,
           onDispatched,
-        },
-      );
+        });
+      }
+    }
   }
 
   /**
@@ -1441,6 +1526,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       inbox.phase = "held";
       return;
     }
+    acquireActiveLease(item);
     const batchesInQuietWindow =
       item.source?.kind === "agent-notification" && item.urgency !== "interrupt";
     if (item.urgency && !batchesInQuietWindow) {
@@ -1555,6 +1641,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       // A dispatch the store never saw removed already reached the recipient.
       if (result.status === "duplicate" && result.record.state === "dispatching")
         claim(item, "turn_started");
+      if (
+        !item.source &&
+        !item.held &&
+        item.state === "queued" &&
+        dependencies.onMessagesReleased
+      ) {
+        const inbox = inboxes.get(recipientId);
+        const index = inbox ? inbox.messages.indexOf(item) : -1;
+        if (inbox && index > 0) {
+          const releasedHeld = inbox.messages
+            .slice(0, index)
+            .filter((entry) => isQueued(entry) && entry.held)
+            .map((entry) => ({ id: entry.id, dispatched: entry.receipt.dispatched }));
+          if (releasedHeld.length) {
+            dependencies.onMessagesReleased(recipientId, releasedHeld);
+          }
+        }
+      }
       changed(recipientId);
     } catch (error) {
       fail(item, error);
@@ -1577,18 +1681,61 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
    * The stopped recipient stays stopped. Its queue, steers and interrupts included, waits until
    * a later prompt reopens it or a queued item is promoted.
    */
-  function hold(recipientId: string, inbox: Inbox): void {
+  function hold(recipientId: string, inbox: Inbox): Promise<boolean> {
     inbox.cancelTimer();
     clearCap(inbox);
     inbox.phase = "held";
     inbox.stops++;
+    const heldLeases: Array<{ message: Admitted; lease: ActiveLease }> = [];
     for (const message of inbox.messages) {
       message.urgency = null;
       message.promoted = false;
       message.held = true;
+      if (message.activeLease) {
+        heldLeases.push({ message, lease: message.activeLease });
+      }
     }
-    void write(store.markHeld(recipientId), recipientId);
+    const ids = idsOf(inbox.messages);
+    const heldRecords = inbox.messages.map(toRecoveryRecord);
+    const durability: Promise<boolean> = store.markHeld(recipientId).then(
+      () => {
+        unpersistedHolds.delete(recipientId);
+        changed(recipientId);
+        for (const { message, lease } of heldLeases) {
+          if (message.held) releaseActiveLease(message, lease);
+        }
+        if (dependencies.onHoldCleared) {
+          void Promise.resolve(dependencies.onHoldCleared(recipientId, ids)).catch((error) =>
+            report(error, recipientId, ids),
+          );
+        }
+        return true;
+      },
+      async (error: unknown) => {
+        unpersistedHolds.add(recipientId);
+        report(error, recipientId, ids);
+        // Do NOT release heldLeases: SQLite still has held=0, so the Host must not idle-retire.
+        // Record a durable hold fallback guard before any forced shutdown or Host rebuild.
+        if (dependencies.onHoldPersistFailed) {
+          try {
+            await dependencies.onHoldPersistFailed(recipientId, heldRecords, error);
+            return true;
+          } catch (fallbackError) {
+            report(fallbackError, recipientId, ids);
+          }
+        }
+        return false;
+      },
+    );
+    holdWrites.set(recipientId, durability);
+    const trackedWrite = durability.then(() => undefined);
+    writes.add(trackedWrite);
+    void trackedWrite.finally(() => {
+      writes.delete(trackedWrite);
+      if (holdWrites.get(recipientId) === durability) holdWrites.delete(recipientId);
+    });
     notifyIfFollowUpCleared(recipientId);
+    return durability;
   }
 
   /** A prompt admitted after a Stop unpauses any held queue so it drains after this turn. */
@@ -1596,15 +1743,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     const inbox = inboxes.get(recipientId);
     if (closed || stopped() || !inbox) return;
     if (inbox.phase !== "held" && !inbox.messages.some((message) => message.held)) return;
+    unpersistedHolds.delete(recipientId);
     const updatedBindings = new Map<string, WorkerQueueBinding>();
+    const releasedMessages: Array<{ id: string; dispatched: Promise<unknown> }> = [];
     for (const message of inbox.messages) {
+      const wasHeld = message.held;
       message.held = false;
       if (dependencies.refreshWorkerBinding && message.workerBinding) {
         const refreshed = dependencies.refreshWorkerBinding(message.workerBinding);
         message.workerBinding = refreshed;
         updatedBindings.set(message.id, refreshed);
       }
-      dependencies.onActiveDelivery?.(message.receipt.dispatched);
+      acquireActiveLease(message);
+      if (wasHeld) {
+        releasedMessages.push({ id: message.id, dispatched: message.receipt.dispatched });
+      }
+    }
+    if (releasedMessages.length) {
+      dependencies.onMessagesReleased?.(recipientId, releasedMessages);
     }
     inbox.phase = "waiting";
     if (inbox.messages.length) {
@@ -1612,6 +1768,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         store.clearHeld(recipientId, updatedBindings.size ? updatedBindings : undefined),
         recipientId,
       );
+      if (dependencies.onHoldCleared) {
+        await Promise.resolve(dependencies.onHoldCleared(recipientId)).catch((error) =>
+          report(error, recipientId),
+        );
+      }
     } else {
       changed(recipientId);
     }
@@ -1760,7 +1921,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     inboxes.set(recipientId, inbox);
     for (const item of restored) {
       if (!item.held) {
-        dependencies.onActiveDelivery?.(item.receipt.dispatched);
+        acquireActiveLease(item);
       }
     }
     const interrupted = restored.filter((_, index) => saved[index]!.state === "dispatching");
@@ -1949,6 +2110,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         }
         if (toRestore.length > 0 && needsMarkHeld && toRestore.every((record) => record.held)) {
           await store.markHeld(recipientId);
+          if (dependencies.onHoldCleared) {
+            await Promise.resolve(dependencies.onHoldCleared(recipientId)).catch((error) =>
+              report(error, recipientId),
+            );
+          }
         } else if (
           toRestore.length > 0 &&
           needsClearHeld &&
@@ -2071,11 +2237,26 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         return { status: "promoted", dispatched: Promise.resolve([]) };
       }
       const promoted = new Set(result.promoted.map((record) => record.id));
+      const releasedMessages: Array<{ id: string; dispatched: Promise<unknown> }> = [];
       for (const message of inbox.messages) {
         if (!promoted.has(message.id)) continue;
+        const wasHeld = message.held;
         message.urgency = urgency;
         message.held = false;
         message.promoted = true;
+        acquireActiveLease(message);
+        if (wasHeld) {
+          releasedMessages.push({ id: message.id, dispatched: message.receipt.dispatched });
+        }
+      }
+      if (releasedMessages.length) {
+        dependencies.onMessagesReleased?.(recipientId, releasedMessages);
+      }
+      if (dependencies.onHoldCleared && result.promoted.length) {
+        const promotedIds = result.promoted.map((record) => record.id);
+        void Promise.resolve(dependencies.onHoldCleared(recipientId, promotedIds)).catch((error) =>
+          report(error, recipientId, promotedIds),
+        );
       }
       inbox.cancelTimer();
       clearCap(inbox);
@@ -2233,7 +2414,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     },
     holdRecipient(recipientId) {
       const inbox = inboxes.get(recipientId);
-      if (inbox) hold(recipientId, inbox);
+      if (!inbox || !inbox.messages.length) return Promise.resolve(true);
+      const pending = holdWrites.get(recipientId);
+      if (pending && inbox.phase === "held" && inbox.messages.every((message) => message.held)) {
+        return pending;
+      }
+      return hold(recipientId, inbox);
     },
     releaseHeld(recipientId) {
       return reopenHeld(recipientId, () => false);
@@ -2248,7 +2434,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         clearCap(inbox);
         dependencies.onFollowUpCleared?.(recipientId);
       }
-      closing = drain();
+      closing = drain()
+        .then(async () => {
+          for (const recipientId of Array.from(unpersistedHolds)) {
+            unpersistedHolds.delete(recipientId);
+            const inbox = inboxes.get(recipientId);
+            if (!inbox || inbox.phase !== "held" || !inbox.messages.some((m) => m.held)) continue;
+            const ids = idsOf(inbox.messages);
+            try {
+              await store.markHeld(recipientId);
+              if (dependencies.onHoldCleared) {
+                await Promise.resolve(dependencies.onHoldCleared(recipientId, ids)).catch((error) =>
+                  report(error, recipientId, ids),
+                );
+              }
+            } catch (error) {
+              report(error, recipientId, ids);
+            }
+          }
+        })
+        .finally(() => {
+          for (const inbox of inboxes.values()) {
+            for (const message of inbox.messages) releaseActiveLease(message);
+          }
+        });
       return closing;
     },
   };

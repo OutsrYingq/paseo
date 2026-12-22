@@ -41,7 +41,6 @@ export async function sendWorkerMessage(input: {
   agentMessages: WorkerAgentMessageDelivery;
   messageReceipts: MessageReceipts;
   prepare(): Promise<void>;
-  track?(sent: Promise<void>): void;
   logger: Logger;
 }): Promise<{
   status: "queued";
@@ -115,22 +114,6 @@ export async function sendWorkerMessage(input: {
     assertBinding();
   };
 
-  const trackDispatched = (dispatched: Promise<unknown>) => {
-    const hostAborted = new Promise<void>((resolve) => {
-      if (host.signal.aborted) resolve();
-      else host.signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-    const tracked = Promise.race([
-      dispatched.then(
-        () => undefined,
-        () => undefined,
-      ),
-      hostAborted,
-    ]);
-    host.track(tracked);
-    input.track?.(tracked);
-  };
-
   if (requested === "queue") {
     if (messageId) {
       const { held: queueHeld, items } = await agentMessages.list(agentId);
@@ -180,7 +163,6 @@ export async function sendWorkerMessage(input: {
           }
         },
       });
-      trackDispatched(receipt.dispatched);
       queuedReceipt = {
         status: "queued",
         activeTurnBehavior: receipt.activeTurnBehavior,
@@ -229,7 +211,6 @@ export async function sendWorkerMessage(input: {
       logger,
     });
     if (result.disposition === "queued") {
-      trackDispatched(result.receipt.dispatched);
       queuedReceipt = {
         status: "queued",
         activeTurnBehavior: result.receipt.activeTurnBehavior,
