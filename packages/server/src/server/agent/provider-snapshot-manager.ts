@@ -90,6 +90,10 @@ const USAGE_PROVIDER_ACTIVITY_TTL_MS = 300_000;
 const PROVIDER_REFRESH_DEADLINE_ENV = "PASEO_PROVIDER_REFRESH_TIMEOUT_MS";
 /** How long shutdown waits for aborted probes; a provider ignoring the abort must not hang it. */
 const PROBE_SHUTDOWN_GRACE_MS = 10_000;
+/** Short retry cooldown so transient Worker catalog failures do not stick permanently. */
+const WORKER_ERROR_RETRY_COOLDOWN_MS = 5_000;
+/** Fallback max age for Worker disk catalog cache if an in-place reload misses Central. */
+const WORKER_CATALOG_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
  * How long a refresh waits on one workspace directory check. A stalled network or FUSE mount
  * keeps its target rather than holding up every other workspace's refresh.
@@ -158,6 +162,9 @@ export interface ProviderSnapshotManagerOptions {
   managedProcesses?: ManagedProcessRegistry;
   isDev?: boolean;
   extraClients?: Partial<Record<AgentProvider, AgentClient>>;
+  extraProviderDefinitions?: Record<AgentProvider, ProviderDefinition>;
+  /** Worker runtimes define the complete provider set and use POSIX checkout paths. */
+  workerProvidersOnly?: boolean;
   refreshTimeoutMs?: number;
   diagnosticTimeoutMs?: number;
   statWorkspaceDirectory?: (cwd: string) => Promise<unknown>;
@@ -273,6 +280,7 @@ interface CatalogBinding {
 
 interface ProviderCatalog {
   result?: ProviderSnapshotRecord;
+  errorAt?: number;
   stale?: RefreshReason;
   load?: Promise<void>;
 }
@@ -325,6 +333,7 @@ export class ProviderSnapshotManager {
   private readonly openCodeBridge?: OpenCodeBridge;
   private readonly isDev: boolean;
   private readonly extraClients: Partial<Record<AgentProvider, AgentClient>>;
+  private readonly extraProviderDefinitions?: Record<AgentProvider, ProviderDefinition>;
   private runtimeSettings: AgentProviderRuntimeSettingsMap | undefined;
   private providerOverrides: Record<string, ProviderOverride> | undefined;
   private baseProviderOverrides: Record<string, ProviderOverride> | undefined;
@@ -337,6 +346,7 @@ export class ProviderSnapshotManager {
   private providerClients: Record<AgentProvider, AgentClient>;
   private readonly ownedClients = new Set<AgentClient>();
   private readonly pluginProviders: PluginAgentClientRegistry;
+  private readonly workerProvidersOnly: boolean;
   /** Installation links and versions; separate from availability and discovery. */
   readonly installations: ProviderInstallations;
   private pluginProvidersSettled = false;
@@ -357,6 +367,8 @@ export class ProviderSnapshotManager {
     this.openCodeBridge = options.openCodeBridge;
     this.isDev = options.isDev === true;
     this.extraClients = options.extraClients ?? {};
+    this.extraProviderDefinitions = options.extraProviderDefinitions;
+    this.workerProvidersOnly = options.workerProvidersOnly === true;
     this.runtimeSettings = options.runtimeSettings;
     this.providerOverrides = options.providerOverrides;
     this.baseProviderOverrides = options.providerOverrides;
@@ -393,14 +405,33 @@ export class ProviderSnapshotManager {
   }
 
   getSnapshot(cwd?: string): ProviderSnapshot {
-    const target = resolveProviderSnapshotTarget(cwd);
+    const target = resolveProviderSnapshotTarget(cwd, this.workerProvidersOnly);
     return this.getSnapshotForTarget(target);
   }
 
+  async getWorkerSettingsSnapshot(): Promise<ProviderSnapshot> {
+    const target = createGlobalSnapshotTarget();
+    const error = "Timed out loading this Worker's provider catalog";
+    try {
+      // The provider's own refresh deadline can exceed the Desktop snapshot RPC deadline.
+      await withTimeout(this.warmUp(target), 20_000, error);
+      return this.getOrCreateTarget(target.snapshotCwd).snapshot;
+    } catch {
+      const snapshot = this.getOrCreateTarget(target.snapshotCwd).snapshot;
+      return {
+        ...snapshot,
+        records: snapshot.records.map((record) =>
+          record.entry.status === "loading"
+            ? identifyEntry({ ...record.entry, status: "error", error })
+            : record,
+        ),
+      };
+    }
+  }
+
   async refreshSnapshotForCwd(options: ProviderSnapshotRefreshOptions): Promise<void> {
-    invalidateExecutableCache();
-    const snapshotCwd = resolveSnapshotCwd(options.cwd);
-    const target = createWorkspaceSnapshotTarget(snapshotCwd);
+    if (!this.workerProvidersOnly) invalidateExecutableCache();
+    const target = createWorkspaceSnapshotTarget(options.cwd, this.workerProvidersOnly);
     const providers = this.resolveRefreshProviders(options.providers);
     const providersToRefresh = providers ?? this.getProviderIds();
     await this.refreshProviders(target, providersToRefresh, "manual");
@@ -409,7 +440,7 @@ export class ProviderSnapshotManager {
   async refreshSettingsSnapshot(
     options: Omit<ProviderSnapshotRefreshOptions, "cwd"> = {},
   ): Promise<void> {
-    invalidateExecutableCache();
+    if (!this.workerProvidersOnly) invalidateExecutableCache();
     const providers = this.resolveRefreshProviders(options.providers);
     await this.refreshAllTargets(providers ?? this.getProviderIds(), "manual");
   }
@@ -442,9 +473,13 @@ export class ProviderSnapshotManager {
     }
     // Refresh each known workspace target: provider keys hit the freshly populated global
     // catalogue above, while target-scoped providers discover again in their own context.
-    const cwds = await this.pruneMissingWorkspaceTargets();
+    const cwds = this.workerProvidersOnly
+      ? [...this.targets.keys()].filter((cwd) => !isGlobalProviderSnapshotKey(cwd))
+      : await this.pruneMissingWorkspaceTargets();
     await Promise.all(
-      cwds.map((cwd) => this.warmUp(createWorkspaceSnapshotTarget(cwd), providers)),
+      cwds.map((cwd) =>
+        this.warmUp(createWorkspaceSnapshotTarget(cwd, this.workerProvidersOnly), providers),
+      ),
     );
   }
 
@@ -494,7 +529,7 @@ export class ProviderSnapshotManager {
   }
 
   async warmUpSnapshotForCwd(options: ProviderSnapshotWarmUpOptions): Promise<void> {
-    const target = resolveProviderSnapshotTarget(options.cwd);
+    const target = resolveProviderSnapshotTarget(options.cwd, this.workerProvidersOnly);
     const snapshotCwd = target.snapshotCwd;
     const providers = this.resolveRefreshProviders(options.providers);
     if (options.providers && providers?.length === 0) {
@@ -590,9 +625,12 @@ export class ProviderSnapshotManager {
         clients[provider] = this.ensureClient(provider, definition, providerClients);
       }
     }
-    for (const [provider, client] of Object.entries(this.extraClients)) {
-      if (client) {
-        clients[provider] = client;
+    // Worker clients are configured providers, not a fallback for disabled definitions.
+    if (!this.workerProvidersOnly) {
+      for (const [provider, client] of Object.entries(this.extraClients)) {
+        if (client) {
+          clients[provider] = client;
+        }
       }
     }
     return { providerDefinitions, clients };
@@ -805,7 +843,7 @@ export class ProviderSnapshotManager {
     input: ProviderSnapshotReadOptions,
     { retryError = false }: { retryError?: boolean } = {},
   ): Promise<ProviderSnapshotEntry[]> {
-    const target = resolveProviderSnapshotTarget(input.cwd);
+    const target = resolveProviderSnapshotTarget(input.cwd, this.workerProvidersOnly);
     const providerFilter = input.providers ? new Set(input.providers) : null;
     let snapshot: ProviderSnapshot;
     if (input.wait) {
@@ -891,7 +929,7 @@ export class ProviderSnapshotManager {
     useDefaultModeFallback?: boolean;
   }): AgentModePrivilege {
     const definition = this.generation.definitions[input.provider];
-    const snapshotTarget = resolveProviderSnapshotTarget(input.cwd);
+    const snapshotTarget = resolveProviderSnapshotTarget(input.cwd, this.workerProvidersOnly);
     const snapshotModes = this.targets
       .get(snapshotTarget.snapshotCwd)
       ?.snapshot.records.find(({ entry }) => entry.provider === input.provider)?.entry.modes;
@@ -935,7 +973,7 @@ export class ProviderSnapshotManager {
       }
       const models = await this.listModels({
         provider: input.provider,
-        cwd: input.cwd ? expandTilde(input.cwd) : undefined,
+        cwd: input.cwd ? (this.workerProvidersOnly ? input.cwd : expandTilde(input.cwd)) : undefined,
         wait: true,
       });
       const preferred = models.find((model) => model.isDefault) ?? models[0];
@@ -949,12 +987,17 @@ export class ProviderSnapshotManager {
   async resolveCreateConfig(
     input: ResolveProviderCreateConfigOptions,
   ): Promise<ResolvedProviderCreateConfig> {
-    const entry = await this.getReadyProvider({
-      cwd: input.cwd,
-      provider: input.provider,
-      wait: true,
-    });
     const definition = this.requireProvider(input.provider);
+    const modes = this.workerProvidersOnly
+      ? definition.modes
+      : (
+          await this.getReadyProvider({
+            cwd: input.cwd,
+            provider: input.provider,
+            wait: true,
+          })
+        ).modes;
+    if (!definition.enabled) throw new Error(`Provider '${input.provider}' is disabled`);
     const parent = input.parent ? this.resolveParent(input.parent) : null;
     return definition.resolveCreateConfig({
       provider: input.provider,
@@ -962,7 +1005,7 @@ export class ProviderSnapshotManager {
       providerOptions: input.providerOptions,
       parent,
       unattended: input.unattended || parent?.isUnattended === true,
-      availableModes: entry.modes ?? [],
+      availableModes: modes ?? [],
     });
   }
 
@@ -1073,7 +1116,10 @@ export class ProviderSnapshotManager {
     if (providers.length === 0) return;
     for (const cwd of this.targets.keys()) {
       void this.warmUp(
-        resolveProviderSnapshotTarget(cwd === GLOBAL_PROVIDER_SNAPSHOT_KEY ? undefined : cwd),
+        resolveProviderSnapshotTarget(
+          cwd === GLOBAL_PROVIDER_SNAPSHOT_KEY ? undefined : cwd,
+          this.workerProvidersOnly,
+        ),
         providers,
       );
     }
@@ -1144,6 +1190,12 @@ export class ProviderSnapshotManager {
       isDev: this.isDev,
     });
 
+    if (this.workerProvidersOnly) {
+      for (const provider of Object.keys(registry)) {
+        if (!Object.hasOwn(this.extraClients, provider)) delete registry[provider];
+      }
+    }
+    Object.assign(registry, this.extraProviderDefinitions);
     for (const [provider, client] of Object.entries(this.extraClients) as Array<
       [AgentProvider, AgentClient]
     >) {
@@ -1434,7 +1486,9 @@ export class ProviderSnapshotManager {
     }
     this.publishTargets([snapshotCwd]);
     if (refresh !== "manual" && catalog.load) return catalog.load;
-    const retryError = options.retryError && catalog.result?.entry.status === "error";
+    const retryError = this.workerProvidersOnly
+      ? this.isWorkerErrorExpired(catalog)
+      : Boolean(options.retryError && catalog.result?.entry.status === "error");
     if (!refresh && catalog.result && !catalog.stale && !retryError) return;
     const effectiveRefresh = strongerRefresh(refresh, catalog.stale);
     const background = effectiveRefresh === "background";
@@ -1495,6 +1549,7 @@ export class ProviderSnapshotManager {
                 return false;
               }
               current.result = result;
+              current.errorAt = entry.status === "error" ? Date.now() : undefined;
               if (isGlobal && (entry.status === "ready" || entry.status === "unavailable")) {
                 this.usageActivityCache.set(provider, {
                   at: Date.now(),
@@ -1512,6 +1567,33 @@ export class ProviderSnapshotManager {
       });
     current.load = load;
     return load;
+  }
+
+  private isWorkerErrorExpired(catalog: ProviderCatalog): boolean {
+    if (!this.workerProvidersOnly || catalog.result?.entry.status !== "error") return false;
+    return (
+      catalog.errorAt === undefined ||
+      Date.now() - catalog.errorAt >= WORKER_ERROR_RETRY_COOLDOWN_MS
+    );
+  }
+
+  private canHydratePersistedCatalog(
+    persisted: { binaryFingerprint?: string; fetchedAt: string },
+    currentFingerprint: string | undefined,
+  ): boolean {
+    if (!this.workerProvidersOnly) {
+      return (
+        !persisted.binaryFingerprint ||
+        !currentFingerprint ||
+        persisted.binaryFingerprint === currentFingerprint
+      );
+    }
+    if (!persisted.binaryFingerprint || !currentFingerprint) return false;
+    if (persisted.binaryFingerprint !== currentFingerprint) return false;
+    const fetchedAtMs = Date.parse(persisted.fetchedAt);
+    return (
+      Number.isFinite(fetchedAtMs) && Date.now() - fetchedAtMs < WORKER_CATALOG_CACHE_MAX_AGE_MS
+    );
   }
 
   private trackProbe(probe: Promise<void>): Promise<void> {
@@ -1583,11 +1665,7 @@ export class ProviderSnapshotManager {
                     Promise.resolve(undefined),
                 ),
               );
-              const fingerprintMatches =
-                !persisted.binaryFingerprint ||
-                !currentFingerprint ||
-                persisted.binaryFingerprint === currentFingerprint;
-              if (fingerprintMatches) {
+              if (this.canHydratePersistedCatalog(persisted, currentFingerprint)) {
                 return { kind: "hydrated" as const, persisted };
               }
             }
@@ -1806,12 +1884,15 @@ function targetCatalogKey(cwd: string): string {
   return JSON.stringify(["target", cwd]);
 }
 
-function resolveProviderSnapshotTarget(cwd?: string | null): ProviderSnapshotTarget {
+function resolveProviderSnapshotTarget(
+  cwd?: string | null,
+  worker = false,
+): ProviderSnapshotTarget {
   const trimmed = cwd?.trim();
   if (!trimmed) {
     return createGlobalSnapshotTarget();
   }
-  return createWorkspaceSnapshotTarget(resolveSnapshotCwd(trimmed));
+  return createWorkspaceSnapshotTarget(trimmed, worker);
 }
 
 function createGlobalSnapshotTarget(): ProviderSnapshotTarget {
@@ -1821,8 +1902,8 @@ function createGlobalSnapshotTarget(): ProviderSnapshotTarget {
   };
 }
 
-function createWorkspaceSnapshotTarget(cwd: string): ProviderSnapshotTarget {
-  const snapshotCwd = resolveSnapshotCwd(cwd);
+function createWorkspaceSnapshotTarget(cwd: string, worker = false): ProviderSnapshotTarget {
+  const snapshotCwd = worker ? cwd : resolveSnapshotCwd(cwd);
   return {
     snapshotCwd,
     catalogScope: { scope: "workspace", cwd: snapshotCwd },

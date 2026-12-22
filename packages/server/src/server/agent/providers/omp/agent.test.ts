@@ -1,9 +1,11 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 
 import type { AgentStreamEvent } from "../../agent-sdk-types.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
@@ -15,7 +17,14 @@ import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import { AgentManager } from "../../agent-manager.js";
 import { AgentStorage } from "../../agent-storage.js";
+import {
+  WorkerBridgeProcess,
+  WorkerBridgeStartError,
+  type WorkerLaunch,
+} from "../../../worker-bridge-process.js";
 import { OmpAgentClient } from "./agent.js";
+import { OmpCliRuntime } from "./cli-runtime.js";
+import { workerDocumentBlock } from "../../worker-text-input.js";
 import { FakeOmp } from "./test-utils/fake-omp.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { isolatePaseoHome } from "../../../../test-utils/isolated-paseo-home.js";
@@ -514,6 +523,43 @@ describe("OMP agent client and session", () => {
         }),
       }),
     ]);
+  });
+
+  test("restores the explicit auto-compaction setting on the same native session", async () => {
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const session = await client.createSession({ provider: "omp", cwd: process.cwd() });
+    const ctx = {
+      emit: vi.fn(),
+      persist: vi.fn(async () => {}),
+    };
+    const disable = session.tryHandleOutOfBand?.("/autocompact off");
+    if (!disable) throw new Error("OMP did not accept /autocompact off");
+    await disable.run(ctx);
+    await disable.run(ctx);
+    expect(ctx.persist).toHaveBeenCalledTimes(1);
+    expect(runtime.latestSession().state.autoCompactionEnabled).toBe(false);
+
+    const handle = session.describePersistence();
+    if (!handle) throw new Error("Missing native OMP session handle");
+    await session.close();
+    const resumed = await client.resumeSession(handle);
+    try {
+      expect(resumed.describePersistence()).toMatchObject({
+        sessionId: handle.sessionId,
+        nativeHandle: handle.nativeHandle,
+        metadata: { autoCompactionEnabled: false },
+      });
+      expect(runtime.latestSession().state.autoCompactionEnabled).toBe(false);
+
+      const toggle = resumed.tryHandleOutOfBand?.("/autocompact");
+      if (!toggle) throw new Error("OMP did not accept /autocompact");
+      await toggle.run(ctx);
+      expect(runtime.latestSession().state.autoCompactionEnabled).toBe(true);
+      expect(resumed.describePersistence()?.metadata?.autoCompactionEnabled).toBe(true);
+    } finally {
+      await resumed.close();
+    }
   });
 
   test("owns launch configuration and registers native host tools", async () => {
@@ -1931,16 +1977,17 @@ describe("OMP agent client and session", () => {
   test.each(["result after ack", "result before ack"] as const)(
     "fails a prompt OMP rejects before its agent runs (%s)",
     async (order) => {
-      const omp = new OmpHarness();
+      const scheduler = new ManualNoTurnScheduler();
+      const omp = new OmpHarness({ noTurnScheduler: scheduler });
       await omp.start();
 
-      await expect(
-        omp.runPromptRejectedBeforeAgentRuns(
-          "Reply with ok.",
-          "No API key found for anthropic.",
-          order,
-        ),
-      ).rejects.toThrow("No API key found for anthropic.");
+      const prompt = await omp.startPromptRejectedBeforeAgentRuns(
+        "Reply with ok.",
+        "No API key found for anthropic.",
+        order,
+      );
+      scheduler.settle();
+      await expect(prompt.completion).rejects.toThrow("No API key found for anthropic.");
       expect(omp.turnFailures()).toEqual(["No API key found for anthropic."]);
       expect(omp.completedTurnCount()).toBe(0);
     },
@@ -2234,6 +2281,40 @@ describe("OMP agent client and session", () => {
     ]);
   });
 
+  test("a clean idle exit preserves the conversation and allows a mode switch", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const previousId = omp.runtime().state.sessionId;
+
+    omp.emit({ type: "process_exit", error: "exit code 0", exited: true, clean: true });
+
+    expect(omp.turnFailures()).toEqual([]);
+    await omp.setMode("ask");
+    await omp.startTurn("remember the conversation");
+    expect(omp.runtimeLaunches()).toHaveLength(2);
+    expect(omp.runtimeLaunches()[1]?.session).toBe("/tmp/omp-session");
+    expect(omp.runtime().state.sessionId).toBe(previousId);
+    expect(omp.runtime().prompts).toEqual([
+      { message: "remember the conversation", imageCount: 0 },
+    ]);
+  });
+
+  test.each([false, true])(
+    "settles a Worker SIGKILL during a turn (intentional=%s)",
+    async (intentional) => {
+      const omp = new OmpHarness();
+      await omp.start();
+      await omp.requireStartTurn("sleep 30");
+      omp.runtime().beginTurn();
+      const error = "OMP RPC process exited with code null and signal 9";
+
+      omp.emit({ type: "process_exit", error, exited: true, intentional });
+
+      expect(omp.turnFailures()).toEqual(intentional ? [] : [error]);
+      expect(omp.canceledTurnCount()).toBe(intentional ? 1 : 0);
+    },
+  );
+
   test("reports a mid-turn process exit and resumes on the following prompt", async () => {
     const omp = new OmpHarness();
     await omp.start();
@@ -2310,18 +2391,79 @@ describe("OMP agent client and session", () => {
     await expect(omp.setMode("ask")).rejects.toThrow("OMP launch failed");
     expect(await omp.currentMode()).toBe("full");
     expect(omp.runtimeLaunches()).toHaveLength(1);
+    await omp.startTurn("continue after the failed mode change");
+    expect(omp.runtimeLaunches()[1]?.modeId).toBe("full");
+    expect(omp.threadStartedSessionIds()).toEqual([]);
   });
 
   test("rejects a running approval-mode change until the turn ends", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "full" });
     await omp.requireStartTurn("work");
-    await expect(omp.setMode("ask")).resolves.toEqual({
-      type: "warning",
-      message: "Change approval mode once the current turn ends",
-    });
+    await expect(omp.setMode("ask")).rejects.toThrow(/once OMP is idle/);
     expect(omp.runtimeLaunches()).toHaveLength(1);
     expect(await omp.currentMode()).toBe("full");
+  });
+
+  test("does not launch a new OMP writer until the old runtime has closed", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const old = omp.runtime();
+    const { sessionFile, sessionId } = old.state;
+    const closing = Promise.withResolvers<void>();
+    const reportClosed = Promise.withResolvers<void>();
+    vi.spyOn(old, "close").mockImplementation(async () => {
+      closing.resolve();
+      await reportClosed.promise;
+      old.closed = true;
+    });
+
+    const change = omp.setMode("ask");
+    await closing.promise;
+    expect(omp.runtimeLaunches()).toHaveLength(1);
+    expect(await omp.currentMode()).toBe("full");
+    reportClosed.resolve();
+    await change;
+    expect(omp.runtimeLaunches()[1]?.session).toBe(sessionFile);
+    expect(omp.requireSession().describePersistence()).toMatchObject({
+      sessionId,
+      nativeHandle: sessionFile,
+      metadata: { modeId: "ask" },
+    });
+    expect(omp.threadStartedSessionIds()).toEqual([]);
+  });
+
+  test("keeps the original OMP handle when a replacement opens a different session", async () => {
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ runtime, logger: createTestLogger() });
+    const session = await client.createSession({
+      provider: "omp",
+      cwd: "/workspace/project",
+      modeId: "full",
+    });
+    const handle = session.describePersistence();
+    runtime.queueSessionSetup((next) => {
+      next.state = { ...next.state, sessionId: "unexpected-id" };
+    });
+
+    await expect(session.setMode("ask")).rejects.toThrow(/different native session/);
+    expect(runtime.latestSession().closed).toBe(true);
+    expect(session.describePersistence()).toEqual(handle);
+    expect(await session.getCurrentMode()).toBe("full");
+  });
+
+  test("does not relaunch OMP when the bridge cannot confirm the old writer stopped", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "full" });
+    const session = omp.requireSession();
+    const handle = session.describePersistence();
+    vi.spyOn(omp.runtime(), "close").mockRejectedValue(new Error("Bridge missed FINISHED"));
+
+    await expect(omp.setMode("ask")).rejects.toThrow(/could not confirm/i);
+    await expect(omp.setMode("write")).rejects.toThrow(/could not confirm/i);
+    await expect(session.close()).rejects.toThrow(/could not confirm/i);
+    expect(omp.runtimeLaunches()).toHaveLength(1);
+    expect(session.describePersistence()).toEqual(handle);
   });
 
   test("rewinds natively, interrupts, and shuts down", async () => {
@@ -2915,13 +3057,64 @@ test.each([
     onTestFinished(() => session.close());
     const native = runtime.latestSession();
     const response = { ...native.state };
-    if (hasPendingAsyncWork !== undefined) response.hasPendingAsyncWork = hasPendingAsyncWork;
-    if (isSettled !== undefined) response.isSettled = isSettled;
+    response.hasPendingAsyncWork = hasPendingAsyncWork;
+    response.isSettled = isSettled;
     // Legacy get_state responses stay valid; missing safety fields never imply settlement.
     native.state = OmpSessionStateSchema.parse(response);
     expect(native.state.hasPendingAsyncWork).toBe(hasPendingAsyncWork);
     expect(native.state.isSettled).toBe(isSettled);
     expect(await session.canStopRuntime!()).toBe(expected);
+  },
+);
+
+test.each([false, true])(
+  "Worker OMP rejects unsupported vision without consuming a turn, or forwards the actual blocks (vision=%s)",
+  async (vision) => {
+    const runtime = new FakeOmp();
+    runtime.queueSessionSetup((native) => {
+      native.state.model = {
+        provider: "test",
+        id: "model",
+        input: vision ? ["text", "image"] : ["text"],
+      };
+    });
+    const start = vi
+      .spyOn(OmpCliRuntime.prototype, "startSession")
+      .mockImplementation((input) => runtime.startSession(input));
+    onTestFinished(() => start.mockRestore());
+    const client = new OmpAgentClient({
+      logger: createTestLogger(),
+      launchWorker: () => {
+        throw new Error("unexpected second runtime");
+      },
+    });
+    const session = await client.createSession({ provider: "omp", cwd: "/workspace" });
+    onTestFinished(() => session.close());
+    const prompt = vi.spyOn(runtime.latestSession(), "prompt");
+    const doc = workerDocumentBlock("File: source.ts\n@another-file");
+    const image = { type: "image" as const, data: "YWJj", mimeType: "image/png" };
+    if (!vision) {
+      await expect(session.startTurn([doc, image])).rejects.toThrow(/image input/);
+      expect(prompt).not.toHaveBeenCalled();
+      await session.startTurn([doc]);
+      expect(prompt).toHaveBeenCalledWith(
+        expect.objectContaining({ literal: true, message: doc.text }),
+      );
+    } else {
+      const { turnId } = await session.startTurn([doc, image]);
+      expect(prompt).toHaveBeenCalledWith(
+        expect.objectContaining({ literal: true, message: doc.text, images: [image] }),
+      );
+      for (const message of [
+        "Unknown command: ap_literal_steer",
+        "OMP RPC request timed out phase=ap_literal_steer elapsedMs=60000",
+      ]) {
+        runtime.latestSession().steerError = new Error(message);
+        await expect(session.steerActiveTurn?.([doc], { expectedTurnId: turnId })).rejects.toThrow(
+          message,
+        );
+      }
+    }
   },
 );
 
@@ -3277,3 +3470,170 @@ test.each([
     expect((await registry.get(imported.id))?.title).toBe("Renamed in Paseo");
   },
 );
+
+test("worker OMP catalog client pins cwd to /workspace, shares host cache key, and falls back once on invalid_start", async () => {
+  const seenLaunches: Array<{
+    cwd: string;
+    noSession?: boolean;
+    noSkills?: boolean;
+    noTitle?: boolean;
+  }> = [];
+  let failNextInvalidStart = true;
+
+  // Exercise the real OmpCliRuntime -> JsonlRpcProcess -> establishOmpProtocol -> OmpAgentClient
+  // error propagation and cleanup path without spying on OmpCliRuntime.startSession.
+  const launchWorker = (launch: WorkerLaunch): WorkerBridgeProcess => {
+    expect(launch.launch).toBe("omp-rpc-ui");
+    if (launch.launch !== "omp-rpc-ui") throw new Error("unexpected launch kind");
+    seenLaunches.push({
+      cwd: launch.cwd,
+      noSession: launch.omp.noSession,
+      noSkills: launch.omp.noSkills,
+      noTitle: launch.omp.noTitle,
+    });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const shouldRejectStart = failNextInvalidStart;
+    if (failNextInvalidStart) failNextInvalidStart = false;
+    let exited = false;
+    const fake = Object.assign(new EventEmitter(), {
+      stdout,
+      stderr,
+      stdin,
+      intentionallyTerminated: false,
+      writeNative(text: string) {
+        for (const line of text.split("\n")) {
+          if (!line.trim()) continue;
+          const command = JSON.parse(line) as { id?: string; type?: string };
+          if (command.type === "get_available_models") {
+            stdout.write(
+              `${JSON.stringify({
+                type: "response",
+                id: command.id,
+                success: true,
+                data: { models: [{ provider: "anthropic", id: "claude-sonnet-4-6" }] },
+              })}\n`,
+            );
+          }
+        }
+      },
+      async terminate() {
+        if (exited) return;
+        exited = true;
+        stdout.end();
+        stderr.end();
+        if (!shouldRejectStart) {
+          fake.intentionallyTerminated = true;
+          fake.emit("exit", 0, null);
+        }
+      },
+    });
+    Object.setPrototypeOf(fake, WorkerBridgeProcess.prototype);
+    queueMicrotask(() => {
+      if (shouldRejectStart) {
+        exited = true;
+        stdout.end();
+        stderr.end();
+        fake.emit(
+          "error",
+          new WorkerBridgeStartError("invalid_start", "Worker bridge START failed: invalid_start"),
+        );
+      } else {
+        stdout.write(`${JSON.stringify({ type: "ready" })}\n`);
+      }
+    });
+    return fake as unknown as WorkerBridgeProcess;
+  };
+
+  const client = new OmpAgentClient({
+    logger: createTestLogger(),
+    workerPodUid: "pod-uid-1",
+    launchWorker,
+  });
+
+  expect(client.catalogRefresh).toBe("on_demand");
+  await expect(client.getCatalogCacheKey()).resolves.toBe("worker-host");
+  await expect(client.getCatalogBinaryFingerprint()).resolves.toBe("pod-uid-1");
+
+  const first = await client.fetchCatalog({
+    scope: "workspace",
+    cwd: "/workspace/deleted-subdir",
+    force: false,
+  });
+  expect(first.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toEqual([
+    { cwd: "/workspace", noSession: true, noSkills: true, noTitle: true },
+    { cwd: "/workspace", noSession: true, noSkills: undefined, noTitle: undefined },
+  ]);
+
+  // Subsequent refreshes in the same Pod generation skip noSkills/noTitle directly.
+  const second = await client.fetchCatalog({ scope: "global", force: true });
+  expect(second.models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet-4-6"]);
+  expect(seenLaunches).toHaveLength(3);
+  expect(seenLaunches[2]).toEqual({
+    cwd: "/workspace",
+    noSession: true,
+    noSkills: undefined,
+    noTitle: undefined,
+  });
+
+  // Once fallback is latched (new flags were not sent), invalid_start does not retry in a loop.
+  failNextInvalidStart = true;
+  await expect(client.fetchCatalog({ scope: "global", force: true })).rejects.toThrow(
+    WorkerBridgeStartError,
+  );
+  expect(seenLaunches).toHaveLength(4);
+});
+
+test("Worker OMP replays session history through async OmpHistoryMapper via getMessages", async () => {
+  const runtime = new FakeOmp();
+  runtime.queueSessionSetup((native) => {
+    native.messages = [
+      { role: "user", content: "hello worker" },
+      { role: "assistant", content: [{ type: "text", text: "hi from worker omp" }] },
+    ];
+  });
+  const start = vi
+    .spyOn(OmpCliRuntime.prototype, "startSession")
+    .mockImplementation((input) => runtime.startSession(input));
+  onTestFinished(() => start.mockRestore());
+
+  const client = new OmpAgentClient({
+    logger: createTestLogger(),
+    launchWorker: () => {
+      throw new Error("unexpected launch");
+    },
+  });
+  const session = await client.resumeSession(
+    {
+      provider: "omp",
+      sessionId: "worker-omp-1",
+      nativeHandle: "/root/.omp/agent/sessions/worker-omp-1.jsonl",
+      metadata: { cwd: "/workspace/project" },
+    },
+    undefined,
+    { agentId: "worker-agent-history" },
+    { purpose: "history" },
+  );
+  onTestFinished(() => session.close());
+
+  const events: AgentStreamEvent[] = [];
+  for await (const event of session.streamHistory()) {
+    events.push(event);
+  }
+  expect(events).toEqual([
+    expect.objectContaining({
+      type: "timeline",
+      item: expect.objectContaining({ type: "user_message", text: "hello worker" }),
+    }),
+    expect.objectContaining({
+      type: "timeline",
+      item: expect.objectContaining({ type: "assistant_message", text: "hi from worker omp" }),
+    }),
+  ]);
+});

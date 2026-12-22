@@ -26,11 +26,14 @@ export interface BuildMetadataPromptOptions {
   trailing?: string;
   hostInstructions?: string;
   workspaceGitService?: RepoRootResolver;
-  projectConfigStore: Pick<ProjectConfigStore, "read">;
+  projectConfigStore?: Pick<ProjectConfigStore, "read">;
+  readMetadataOverrides?: () => Promise<PaseoMetadataGeneration | undefined>;
 }
 
 export async function buildMetadataPrompt(options: BuildMetadataPromptOptions): Promise<string> {
-  const overrides = await readProjectMetadataOverrides(options);
+  const overrides = options.readMetadataOverrides
+    ? await options.readMetadataOverrides()
+    : await readProjectMetadataOverrides(options);
   let hasProjectOverride = false;
   const styleBlocks = options.styles.map((section) => {
     const override = overrides?.[section.configKey]?.instructions;
@@ -70,7 +73,7 @@ function renderHostInstructions(
 async function readProjectMetadataOverrides(
   options: Pick<BuildMetadataPromptOptions, "cwd" | "workspaceGitService" | "projectConfigStore">,
 ): Promise<PaseoMetadataGeneration | undefined> {
-  if (!options.workspaceGitService) {
+  if (!options.workspaceGitService || !options.projectConfigStore) {
     return undefined;
   }
   try {

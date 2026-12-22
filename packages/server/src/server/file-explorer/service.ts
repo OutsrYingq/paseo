@@ -1,6 +1,6 @@
 import { constants, promises as fs, type BigIntStats, type Stats } from "fs";
 import type { FileHandle } from "fs/promises";
-import path from "path";
+import path, { posix } from "path";
 import { randomUUID } from "crypto";
 import { expandUserPath, resolvePathFromBase } from "../path-utils.js";
 import { runGitCommand } from "../../utils/run-git-command.js";
@@ -207,42 +207,53 @@ export async function readExplorerFile({
   root,
   relativePath,
 }: ReadFileParams): Promise<FileExplorerFile> {
-  const file = await readExplorerFileBytes({ root, relativePath });
+  return formatInlineExplorerFile(await readExplorerFileBytes({ root, relativePath }));
+}
 
+export function describeWorkerExplorerFile(
+  relativePath: string,
+  bytes: Buffer,
+  modifiedAt: string,
+): Omit<FileExplorerFileBytes, "revision"> {
+  return {
+    path: relativePath,
+    bytes,
+    size: bytes.length,
+    modifiedAt,
+    ...describeExplorerFileBytes(bytes, posix.extname(relativePath).toLowerCase()),
+  };
+}
+
+type InlinePreviewSource = Omit<FileExplorerFileBytes, "revision"> & { revision?: string };
+
+export function formatInlineExplorerFile(file: FileExplorerFileBytes): FileExplorerFile;
+export function formatInlineExplorerFile(
+  file: InlinePreviewSource,
+): Omit<FileExplorerFile, "revision">;
+export function formatInlineExplorerFile({
+  bytes,
+  encoding: _encoding,
+  ...file
+}: InlinePreviewSource): Omit<FileExplorerFile, "revision"> {
   if (file.kind === "image") {
     return {
-      path: file.path,
-      kind: file.kind,
+      ...file,
       encoding: "base64",
-      content: Buffer.from(file.bytes).toString("base64"),
-      mimeType: file.mimeType,
-      size: file.size,
-      modifiedAt: file.modifiedAt,
-      revision: file.revision,
+      content: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"),
     };
   }
 
   if (file.kind === "binary") {
     return {
-      path: file.path,
-      kind: file.kind,
+      ...file,
       encoding: "none",
-      mimeType: file.mimeType,
-      size: file.size,
-      modifiedAt: file.modifiedAt,
-      revision: file.revision,
     };
   }
 
   return {
-    path: file.path,
-    kind: file.kind,
+    ...file,
     encoding: "utf-8",
-    content: Buffer.from(file.bytes).toString("utf-8"),
-    mimeType: file.mimeType,
-    size: file.size,
-    modifiedAt: file.modifiedAt,
-    revision: file.revision,
+    content: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf-8"),
   };
 }
 
@@ -268,37 +279,28 @@ export async function readExplorerFileBytes({
       revision: fileRevision(stats),
     };
 
-    const buffer = await handle.readFile();
-    if (ext in IMAGE_MIME_TYPES) {
-      return {
-        ...basePayload,
-        kind: "image",
-        encoding: "binary",
-        bytes: buffer,
-        mimeType: IMAGE_MIME_TYPES[ext],
-      };
-    }
-
-    if (ext in BINARY_MIME_TYPES || isLikelyBinary(buffer) || !isValidUtf8(buffer)) {
-      return {
-        ...basePayload,
-        kind: "binary",
-        encoding: "binary",
-        bytes: buffer,
-        mimeType: BINARY_MIME_TYPES[ext] ?? "application/octet-stream",
-      };
-    }
-
-    return {
-      ...basePayload,
-      kind: "text",
-      encoding: "utf-8",
-      bytes: buffer,
-      mimeType: textMimeTypeForExtension(ext),
-    };
+    const bytes = await handle.readFile();
+    return { ...basePayload, bytes, ...describeExplorerFileBytes(bytes, ext) };
   } finally {
     await handle.close();
   }
+}
+
+function describeExplorerFileBytes(
+  buffer: Buffer,
+  ext: string,
+): Pick<FileExplorerFileBytes, "kind" | "encoding" | "mimeType"> {
+  if (ext in IMAGE_MIME_TYPES) {
+    return { kind: "image", encoding: "binary", mimeType: IMAGE_MIME_TYPES[ext] };
+  }
+  if (ext in BINARY_MIME_TYPES || isLikelyBinary(buffer) || !isValidUtf8(buffer)) {
+    return {
+      kind: "binary",
+      encoding: "binary",
+      mimeType: BINARY_MIME_TYPES[ext] ?? "application/octet-stream",
+    };
+  }
+  return { kind: "text", encoding: "utf-8", mimeType: textMimeTypeForExtension(ext) };
 }
 
 export async function streamExplorerFile(

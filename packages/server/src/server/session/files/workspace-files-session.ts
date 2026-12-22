@@ -28,6 +28,8 @@ import {
   createExplorerEntry,
   deleteExplorerEntry,
   duplicateExplorerEntry,
+  FILE_EXPLORER_STREAM_CHUNK_BYTES,
+  formatInlineExplorerFile,
   getDownloadableFileInfo,
   getExplorerFileVersion,
   listDirectoryEntries,
@@ -35,10 +37,24 @@ import {
   renameExplorerEntry,
   streamExplorerFile,
   writeExplorerFile,
+  type FileExplorerFileStream,
 } from "../../file-explorer/service.js";
 import type { FileObserver } from "../../file-explorer/observer.js";
 import { getProjectIcon } from "../../../utils/project-icon.js";
 import { DAEMON_STATE_ACCESS_MESSAGE, type DaemonStateGuard } from "../../daemon-state-guard.js";
+import type { WorkerBridgeTarget } from "../../logical-host-config.js";
+import {
+  listWorkerWorkspaceEntries,
+  readWorkerWorkspaceFile,
+} from "../../worker-workspace-reader.js";
+import type { WorkspaceRegistry } from "../../workspace-registry.js";
+
+function* workerFileChunks(bytes: Uint8Array, signal: AbortSignal): Iterable<Uint8Array> {
+  for (let offset = 0; offset < bytes.length; offset += FILE_EXPLORER_STREAM_CHUNK_BYTES) {
+    signal.throwIfAborted();
+    yield bytes.subarray(offset, offset + FILE_EXPLORER_STREAM_CHUNK_BYTES);
+  }
+}
 
 /**
  * What a workspace file-access request reaches outside its own domain: the
@@ -60,6 +76,7 @@ export interface WorkspaceFilesSessionOptions {
   daemonState: DaemonStateGuard;
   logger: pino.Logger;
   fileObserver: FileObserver;
+  workerHost?: boolean;
 }
 
 /**
@@ -77,6 +94,7 @@ export class WorkspaceFilesSession {
   private readonly fileUploads: FileUploadStore;
   private readonly fileObserver: FileObserver;
   private readonly daemonState: DaemonStateGuard;
+  private readonly workerHost: boolean;
 
   constructor(options: WorkspaceFilesSessionOptions) {
     this.host = options.host;
@@ -85,6 +103,7 @@ export class WorkspaceFilesSession {
     this.fileUploads = new FileUploadStore({ paseoHome: options.paseoHome });
     this.fileObserver = options.fileObserver;
     this.daemonState = options.daemonState;
+    this.workerHost = options.workerHost ?? false;
   }
 
   private reachesDaemonState(cwd: string, relativePath: string): boolean {
@@ -375,39 +394,9 @@ export class WorkspaceFilesSession {
         }
       }
       if (request.acceptBinary && this.host.hasBinaryChannel()) {
-        await streamExplorerFile({ root: cwd, relativePath: requestedPath }, async (file) => {
-          await this.host.emitBinary(
-            encodeFileTransferFrame({
-              opcode: FileTransferOpcode.FileBegin,
-              requestId,
-              metadata: {
-                mime: file.mimeType,
-                size: file.size,
-                encoding: file.encoding,
-                modifiedAt: file.modifiedAt,
-                revision: file.revision,
-              },
-            }),
-            source,
-          );
-          for await (const chunk of file.chunks) {
-            await this.host.emitBinary(
-              encodeFileTransferFrame({
-                opcode: FileTransferOpcode.FileChunk,
-                requestId,
-                payload: chunk,
-              }),
-              source,
-            );
-          }
-          await this.host.emitBinary(
-            encodeFileTransferFrame({
-              opcode: FileTransferOpcode.FileEnd,
-              requestId,
-            }),
-            source,
-          );
-        });
+        await streamExplorerFile({ root: cwd, relativePath: requestedPath }, (file) =>
+          this.emitFileTransfer(requestId, file, file.chunks, source),
+        );
       } else {
         const file = await readExplorerFile({
           root: cwd,
@@ -453,19 +442,118 @@ export class WorkspaceFilesSession {
     }
   }
 
-  handleFileUploadRequest(request: FileUploadRequest, ownership: SessionDelivery): void {
+  private async emitFileTransfer(
+    requestId: string,
+    file: Omit<FileExplorerFileStream, "chunks" | "revision"> & { revision?: string },
+    chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source?: object,
+  ): Promise<void> {
+    await this.host.emitBinary(
+      encodeFileTransferFrame({
+        opcode: FileTransferOpcode.FileBegin,
+        requestId,
+        metadata: {
+          mime: file.mimeType,
+          size: file.size,
+          encoding: file.encoding,
+          modifiedAt: file.modifiedAt,
+          revision: file.revision,
+        },
+      }),
+      source,
+    );
+    for await (const chunk of chunks) {
+      await this.host.emitBinary(
+        encodeFileTransferFrame({
+          opcode: FileTransferOpcode.FileChunk,
+          requestId,
+          payload: chunk,
+        }),
+        source,
+      );
+    }
+    await this.host.emitBinary(
+      encodeFileTransferFrame({ opcode: FileTransferOpcode.FileEnd, requestId }),
+      source,
+    );
+  }
+
+  async handleWorkerFileExplorerRequest(
+    request: FileExplorerRequest,
+    {
+      target,
+      workspaces,
+      signal,
+    }: {
+      target: WorkerBridgeTarget | (() => Promise<WorkerBridgeTarget>) | undefined;
+      workspaces: Pick<WorkspaceRegistry, "listActive">;
+      signal: AbortSignal;
+    },
+    source?: object,
+  ): Promise<void> {
+    const { cwd, mode, requestId } = request;
+    const payload: Extract<SessionOutboundMessage, { type: "file_explorer_response" }>["payload"] =
+      { cwd, path: request.path ?? ".", mode, requestId, directory: null, file: null, error: null };
+    try {
+      if (signal.aborted) return;
+      const workspace = (await workspaces.listActive()).find((record) => record.cwd === cwd);
+      if (!workspace) throw new Error("Worker workspace not found");
+      const binding = typeof target === "function" ? await target() : target;
+      if (!binding) throw new Error("Worker bridge unavailable");
+
+      const location = { cwd: workspace.cwd, path: request.path ?? "", signal };
+      if (mode === "list") {
+        payload.directory = await listWorkerWorkspaceEntries(binding, location);
+        payload.path = payload.directory.path;
+      } else {
+        const file = await readWorkerWorkspaceFile(binding, {
+          ...location,
+          maxBytes: request.maxBytes,
+        });
+        if (signal.aborted) return;
+        if (request.acceptBinary && this.host.hasBinaryChannel()) {
+          await this.emitFileTransfer(
+            requestId,
+            file,
+            workerFileChunks(file.bytes, signal),
+            source,
+          );
+          return;
+        }
+        if (file.kind === "binary" && file.size > 0) {
+          throw new Error("Worker binary file requires binary file transfer");
+        }
+        payload.file = formatInlineExplorerFile(file);
+        payload.path = file.path;
+      }
+    } catch (error) {
+      payload.error = getErrorMessage(error);
+    }
+    if (!signal.aborted) this.host.emit({ type: "file_explorer_response", payload }, source);
+  }
+
+  handleFileUploadRequest(
+    request: FileUploadRequest,
+    ownership: SessionDelivery,
+    publishOnComplete = false,
+  ): void {
     let cancel: (() => Promise<void>) | undefined;
     const operation = ownership.operation(
       (message) =>
         message.type === "file.upload.response" && message.payload.requestId === request.requestId,
       () => cancel?.(),
     );
-    cancel = this.fileUploads.beginUpload(request, operation.source, (response) => {
-      if (response) operation.emit(response);
-      void operation
-        .release()
-        .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
-    });
+    cancel = this.fileUploads.beginUpload(
+      request,
+      operation.source,
+      (response) => {
+        if (response) operation.emit(response);
+        void operation
+          .release()
+          .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
+      },
+      publishOnComplete,
+    );
   }
 
   async handleFileTransferFrame(frame: FileTransferFrame, source: object): Promise<void> {
@@ -484,6 +572,19 @@ export class WorkspaceFilesSession {
           cwd: workspaceCwd,
           icon: null,
           error: "cwd is required",
+          requestId,
+        },
+      });
+      return;
+    }
+
+    if (this.workerHost) {
+      this.host.emit({
+        type: "project_icon_response",
+        payload: {
+          cwd,
+          icon: null,
+          error: null,
           requestId,
         },
       });

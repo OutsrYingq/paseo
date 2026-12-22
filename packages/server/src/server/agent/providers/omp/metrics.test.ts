@@ -1,7 +1,7 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import type { AgentPersistenceHandle, AgentStreamEvent } from "../../agent-sdk-types.js";
@@ -105,10 +105,64 @@ describe("OMP session metrics", () => {
 });
 
 describe("OMP metrics through the session", () => {
+  test("observes assistant calls without guessing identity or missing cache counts", async () => {
+    const runtime = new FakeOmp();
+    const observeModelUsage = vi.fn();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime, observeModelUsage });
+    const session = await client.createSession(
+      { provider: "omp", cwd: process.cwd() },
+      { agentId: "managed-omp" },
+    );
+    onTestFinished(() => session.close());
+    const omp = runtime.latestSession();
+
+    const withoutIds = reply({ usage: { input: 100, output: 10 } });
+    omp.emit({ type: "message_end", message: withoutIds });
+    omp.emit({ type: "message_end", message: { ...withoutIds } });
+    const switched = reply({
+      responseId: "response-1",
+      responseModel: "switched-model",
+      stopReason: "aborted",
+      usage: { input: 100, output: 10, cacheRead: 20, cacheWrite: 30 },
+    });
+    omp.emit({ type: "message_end", message: switched });
+    omp.emit({ type: "message_end", message: { ...switched } });
+    omp.emit({
+      type: "message_end",
+      message: reply({ stopReason: "error", usage: undefined }),
+    });
+
+    const uncached = {
+      agentId: "managed-omp",
+      model: "claude-sonnet",
+      outcome: "succeeded",
+      inputTokens: 100,
+      outputTokens: 10,
+    };
+    expect(observeModelUsage.mock.calls.map(([observation]) => observation)).toStrictEqual([
+      uncached,
+      uncached,
+      {
+        agentId: "managed-omp",
+        model: "switched-model",
+        outcome: "cancelled",
+        inputTokens: 120,
+        outputTokens: 10,
+        cacheReadTokens: 20,
+        cacheWriteTokens: 30,
+      },
+      { agentId: "managed-omp", model: "claude-sonnet", outcome: "failed" },
+    ]);
+  });
+
   test("a completed turn carries its metrics and the session reports its totals", async () => {
     const runtime = new FakeOmp();
-    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
-    const session = await client.createSession({ provider: "omp", cwd: process.cwd() });
+    const observeModelUsage = vi.fn();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime, observeModelUsage });
+    const session = await client.createSession(
+      { provider: "omp", cwd: process.cwd() },
+      { agentId: "managed-omp" },
+    );
     onTestFinished(() => session.close());
     const events: AgentStreamEvent[] = [];
     session.subscribe((event) => events.push(event));
@@ -156,6 +210,26 @@ describe("OMP metrics through the session", () => {
           { label: "Cost", value: "$0.024" },
         ],
       });
+    expect(observeModelUsage.mock.calls.map(([observation]) => observation)).toStrictEqual([
+      {
+        agentId: "managed-omp",
+        model: "claude-sonnet",
+        outcome: "succeeded",
+        inputTokens: 4_000,
+        outputTokens: 600,
+        cacheReadTokens: 3_000,
+        cacheWriteTokens: 0,
+      },
+      {
+        agentId: "managed-omp",
+        model: "claude-sonnet-4-6",
+        outcome: "succeeded",
+        inputTokens: 4_000,
+        outputTokens: 600,
+        cacheReadTokens: 3_000,
+        cacheWriteTokens: 0,
+      },
+    ]);
   });
 
   test("a failed turn reports no metrics and the next turn starts its own", async () => {

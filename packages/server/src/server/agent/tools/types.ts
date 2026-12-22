@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type { BuiltInToolGroup, DaemonPermission } from "@getpaseo/protocol/messages";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
+import type { WorkerAuthority } from "../../paseo-admission.js";
 
 export type PaseoToolGroup = BuiltInToolGroup | "voice" | "plugin";
 export type PaseoToolScope = "agent" | "top-level" | "both";
@@ -19,6 +20,10 @@ export class PaseoToolInputError extends Error {
 
 export interface PaseoToolExecutionContext {
   signal?: AbortSignal;
+  /** Internal authority captured when the provider started the foreground turn. */
+  workerAuthority?: WorkerAuthority;
+  /** Undefined leaves mode selection to the catalog. Null preserves provider-native defaults. */
+  workerChildModeId?: string | null;
   sendUpdate?: (update: PaseoToolResult) => void;
   /** Tells the caller the tool is still working. Absent when the caller did not ask for progress. */
   notifyProgress?: () => void;

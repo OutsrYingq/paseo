@@ -53,6 +53,7 @@ type HostSelection =
 export interface BrowserToolsBrokerOptions {
   defaultTimeoutMs?: number;
   createRequestId?: () => string;
+  connectionScoped?: boolean;
 }
 
 const DEFAULT_BROWSER_TOOLS_TIMEOUT_MS = 15_000;
@@ -66,7 +67,7 @@ export class BrowserToolsBroker {
   private readonly hostIdKey = randomBytes(32);
   private registrationSequence = 0;
 
-  public constructor(options: BrowserToolsBrokerOptions) {
+  public constructor(private readonly options: BrowserToolsBrokerOptions) {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_BROWSER_TOOLS_TIMEOUT_MS;
     this.createRequestId = options.createRequestId ?? (() => `browser_${randomUUID()}`);
   }
@@ -74,7 +75,11 @@ export class BrowserToolsBroker {
   public registerClient(client: BrowserHostClient): () => void {
     // The discovery ID must not allow another connection to claim this window.
     const browserHostId = createHmac("sha256", this.hostIdKey)
-      .update(client.instanceId ? `instance:${client.instanceId}` : `connection:${client.id}`)
+      .update(
+        client.instanceId && !this.options.connectionScoped
+          ? `instance:${client.instanceId}`
+          : `connection:${client.id}`,
+      )
       .digest("hex");
     this.unregisterHost(browserHostId);
     const registeredAt = ++this.registrationSequence;
@@ -176,6 +181,34 @@ export class BrowserToolsBroker {
       host: host.value,
       request: request.data,
       timeoutMs: input.timeoutMs ?? this.defaultTimeoutMs,
+    });
+  }
+
+  public executeForClient(
+    clientId: string | undefined,
+    input: { command: BrowserAutomationCommand; workspaceId: string },
+  ): Promise<BrowserToolsResponsePayload> {
+    const requestId = this.createRequestId();
+    if (clientId === undefined) return Promise.resolve(this.noBrowserHostFailure(requestId));
+    let host: RegisteredBrowserHost | undefined;
+    for (const candidate of this.clients.values()) {
+      if (candidate.client.id === clientId) {
+        host = candidate;
+        break;
+      }
+    }
+    if (!host) return Promise.resolve(this.noBrowserHostFailure(requestId));
+    const unsupported = this.unsupportedCommandFailure({
+      host,
+      commandName: input.command.command,
+      requestId,
+    });
+    if (unsupported) return Promise.resolve(unsupported);
+    return this.sendRequest({
+      host,
+      request: { type: "browser.automation.execute.request", requestId, ...input },
+      timeoutMs: this.defaultTimeoutMs,
+      rememberAffinity: false,
     });
   }
 

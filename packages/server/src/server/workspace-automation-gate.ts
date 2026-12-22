@@ -1,6 +1,7 @@
+import { posix } from "node:path";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
 import { setPaseoWorktreeUntrustedSource } from "../utils/worktree-metadata.js";
-import type { WorkspaceRegistry } from "./workspace-registry.js";
+import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
 
 export interface UntrustedWorkspaceSource {
   kind: "change_request";
@@ -34,6 +35,20 @@ export async function assertWorkspaceAutomationAllowedForWorkspace(
   const workspace = await registry.get(workspaceId);
   if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`);
   assertWorkspaceAutomationAllowed(workspace.untrustedSource);
+}
+
+export function requireWorkerWorkspacePath(
+  workspace: PersistedWorkspaceRecord | null,
+  purpose: "history" | "interactive" = "interactive",
+): string {
+  if (!workspace) throw new Error("Worker workspace not found");
+  if (workspace.archivedAt && purpose !== "history")
+    throw new Error(`Worker workspace is archived: ${workspace.workspaceId}`);
+  assertWorkspaceAutomationAllowed(workspace.untrustedSource);
+  if (!posix.isAbsolute(workspace.cwd)) {
+    throw new Error("Worker workspace path must be POSIX absolute");
+  }
+  return posix.normalize(workspace.cwd);
 }
 
 export async function isCheckoutUntrusted(

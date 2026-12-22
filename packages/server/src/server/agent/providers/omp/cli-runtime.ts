@@ -1,8 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 import { z } from "zod";
+import { workerAdmission } from "../../../paseo-admission.js";
+import type { WorkerBridgeProcess, WorkerLaunch } from "../../../worker-bridge-process.js";
 
 import { createProviderEnv, type ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import { ProviderStreamLimitError } from "../jsonl-frame-decoder.js";
 import {
   JSONL_RPC_NO_TIMEOUT,
   JsonlRpcProcess,
@@ -15,6 +19,7 @@ import {
 import { establishOmpProtocol } from "./protocol-session.js";
 import {
   buildOmpLaunch,
+  OmpRuntimeTerminationError,
   type OmpRuntime,
   type OmpRuntimeLaunch,
   type OmpRuntimeSession,
@@ -56,6 +61,30 @@ import {
 const DEFAULT_OMP_COMMAND: [string, ...string[]] = [process.env.OMP_COMMAND ?? "omp"];
 const DEFAULT_COMMANDS_RPC_NAME = "get_available_commands";
 
+function nonEmpty(value?: string): string | undefined {
+  return value || undefined;
+}
+
+function buildWorkerOmpOptions(
+  input: OmpStartSessionInput,
+  mode: "full" | "write" | "ask" | undefined,
+): Extract<WorkerLaunch, { launch: "omp-rpc-ui" }>["omp"] {
+  const omp: Extract<WorkerLaunch, { launch: "omp-rpc-ui" }>["omp"] = {
+    mode,
+    model: nonEmpty(input.model),
+    thinking: nonEmpty(input.thinkingOptionId),
+    smol: nonEmpty(input.modelRoles?.smolModel),
+    slow: nonEmpty(input.modelRoles?.slowModel),
+    plan: nonEmpty(input.modelRoles?.planModel),
+    sessionFile: nonEmpty(input.session),
+    appendSystemPrompt: nonEmpty(input.systemPrompt?.trim()),
+  };
+  if (input.noSession) omp.noSession = true;
+  if (input.noSkills) omp.noSkills = true;
+  if (input.noTitle) omp.noTitle = true;
+  return omp;
+}
+
 export interface OmpCliRuntimeOptions {
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
@@ -64,6 +93,7 @@ export interface OmpCliRuntimeOptions {
   readyTimeoutMs?: number;
   requestTimeoutMs?: number;
   spawnProcess?: (launch: OmpRuntimeLaunch) => ChildProcessWithoutNullStreams;
+  launchWorker?: (launch: WorkerLaunch) => WorkerBridgeProcess;
 }
 
 export class OmpCliRuntime implements OmpRuntime {
@@ -78,16 +108,22 @@ export class OmpCliRuntime implements OmpRuntime {
   }
 
   async startSession(input: OmpStartSessionInput): Promise<OmpRuntimeSession> {
-    const integrationExtension = await createOmpIntegrationExtensionFile(
-      input.systemPrompt?.trim(),
-    );
+    const launchWorker = this.options.launchWorker;
+    const integrationExtension = launchWorker
+      ? undefined
+      : await createOmpIntegrationExtensionFile(input.systemPrompt?.trim());
     let env: Record<string, string>;
     let process: JsonlRpcProcess;
     try {
       input.signal?.throwIfAborted();
-      ({ env, process } = this.spawnOmp(input, integrationExtension.path));
+      if (launchWorker) {
+        process = this.spawnWorkerOmp(input, launchWorker);
+        env = {};
+      } else {
+        ({ env, process } = this.spawnOmp(input, integrationExtension!.path));
+      }
     } catch (error) {
-      await integrationExtension.cleanup();
+      await integrationExtension?.cleanup();
       throw error;
     }
     const handleAbort = () => void process.close(input.signal?.reason).catch(() => undefined);
@@ -101,12 +137,41 @@ export class OmpCliRuntime implements OmpRuntime {
       return new OmpCliRuntimeSession(process, this.commandsRpcName, env, integrationExtension);
     } catch (error) {
       const startupError = error instanceof Error ? error : new Error(String(error));
-      await process.close(startupError);
-      await integrationExtension.cleanup();
+      try {
+        await process.close(startupError);
+      } catch (failure) {
+        throw new OmpRuntimeTerminationError(failure);
+      } finally {
+        await integrationExtension?.cleanup();
+      }
       throw startupError;
     } finally {
       input.signal?.removeEventListener("abort", handleAbort);
     }
+  }
+
+  private spawnWorkerOmp(
+    input: OmpStartSessionInput,
+    launchWorker: NonNullable<OmpCliRuntimeOptions["launchWorker"]>,
+  ): JsonlRpcProcess {
+    const mode = input.modeId;
+    if (mode !== undefined && mode !== "full" && mode !== "write" && mode !== "ask") {
+      throw new Error(`Unsupported Worker OMP mode '${mode}'`);
+    }
+    const writerKey = input.workerWriterKey ?? (input.noSession ? randomUUID() : undefined);
+    if (!writerKey) throw new Error("Worker OMP requires a stable agent ID for a native session");
+    const worker = launchWorker({
+      cwd: input.cwd,
+      launch: "omp-rpc-ui",
+      writerKey,
+      omp: buildWorkerOmpOptions(input, mode),
+    });
+    return new JsonlRpcProcess({
+      worker,
+      logger: this.options.logger,
+      diagnosticName: "OMP RPC",
+      defaultRequestTimeoutMs: this.options.requestTimeoutMs,
+    });
   }
 
   private spawnOmp(
@@ -148,6 +213,7 @@ export class OmpCliRuntime implements OmpRuntime {
       // Keep the tree scope for wrapped launches; the force path still kills the
       // tree if OMP does not exit.
       gracefulSignalScope: launch.wrap ? "tree" : "process",
+      requireConfirmedExit: true,
       ...(spawn ? { spawn: () => spawn(launch) } : {}),
     });
     return { env, process };
@@ -162,19 +228,22 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     private readonly process: JsonlRpcProcess,
     private readonly commandsRpcName: "get_available_commands",
     private readonly launchEnvironment: Record<string, string>,
-    private readonly integrationExtension: OmpIntegrationExtensionFile,
+    private readonly integrationExtension?: OmpIntegrationExtensionFile,
   ) {
     process.onMessage((message) => {
       const event = parseOmpRuntimeEvent(message);
-      if (event) {
+      if (event && event.type !== "process_exit") {
         this.emit(event);
       }
     });
-    process.onExit(({ error, stopTimedOut }) => {
+    process.onExit(({ code, signal, error, stopTimedOut, intentional }) => {
       this.emit({
         type: "process_exit",
         error: error.message,
         ...(stopTimedOut ? { stopTimedOut } : {}),
+        exited: code !== null || signal !== null,
+        clean: code === 0 && signal === null && !(error instanceof ProviderStreamLimitError),
+        intentional: intentional && !(error instanceof ProviderStreamLimitError),
       });
     });
   }
@@ -190,9 +259,14 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     };
   }
 
-  async prompt({ message, images, streamingBehavior }: OmpPromptInput): Promise<OmpPromptAck> {
+  async prompt({
+    message,
+    literal,
+    images,
+    streamingBehavior,
+  }: OmpPromptInput): Promise<OmpPromptAck> {
     const { id: requestId, promise } = this.process.startRequest({
-      type: "prompt",
+      type: literal ? "ap_literal_prompt" : "prompt",
       message,
       ...(images?.length ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior: streamingBehavior } : {}),
@@ -330,8 +404,13 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   async steer(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
+    literal?: boolean,
   ): Promise<void> {
-    await this.request({ type: "steer", message, ...(images?.length ? { images } : {}) });
+    await this.request({
+      type: literal ? "ap_literal_steer" : "steer",
+      message,
+      ...(images?.length ? { images } : {}),
+    });
   }
 
   async handoff(customInstructions?: string): Promise<void> {
@@ -353,7 +432,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     try {
       await this.process.close(new Error("OMP RPC session is closed"));
     } finally {
-      await this.integrationExtension.cleanup();
+      await this.integrationExtension?.cleanup();
     }
   }
 
@@ -366,6 +445,12 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   private emit(event: OmpRuntimeEvent): void {
+    // Native events belong to the session. The bridge socket can still carry
+    // the async context of the client's request that opened the process.
+    if (workerAdmission.getStore()) {
+      workerAdmission.exit(() => this.emit(event));
+      return;
+    }
     for (const subscriber of this.subscribers) {
       subscriber(event);
     }

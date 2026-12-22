@@ -1,10 +1,14 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 import { z } from "zod";
 
-import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
-
+import { WorkerBridgeProcess } from "../../../worker-bridge-process.js";
 import { ProviderLineReader, ProviderStreamLimitError } from "../jsonl-frame-decoder.js";
+import {
+  terminateNativeRpc,
+  writeNativeRpc,
+  type NativeExitSignal,
+  type NativeRpcProcess,
+} from "../native-rpc-process.js";
 
 // A measured long-thread resume was 19.75 MB; preserve the existing 32 MiB fixture
 // with 4x margin for longer threads. This is provider stdout, not the client protocol.
@@ -67,14 +71,14 @@ export class CodexAppServerRpcError extends Error {
 
 interface CodexAppServerExitDetails {
   exitCode: number | null;
-  exitSignal: NodeJS.Signals | null;
+  exitSignal: NativeExitSignal;
   stderr: string;
 }
 
 export class CodexAppServerExitError extends Error {
   readonly reason: "sqlite_state_initialization" | "other";
   readonly exitCode: number | null;
-  readonly exitSignal: NodeJS.Signals | null;
+  readonly exitSignal: NativeExitSignal;
   readonly stderr: string;
 
   constructor(details: CodexAppServerExitDetails) {
@@ -237,7 +241,7 @@ export class CodexAppServerClient {
   private readonly ownsProcessGroup: boolean;
 
   constructor(
-    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly child: NativeRpcProcess,
     private readonly logger: Logger,
     private readonly getTraceContext: () => CodexAppServerTraceContext = () => ({}),
     options: { ownsProcessGroup?: boolean } = {},
@@ -282,7 +286,7 @@ export class CodexAppServerClient {
       if (!isInitializing()) this.terminateAfterStreamFailure(error);
     });
 
-    const reportExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    const reportExit = (code: number | null, signal: NativeExitSignal) => {
       this.handleUnexpectedTermination(
         new CodexAppServerExitError({
           exitCode: code,
@@ -327,13 +331,19 @@ export class CodexAppServerClient {
     const id = this.nextId++;
     const payload: JsonRpcRequest = { id, method, params };
     const serialized = JSON.stringify(payload);
-    this.child.stdin.write(`${serialized}\n`);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Codex app-server request timed out for ${method}`));
       }, timeoutMs);
       this.pending.set(id, { method, resolve, reject, timer });
+      try {
+        writeNativeRpc(this.child, `${serialized}\n`);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -350,7 +360,7 @@ export class CodexAppServerClient {
       return;
     }
     const payload: JsonRpcNotification = { method, params };
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    writeNativeRpc(this.child, `${JSON.stringify(payload)}\n`);
   }
 
   dispose(): Promise<void> {
@@ -364,14 +374,17 @@ export class CodexAppServerClient {
     this.disposed = true;
     this.unexpectedTerminationHandler = null;
     this.stdoutLineReader.close();
-    this.rejectPending(new Error("Codex app-server client is closed"));
+    const closedError = new Error("Codex app-server client is closed");
+    if (!(this.child instanceof WorkerBridgeProcess)) this.rejectPending(closedError);
     try {
       this.child.stdin.end();
     } catch {
       // ignore
     }
-    if (this.exited && !this.ownsProcessGroup) return;
-    const result = await terminateWithTreeKill(this.child, {
+    if (this.exited && !this.ownsProcessGroup && !(this.child instanceof WorkerBridgeProcess)) {
+      return;
+    }
+    const result = await terminateNativeRpc(this.child, {
       gracefulTimeoutMs: APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
       forceTimeoutMs: APP_SERVER_FORCE_SHUTDOWN_TIMEOUT_MS,
       ownsProcessGroup: this.ownsProcessGroup,
@@ -381,7 +394,11 @@ export class CodexAppServerClient {
           "Codex app-server did not exit after SIGTERM; sending SIGKILL",
         );
       },
+    }).catch((failure: Error) => {
+      this.rejectPending(failure);
+      throw failure;
     });
+    this.rejectPending(closedError);
     if (result === "kill-timeout") {
       throw new Error("Codex app-server did not report exit after SIGKILL");
     }
@@ -445,7 +462,7 @@ export class CodexAppServerClient {
       return;
     }
     try {
-      this.child.stdin.write(`${JSON.stringify(response)}\n`);
+      writeNativeRpc(this.child, `${JSON.stringify(response)}\n`);
     } catch (error) {
       this.logger.debug({ error }, "Failed to write Codex app-server JSON-RPC response");
     }

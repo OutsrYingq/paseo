@@ -1,5 +1,13 @@
 import pino from "pino";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -843,6 +851,29 @@ describe("ProviderSnapshotManager public surface", () => {
       await manager.refreshSnapshotForCwd({ cwd: "/tmp/project", providers: ["codex"] });
       expect(manager.getSnapshot("/tmp/project")).toBe(ready);
       expect(transitions).toEqual([]);
+    } finally {
+      manager.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  test("Worker Settings returns an error for a slow provider before the snapshot RPC times out", async () => {
+    vi.useFakeTimers();
+    const manager = new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      workerProvidersOnly: true,
+      extraClients: {
+        codex: createExtraClient("codex", { isAvailable: (signal) => waitUntilAborted(signal) }),
+      },
+    });
+    try {
+      const response = manager.getWorkerSettingsSnapshot();
+      await vi.advanceTimersByTimeAsync(20_000);
+      const { records } = await response;
+      expect(records.find(({ entry }) => entry.provider === "codex")?.entry).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("Timed out"),
+      });
     } finally {
       manager.destroy();
       vi.useRealTimers();
@@ -4558,5 +4589,269 @@ test("listProviderEnvironments isolates per-provider resolveUsageLaunch failures
     warn.mockRestore();
     await manager.shutdown();
     manager.destroy();
+  }
+});
+
+test("worker snapshot manager does not stat or prune missing local /workspace targets on refresh", async () => {
+  const statWorkspaceDirectory = vi.fn(async () => {
+    const error = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    throw error;
+  });
+  let probeVersion = 0;
+  const codexClient: AgentClient = {
+    ...createExtraClient("codex", {
+      isAvailable: async () => true,
+      getCatalogCacheKey: async () => "worker-host",
+      fetchCatalog: async () => {
+        probeVersion++;
+        return {
+          models: [{ provider: "codex", id: `gpt-v${probeVersion}`, label: `GPT v${probeVersion}` }],
+          modes: [],
+        };
+      },
+    }),
+    catalogRefresh: "on_demand",
+  };
+  const manager = new ProviderSnapshotManager({
+    logger: createTestLogger(),
+    workerProvidersOnly: true,
+    statWorkspaceDirectory,
+    providerOverrides: { codex: { enabled: true } },
+    extraClients: { codex: codexClient },
+  });
+  try {
+    const initial = await manager.getProvider({
+      cwd: "/workspace/nonexistent-on-central",
+      provider: "codex",
+      wait: true,
+    });
+    expect(initial.models?.map((m) => m.id)).toEqual(["gpt-v1"]);
+
+    await manager.refreshSettingsSnapshot({ providers: ["codex"] });
+    expect(statWorkspaceDirectory).not.toHaveBeenCalled();
+
+    const updated = manager.getSnapshot("/workspace/nonexistent-on-central");
+    expect(
+      updated.records.find(({ entry }) => entry.provider === "codex")?.entry.models?.map((m) => m.id),
+    ).toEqual(["gpt-v2"]);
+    expect(probeVersion).toBe(2);
+  } finally {
+    await manager.shutdown();
+    manager.destroy();
+  }
+});
+
+test("worker snapshot manager shares worker-host key across targets and retries errors after cooldown", async () => {
+  vi.useFakeTimers();
+  let version = 0;
+  let shouldFail = true;
+  let probeCount = 0;
+  const ompClient: AgentClient = {
+    ...createExtraClient("omp", {
+      isAvailable: async () => true,
+      getCatalogCacheKey: async () => "worker-host",
+      getCatalogBinaryFingerprint: async () => "pod-uid-a",
+      fetchCatalog: async () => {
+        probeCount++;
+        if (shouldFail) throw new Error("transient worker boot error");
+        version++;
+        return {
+          models: [{ provider: "omp", id: `model-v${version}`, label: `Model v${version}` }],
+          modes: [],
+        };
+      },
+    }),
+    catalogRefresh: "on_demand",
+  };
+  const manager = new ProviderSnapshotManager({
+    logger: createTestLogger(),
+    workerProvidersOnly: true,
+    providerOverrides: { omp: { enabled: true } },
+    extraClients: { omp: ompClient },
+  });
+  try {
+    // Transient failure does not stick forever once the 5s retry cooldown elapses.
+    const errored = await manager.getProvider({ cwd: "/workspace/a", provider: "omp", wait: true });
+    expect(errored.status).toBe("error");
+    expect(probeCount).toBe(1);
+
+    // Within 5s cooldown, another workspace reuses the error without hammering the Worker.
+    await vi.advanceTimersByTimeAsync(2_000);
+    const stillErrored = await manager.getProvider({
+      cwd: "/workspace/b",
+      provider: "omp",
+      wait: true,
+    });
+    expect(stillErrored.status).toBe("error");
+    expect(probeCount).toBe(1);
+
+    // After 5s cooldown, reading recovers automatically to ready and shares across all targets.
+    shouldFail = false;
+    await vi.advanceTimersByTimeAsync(3_500);
+    const recovered = await manager.getProvider({
+      cwd: "/workspace/b",
+      provider: "omp",
+      wait: true,
+    });
+    expect(recovered.status).toBe("ready");
+    expect(recovered.models?.map((m) => m.id)).toEqual(["model-v1"]);
+    expect(probeCount).toBe(2);
+
+    const workspaceA = await manager.getProvider({
+      cwd: "/workspace/a",
+      provider: "omp",
+      wait: true,
+    });
+    const globalEntry = await manager.getProvider({ provider: "omp", wait: true });
+    expect(workspaceA.models?.map((m) => m.id)).toEqual(["model-v1"]);
+    expect(globalEntry.models?.map((m) => m.id)).toEqual(["model-v1"]);
+    expect(probeCount).toBe(2);
+
+    // Manual refresh from /workspace updates all bound workspaces and global settings.
+    await manager.refreshSnapshotForCwd({ cwd: "/workspace", providers: ["omp"] });
+    expect(probeCount).toBe(3);
+    expect(
+      (await manager.getProvider({ cwd: "/workspace/a", provider: "omp", wait: true })).models?.map(
+        (m) => m.id,
+      ),
+    ).toEqual(["model-v2"]);
+    expect(
+      (await manager.getProvider({ cwd: "/workspace/b", provider: "omp", wait: true })).models?.map(
+        (m) => m.id,
+      ),
+    ).toEqual(["model-v2"]);
+    expect(
+      (await manager.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["model-v2"]);
+  } finally {
+    await manager.shutdown();
+    manager.destroy();
+    vi.useRealTimers();
+  }
+});
+
+test("worker disk catalog cache requires strict podUid match, enforces 24h TTL, and skips non-on_demand providers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-worker-catalog-cache-"));
+  const cachePath = join(dir, "provider-catalog-cache.json");
+  let ompProbes = 0;
+  let customProbes = 0;
+  let currentPodUid = "pod-uid-1";
+  const makeManager = () => {
+    const ompClient: AgentClient = {
+      ...createExtraClient("omp", {
+        isAvailable: async () => true,
+        getCatalogCacheKey: async () => "worker-host",
+        getCatalogBinaryFingerprint: async () => currentPodUid,
+        fetchCatalog: async () => {
+          ompProbes++;
+          return {
+            models: [{ provider: "omp", id: `omp-${ompProbes}`, label: `OMP ${ompProbes}` }],
+            modes: [],
+          };
+        },
+      }),
+      catalogRefresh: "on_demand",
+    };
+    const customClient: AgentClient = {
+      ...createExtraClient("ap-custom", {
+        isAvailable: async () => true,
+        getCatalogCacheKey: async () => "worker-host",
+        fetchCatalog: async () => {
+          customProbes++;
+          return {
+            models: [
+              {
+                provider: "ap-custom",
+                id: `custom-${customProbes}`,
+                label: `Custom ${customProbes}`,
+              },
+            ],
+            modes: [],
+          };
+        },
+      }),
+    };
+    return new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      workerProvidersOnly: true,
+      catalogCachePath: cachePath,
+      providerOverrides: { omp: { enabled: true } },
+      extraProviderDefinitions: {
+        "ap-custom": {
+          provider: "ap-custom",
+          label: "AP Custom",
+          enabled: true,
+          modes: [],
+          createClient: () => customClient,
+          resolveCreateConfig: () => ({ modeId: undefined, providerOptions: undefined }),
+          isCreateConfigUnattended: () => false,
+          fetchCatalog: (options, _client, context) => customClient.fetchCatalog(options, context),
+        },
+      },
+      extraClients: { omp: ompClient, "ap-custom": customClient },
+    });
+  };
+
+  try {
+    // 1. Cold start probes once and flushes disk cache on shutdown.
+    const first = makeManager();
+    expect(
+      (await first.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["omp-1"]);
+    expect(
+      (await first.getProvider({ provider: "ap-custom", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["custom-1"]);
+    await first.shutdown();
+    expect(ompProbes).toBe(1);
+    expect(customProbes).toBe(1);
+
+    // 2. Reconnect with same podUid hydrates omp with 0 probes; ap-custom always re-fetches.
+    const second = makeManager();
+    expect(
+      (await second.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["omp-1"]);
+    expect(
+      (await second.getProvider({ provider: "ap-custom", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["custom-2"]);
+    await second.shutdown();
+    expect(ompProbes).toBe(1);
+    expect(customProbes).toBe(2);
+
+    // 3. Persisted entry missing binaryFingerprint is rejected in Worker mode.
+    const rawWithoutFp = JSON.parse(readFileSync(cachePath, "utf8"));
+    for (const entry of Object.values(rawWithoutFp.entries.omp) as Array<Record<string, unknown>>) {
+      delete entry.binaryFingerprint;
+    }
+    writeFileSync(cachePath, JSON.stringify(rawWithoutFp), "utf8");
+    const third = makeManager();
+    expect(
+      (await third.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["omp-2"]);
+    await third.shutdown();
+    expect(ompProbes).toBe(2);
+
+    // 4. Persisted entry older than 24h is rejected even with matching podUid.
+    const rawExpired = JSON.parse(readFileSync(cachePath, "utf8"));
+    for (const entry of Object.values(rawExpired.entries.omp) as Array<Record<string, unknown>>) {
+      entry.fetchedAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    }
+    writeFileSync(cachePath, JSON.stringify(rawExpired), "utf8");
+    const fourth = makeManager();
+    expect(
+      (await fourth.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["omp-3"]);
+    await fourth.shutdown();
+    expect(ompProbes).toBe(3);
+
+    // 5. Pod replacement (new podUid) invalidates cache and re-probes.
+    currentPodUid = "pod-uid-2";
+    const fifth = makeManager();
+    expect(
+      (await fifth.getProvider({ provider: "omp", wait: true })).models?.map((m) => m.id),
+    ).toEqual(["omp-4"]);
+    await fifth.shutdown();
+    expect(ompProbes).toBe(4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

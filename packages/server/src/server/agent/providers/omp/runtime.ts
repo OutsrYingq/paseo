@@ -17,6 +17,16 @@ import type {
 } from "./rpc-types.js";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
 
+// resident-start links both native homes to the state volume. The bridge launches
+// the resolved path, while a newly created OMP session reports its home path.
+export function sameWorkerOmpFile(left?: string | null, right?: string | null): boolean {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const home =
+    /^\/(?:run\/omp-data\/omp|root\/\.omp\/agent)\/(?=(?:sessions|custom-session-files)\/)/;
+  return left.replace(home, "/var/lib/omp-state/") === right.replace(home, "/var/lib/omp-state/");
+}
+
 export interface OmpRuntimeLaunch {
   cwd: string;
   argv: string[];
@@ -34,6 +44,7 @@ export interface OmpRuntimeLaunch {
 
 export interface OmpStartSessionInput {
   cwd: string;
+  workerWriterKey?: string;
   signal?: AbortSignal;
   env?: Record<string, string>;
   /** The agent's launch wrap; every OMP process started for the agent runs behind it. */
@@ -44,12 +55,16 @@ export interface OmpStartSessionInput {
   modeId?: string;
   session?: string;
   noSession?: boolean;
+  noSkills?: boolean;
+  noTitle?: boolean;
   systemPrompt?: string;
   extraArgs?: string[];
+  modelRoles?: import("./provider-config.js").OmpModelRoles;
 }
 
 export interface OmpPromptInput {
   message: string;
+  literal?: boolean;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
   streamingBehavior?: "steer" | "followUp";
 }
@@ -82,6 +97,7 @@ export interface OmpRuntimeSession {
   steer(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
+    literal?: boolean,
   ): Promise<void>;
   handoff(customInstructions?: string): Promise<void>;
   respondToExtensionUiRequest(id: string, response: OmpExtensionUiResponse): void;
@@ -91,6 +107,12 @@ export interface OmpRuntimeSession {
 
 export interface OmpRuntime {
   startSession(input: OmpStartSessionInput): Promise<OmpRuntimeSession>;
+}
+
+export class OmpRuntimeTerminationError extends Error {
+  constructor(cause: unknown) {
+    super("Could not confirm that the OMP runtime stopped", { cause });
+  }
 }
 
 export function buildOmpLaunch(input: {

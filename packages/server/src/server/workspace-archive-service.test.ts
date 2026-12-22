@@ -29,6 +29,8 @@ import { createTestProjectConfigStore } from "../test-utils/project-config-store
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import {
   archiveByScope,
+  archivePersistedWorkspaceRecord,
+  archiveWorkspaceContents,
   unarchiveWorkspaceAgents,
   type ActiveWorkspaceRef,
   type ArchiveDependencies,
@@ -1916,4 +1918,137 @@ test("removes only the empty managed directory, never the enclosing Paseo worktr
     "enclosing-worktree",
   );
   expect(await listPaseoWorktrees({ cwd: repoDir, paseoHome: outerHome })).toHaveLength(1);
+});
+
+test("strict Worker teardown reports a failed close and restores only agents with its stamp", async () => {
+  const workspaceId = "target";
+  const stamp = "2026-11-09T10:00:00.000Z";
+  const earlier = "2026-11-09T09:59:59.000Z";
+  const records = new Map<string, StoredAgentRecord>([
+    [
+      "good",
+      {
+        id: "good",
+        workspaceId,
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+    [
+      "bad",
+      {
+        id: "bad",
+        workspaceId,
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+    [
+      "closed",
+      {
+        id: "closed",
+        workspaceId,
+        archivedAt: earlier,
+      } as StoredAgentRecord,
+    ],
+    [
+      "sibling",
+      {
+        id: "sibling",
+        workspaceId: "sibling",
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+  ]);
+  const liveAgents = [
+    { id: "good", workspaceId } as ManagedAgent,
+    { id: "bad", workspaceId } as ManagedAgent,
+    { id: "sibling", workspaceId: "sibling" } as ManagedAgent,
+  ];
+  const agentStorage = {
+    listByWorkspace: async (id: string) =>
+      [...records.values()].filter((record) => record.workspaceId === id),
+  };
+  const agentManager = {
+    listAgents: () => liveAgents,
+    getAgent: (id: string) => liveAgents.find((agent) => agent.id === id),
+    archiveAgent: async (id: string, archivedAt?: string) => {
+      if (id === "bad") throw new Error("native close failed");
+      const record = records.get(id)!;
+      records.set(id, { ...record, archivedAt: archivedAt ?? null });
+    },
+    archiveSnapshot: async (id: string, archivedAt?: string) => {
+      const record = records.get(id)!;
+      records.set(id, { ...record, archivedAt: archivedAt ?? null });
+    },
+  };
+
+  await expect(
+    archiveWorkspaceContents(
+      { agentStorage, agentManager, killTerminalsForWorkspace: async () => {} },
+      workspaceId,
+      stamp,
+      { strict: true },
+    ),
+  ).rejects.toThrow("Workspace teardown failed");
+  expect(records.get("good")?.archivedAt).toBe(stamp);
+  expect(records.get("bad")?.archivedAt).toBeNull();
+  expect(records.get("sibling")?.archivedAt).toBeNull();
+
+  const restored: Array<{ id: string; archivedAt: string }> = [];
+  await unarchiveWorkspaceAgents({
+    workspaceId,
+    archivedAt: stamp,
+    allowLegacyFallback: false,
+    strict: true,
+    agentStorage,
+    unarchiveAgent: async (id, archivedAt) => {
+      restored.push({ id, archivedAt });
+    },
+  });
+  expect(restored).toEqual([{ id: "good", archivedAt: stamp }]);
+
+  await expect(
+    unarchiveWorkspaceAgents({
+      workspaceId,
+      archivedAt: stamp,
+      allowLegacyFallback: false,
+      strict: true,
+      agentStorage,
+      unarchiveAgent: async () => {
+        throw new Error("restore failed");
+      },
+    }),
+  ).rejects.toThrow("Workspace restore failed");
+});
+
+test("archivePersistedWorkspaceRecord skips local worktree HEAD reads when skipLocalHeadRead is set", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "worker-archive-skip-head-"));
+  cleanupPaths.push(root);
+  const workspaceRegistry = new FileBackedWorkspaceRegistry(
+    path.join(root, "workspaces.json"),
+    createLogger(),
+  );
+  const worktreeRecord = createPersistedWorkspaceRecord({
+    workspaceId: "wks_worker_wt",
+    projectId: "prj_worker",
+    cwd: "/workspace/.paseo-worktrees/wks_worker_wt/topic",
+    worktreeRoot: "/workspace/.paseo-worktrees/wks_worker_wt/topic",
+    mainRepoRoot: "/workspace/repo",
+    kind: "worktree",
+    displayName: "topic",
+    isPaseoOwnedWorktree: true,
+    createdAt: "2026-11-09T09:00:00.000Z",
+    updatedAt: "2026-11-09T09:00:00.000Z",
+  });
+  await workspaceRegistry.upsert(worktreeRecord);
+
+  const archived = await archivePersistedWorkspaceRecord({
+    workspaceId: "wks_worker_wt",
+    workspaceRegistry,
+    archivedAt: "2026-11-09T10:00:00.000Z",
+    skipLocalHeadRead: true,
+  });
+  expect(archived?.workspaceId).toBe("wks_worker_wt");
+  const persisted = await workspaceRegistry.get("wks_worker_wt");
+  expect(persisted?.archivedAt).toBe("2026-11-09T10:00:00.000Z");
+  expect(persisted?.head).toBeUndefined();
 });

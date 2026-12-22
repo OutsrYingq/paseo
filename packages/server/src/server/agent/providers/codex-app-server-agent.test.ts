@@ -36,6 +36,8 @@ import {
 } from "./codex-app-server-agent.js";
 import { projectTimelineRows } from "../timeline-projection.js";
 import { AgentTimeline, type TimelineEntry } from "../timeline/index.js";
+import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
+import type { PaseoToolCatalog } from "../tools/types.js";
 
 describe("Codex prompt hook rejection", () => {
   test.each([
@@ -667,10 +669,14 @@ function createProviderWithFakeAppServer(
   options?: {
     runtimeSettings?: ConstructorParameters<typeof CodexAppServerAgentClient>[1];
     customProvider?: { id: string; label: string; extends: string };
+    observeModelUsage?: NonNullable<
+      ConstructorParameters<typeof CodexAppServerAgentClient>[2]
+    >["observeModelUsage"];
   },
 ): CodexAppServerAgentClient {
   const provider = new CodexAppServerAgentClient(createTestLogger(), options?.runtimeSettings, {
     customProvider: options?.customProvider,
+    observeModelUsage: options?.observeModelUsage,
     appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
   });
   const internals = castInternals<{
@@ -681,6 +687,166 @@ function createProviderWithFakeAppServer(
   internals.autoReviewEnabledPromise = Promise.resolve(false);
   return provider;
 }
+
+test.each(["fast", "standard", "failed"] as const)(
+  "reads Worker Codex draft controls for %s and reaps the probe",
+  async (scenario) => {
+    const cwd = "/workspace/project";
+    const appServer = createFakeCodexAppServer({
+      "model/list": () => ({
+        data: [
+          { id: "standard", isDefault: true },
+          {
+            id: "fast",
+            serviceTiers: [{ id: "priority", name: "Fast", description: "Fast processing" }],
+          },
+        ],
+      }),
+      "collaborationMode/list": () => {
+        if (scenario === "failed") throw new Error("Worker collaboration modes unavailable");
+        return { data: [{ name: "Plan" }] };
+      },
+    });
+    const onExit = vi.fn();
+    appServer.child.once("exit", onExit);
+    const launch = vi.fn(() => appServer.child);
+    const logger = createTestLogger();
+    const provider = new CodexAppServerAgentClient(logger, undefined, {
+      workerBridge: { startupKey: `worker-draft-${scenario}`, launch },
+    });
+
+    const result = provider.listControls!(
+      createConfig({
+        cwd,
+        model: scenario === "failed" ? "fast" : scenario,
+        providerOptions: { service_tier: "fast" },
+      }),
+    );
+    if (scenario === "failed") {
+      await expect(result).rejects.toThrow("Worker collaboration modes unavailable");
+    } else {
+      const draft = await result;
+      expect(draft.options).toEqual({
+        service_tier: scenario === "fast" ? "priority" : "default",
+      });
+      expect(draft.controls).toContainEqual(expect.objectContaining({ key: "plan_mode" }));
+      const speed = draft.controls.find((control) => control.key === "service_tier");
+      if (scenario === "fast") {
+        expect(speed).toMatchObject({
+          choices: expect.arrayContaining([{ value: "priority", label: "Fast" }]),
+        });
+      } else {
+        expect(speed).toBeUndefined();
+      }
+    }
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cwd, launch: "codex-app-server" }),
+    );
+    expect(appServer.requests().map(({ method }) => method)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^thread\//)]),
+    );
+    expect(onExit).toHaveBeenCalledOnce();
+  },
+);
+
+test("registers Worker Codex dynamicTools, guards item/tool/call with workerAdmission, and reads worker assistant result", async () => {
+  const cwd = "/workspace/project";
+  const parentApp = createFakeCodexAppServer();
+  const coldChildApp = createFakeCodexAppServer({
+    "thread/read": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", includeTurns: false });
+      return { thread: { id: "child-thread", historyMode: "paginated" } };
+    },
+    "thread/items/list": (params) => {
+      expect(params).toMatchObject({ threadId: "child-thread", sortDirection: "desc", limit: 32 });
+      return {
+        data: [{ turnId: "child-turn", item: { type: "agentMessage", text: "6×7 = 42" } }],
+      };
+    },
+  });
+  const launches = [parentApp.child, coldChildApp.child];
+  const logger = createTestLogger();
+  const provider = new CodexAppServerAgentClient(logger, undefined, {
+    workerBridge: {
+      startupKey: "worker-tools-unit",
+      launch: () => {
+        const child = launches.shift();
+        if (!child) throw new Error("Unexpected Worker process launch");
+        return child;
+      },
+    },
+  });
+  const executeTool = vi.fn(async (_name: string, args: unknown, ctx?: unknown) => ({
+    content: [{ type: "text", text: JSON.stringify({ args, hasContext: Boolean(ctx) }) }],
+  }));
+  const toolCatalog: PaseoToolCatalog = {
+    tools: new Map([
+      [
+        "get_agent_result",
+        {
+          name: "get_agent_result",
+          description: "Read child agent result",
+          group: "agents",
+          scope: "agent",
+          permission: "workspace.read",
+          handler: async () => ({ content: [] }),
+        },
+      ],
+    ]),
+    getTool: (name) => (name === "get_agent_result" ? toolCatalog.tools.get(name) : undefined),
+    executeTool,
+  };
+  const fakeAuthority = { assertAllowed: () => undefined } as unknown as WorkerAuthority;
+  const session = await provider.createSession(createConfig({ cwd }), {
+    agentId: "agent-parent",
+    paseoTools: toolCatalog,
+  });
+  const invoke = async (id: number, turnId: string) => {
+    parentApp.child.stdout.write(
+      `${JSON.stringify({
+        id,
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId,
+          callId: String(id),
+          tool: "get_agent_result",
+          arguments: { agentId: "child-1" },
+        },
+      })}\n`,
+    );
+    return vi.waitFor(() => {
+      const response = parentApp.requests().find((message) => message.id === id && !message.method);
+      if (!response) throw new Error("Worker tool has not replied");
+      return response.result as { success: boolean; contentItems: Array<{ text: string }> };
+    });
+  };
+  try {
+    expect(session.usageSession?.()).toBeNull();
+    await workerAdmission.run(fakeAuthority, () => session.startTurn("delegate"));
+    await parentApp.waitForTurnStart();
+    parentApp.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
+    expect(
+      parentApp.requests().find(({ method }) => method === "thread/start")?.params,
+    ).toMatchObject({
+      dynamicTools: [expect.objectContaining({ name: "get_agent_result" })],
+    });
+    const wrongTurn = await invoke(1001, "other-turn");
+    expect(wrongTurn.success).toBe(false);
+    const ok = await invoke(1002, "parent-turn");
+    expect(ok.success).toBe(true);
+    expect(executeTool).toHaveBeenCalledOnce();
+    expect(executeTool.mock.calls[0]?.[2]).toMatchObject({ workerAuthority: fakeAuthority });
+
+    const coldResult = await provider.readWorkerAssistantResult!(
+      { provider: "codex", sessionId: "child-thread" },
+      { agentId: "child-1", cwd },
+    );
+    expect(coldResult).toBe("6×7 = 42");
+  } finally {
+    await session.close();
+  }
+});
 
 function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStreams) {
   return {
@@ -6179,6 +6345,47 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test("sends Worker image prompt blocks as native image URLs", async () => {
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWPwjNryHwAEngJXSdR3lQAAAABJRU5ErkJggg==";
+    const input = await codexAppServerTurnInputFromPrompt(
+      [
+        { type: "text", text: "look" },
+        { type: "image", mimeType: "image/png", data },
+      ],
+      logger,
+      "inline",
+    );
+    expect(input).toEqual([
+      { type: "text", text: "look", text_elements: [] },
+      { type: "image", url: `data:image/png;base64,${data}` },
+    ]);
+  });
+
+  test.each([
+    { mimeType: "image/svg+xml", data: "AA==", count: 1, error: /unsupported MIME type/ },
+    { mimeType: "image/png", data: "AA-_", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AB==", count: 1, error: /valid base64/ },
+    { mimeType: "image/png", data: "AA==", count: 5, error: /at most 4 inline images/ },
+    {
+      mimeType: "image/png",
+      data: "AAAA".repeat(349_525) + "AAA=",
+      count: 1,
+      error: /exceeds 1 MiB/,
+    },
+  ])(
+    "rejects invalid or oversized Worker inline images ($error)",
+    async ({ mimeType, data, count, error }) => {
+      await expect(
+        codexAppServerTurnInputFromPrompt(
+          Array.from({ length: count }, () => ({ type: "image", mimeType, data })),
+          logger,
+          "inline",
+        ),
+      ).rejects.toThrow(error);
+    },
+  );
+
   test("maps github_pr prompt attachments to Codex text input", async () => {
     const input = await codexAppServerTurnInputFromPrompt(
       [
@@ -10421,6 +10628,86 @@ describe("Codex app-server provider", () => {
     });
   });
 
+  test("meters live Codex requests by cumulative usage, not by repeated last token counts", async () => {
+    const appServer = createFakeCodexAppServer();
+    const observeModelUsage = vi.fn();
+    const provider = createProviderWithFakeAppServer(appServer, { observeModelUsage });
+    const session = await provider.createSession(createConfig(), { agentId: "managed-codex" });
+    const threadId = "thread-1";
+    const notify = (method: string, params: object) => {
+      appServer.child.stdout.write(`${JSON.stringify({ method, params })}\n`);
+    };
+    const last = {
+      totalTokens: 100,
+      inputTokens: 80,
+      outputTokens: 20,
+      cachedInputTokens: 32,
+      cacheWriteInputTokens: 8,
+    };
+    const usage = (
+      totalTokens: number,
+      turnId = "metered-turn",
+      lastUsage = last,
+      usageThreadId = threadId,
+    ) => {
+      notify("thread/tokenUsage/updated", {
+        threadId: usageThreadId,
+        turnId,
+        tokenUsage: { last: lastUsage, total: { totalTokens } },
+      });
+    };
+    const complete = async (turnId: string, status: "failed" | "interrupted") => {
+      const terminal = waitForNextEvent(
+        session,
+        status === "failed" ? "turn_failed" : "turn_canceled",
+      );
+      notify("turn/completed", { threadId, turn: { id: turnId, status } });
+      await terminal;
+    };
+    try {
+      await session.startTurn("exercise model usage");
+      usage(500, "historical-turn");
+      appServer.startsTurn({ threadId, turnId: "metered-turn" });
+      usage(500, "metered-turn", last, "native-child");
+      usage(500, "metered-turn", { ...last, cachedInputTokens: 73 });
+      usage(500, "metered-turn", { ...last, outputTokens: -1 });
+      usage(5000, "metered-turn", {
+        totalTokens: 4500,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+      });
+      usage(500);
+      usage(500); // Replay of the same provider snapshot.
+      notify("model/rerouted", { threadId, turnId: "metered-turn", toModel: "rerouted-model" });
+      usage(600); // A second request with the same last counts.
+      usage(500); // Out-of-order replay after the watermark advanced.
+      await complete("metered-turn", "failed");
+
+      await session.startTurn("exercise watermark across turns");
+      appServer.startsTurn({ threadId, turnId: "next-turn" });
+      usage(600, "next-turn");
+      await complete("next-turn", "interrupted");
+
+      const expected = {
+        agentId: "managed-codex",
+        outcome: "unknown",
+        inputTokens: 72,
+        outputTokens: 20,
+        cacheReadTokens: 32,
+        cacheWriteTokens: 8,
+      };
+      expect(observeModelUsage.mock.calls).toEqual([
+        [{ ...expected, model: "gpt-5.4" }],
+        [{ ...expected, model: "rerouted-model" }],
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
   test("streams Codex assistant message deltas and does not replay completed text", async () => {
     const session = createSession();
     const events: AgentStreamEvent[] = [];
@@ -11252,10 +11539,23 @@ describe("Codex interactive resume startup", () => {
   });
 
   test("delivers an autonomous turn that starts during resume to the first subscriber", async () => {
+    const usage = vi.fn();
     const appServer = createFakeCodexAppServer({
       "turn/interrupt": () => ({}),
       "thread/resume": () => {
         appServer.startsTurn({ threadId: "saved-thread", turnId: "autonomous-turn" });
+        const notification = {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "saved-thread",
+            turnId: "autonomous-turn",
+            tokenUsage: {
+              last: { totalTokens: 37, inputTokens: 29, outputTokens: 8, cachedInputTokens: 11 },
+              total: { totalTokens: 237 },
+            },
+          },
+        };
+        appServer.child.stdout.write(`${JSON.stringify(notification)}\n`.repeat(2));
         appServer.says({ threadId: "saved-thread", text: "Working on the goal" });
         return { thread: { id: "saved-thread" } };
       },
@@ -11266,12 +11566,28 @@ describe("Codex interactive resume startup", () => {
       { sessionId: "saved-thread" },
       createTestLogger(),
       async () => appServer.child,
+      { observeModelUsage: usage },
+      false,
+      false,
+      false,
+      "managed-goal",
     );
     try {
       await session.connect();
       const events: AgentStreamEvent[] = [];
       const unsubscribe = session.subscribe((event) => events.push(event));
       expect(events.some((event) => event.type === "turn_started")).toBe(true);
+      expect(usage.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            agentId: "managed-goal",
+            model: "gpt-5.4",
+            inputTokens: 29,
+            outputTokens: 8,
+            cacheReadTokens: 11,
+          }),
+        ],
+      ]);
       expect(
         events.some(
           (event) =>
@@ -12124,4 +12440,39 @@ describe("Codex interrupt recovery", () => {
       }),
     );
   });
+});
+
+test("worker Codex catalog client shares worker-host key, reports podUid fingerprint, and probes from /workspace", async () => {
+  const launchedCwds: string[] = [];
+  const fakeApp = createFakeCodexAppServer({
+    "model/list": () => ({ data: [{ id: "gpt-5.4", displayName: "GPT-5.4" }] }),
+    "config/read": () => ({ config: { model: "gpt-5.4" } }),
+  });
+  const client = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+    workerBridge: {
+      startupKey: "worker:/tmp/host",
+      podUid: "codex-pod-uid-1",
+      launch: (input) => {
+        launchedCwds.push(input.cwd);
+        return fakeApp.child;
+      },
+    },
+  });
+
+  expect(client.catalogRefresh).toBe("on_demand");
+  await expect(
+    client.getCatalogCacheKey({ scope: "workspace", cwd: "/workspace/sub-a", force: false }),
+  ).resolves.toBe("worker-host");
+  await expect(client.getCatalogCacheKey({ scope: "global", force: false })).resolves.toBe(
+    "worker-host",
+  );
+  await expect(client.getCatalogBinaryFingerprint()).resolves.toBe("codex-pod-uid-1");
+
+  const catalog = await client.fetchCatalog({
+    scope: "workspace",
+    cwd: "/workspace/subdir-with-local-codex",
+    force: false,
+  });
+  expect(catalog.models.map((model) => model.id)).toEqual(["gpt-5.4"]);
+  expect(launchedCwds).toEqual(["/workspace"]);
 });

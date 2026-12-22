@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import pino from "pino";
 import {
   decodeFileTransferFrame,
@@ -27,6 +27,11 @@ import { DownloadTokenStore } from "../../file-download/token-store.js";
 import { FileObserver } from "../../file-explorer/observer.js";
 import { DaemonStateGuard } from "../../daemon-state-guard.js";
 import type { SessionOutboundMessage } from "../../messages.js";
+import * as workerWorkspaceReader from "../../worker-workspace-reader.js";
+import {
+  createPersistedWorkspaceRecord,
+  FileBackedWorkspaceRegistry,
+} from "../../workspace-registry.js";
 
 const tempDirs: string[] = [];
 const fileObservers: FileObserver[] = [];
@@ -53,13 +58,18 @@ function makeSubsystem(
     paseoHome?: string;
     worktreesRoot?: string;
     canAccessDaemonState?: () => boolean;
+    workerHost?: boolean;
   } = {},
 ) {
   const emitted: SessionOutboundMessage[] = [];
+  const sources: (object | undefined)[] = [];
   const binary: Uint8Array[] = [];
   let hasBinary = options.hasBinaryChannel ?? false;
   const host: WorkspaceFilesSessionHost = {
-    emit: (msg) => emitted.push(msg),
+    emit: (msg, source) => {
+      emitted.push(msg);
+      sources.push(source);
+    },
     emitBinary: async (frame) => {
       binary.push(frame);
       await options.emitBinary?.(frame);
@@ -80,11 +90,13 @@ function makeSubsystem(
       canAccessDaemonState: options.canAccessDaemonState,
     }),
     fileObserver,
+    workerHost: options.workerHost,
     logger: pino({ level: "silent" }),
   });
   return {
     subsystem,
     emitted,
+    sources,
     binary,
     paseoHome,
     setHasBinary: (value: boolean) => {
@@ -1208,5 +1220,180 @@ describe("WorkspaceFilesSession daemon state", () => {
         },
       },
     ]);
+  });
+
+  test("only reads from the current Worker target for an exact active Host workspace", async () => {
+    const { subsystem, emitted, sources, paseoHome } = makeSubsystem();
+    const logger = pino({ level: "silent" });
+    const workspaces = new FileBackedWorkspaceRegistry(join(paseoHome, "workspaces.json"), logger);
+    const otherWorkspaces = new FileBackedWorkspaceRegistry(join(paseoHome, "other.json"), logger);
+    const cwd = "/worker/workspace";
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "wks_shared",
+      projectId: "prj_shared",
+      cwd,
+      kind: "directory",
+      displayName: "workspace",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    await workspaces.upsert(workspace);
+    await otherWorkspaces.upsert({ ...workspace, archivedAt: timestamp });
+
+    const read = vi
+      .spyOn(workerWorkspaceReader, "readWorkerWorkspaceFile")
+      .mockImplementation(async (target, location) => ({
+        path: location.path,
+        kind: "text",
+        mimeType: "text/plain",
+        encoding: "utf-8",
+        bytes: Buffer.from(target.podUid),
+        size: target.podUid.length,
+        modifiedAt: timestamp,
+      }));
+    const target = {
+      url: "wss://worker.test/v1/process",
+      podUid: "worker-a",
+      tlsServerName: "worker.test",
+      workerCaFile: "unused",
+      clientCertFile: "unused",
+      clientKeyFile: "unused",
+    };
+    const source = {};
+    const signal = new AbortController().signal;
+    const request = {
+      type: "file_explorer_request",
+      cwd,
+      path: "notes.txt",
+      mode: "file",
+    } as const;
+    try {
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "a" },
+        { target, workspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "replacement" },
+        { target: { ...target, podUid: "worker-next" }, workspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, requestId: "archived" },
+        { target, workspaces: otherWorkspaces, signal },
+        source,
+      );
+      await subsystem.handleWorkerFileExplorerRequest(
+        { ...request, cwd: `${cwd}/.`, requestId: "alias" },
+        { target, workspaces, signal },
+        source,
+      );
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(sources).toEqual([source, source, source, source]);
+      expect(emitted).toMatchObject([
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "a", file: { content: "worker-a" }, error: null },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "replacement", file: { content: "worker-next" }, error: null },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "archived", file: null, error: "Worker workspace not found" },
+        },
+        {
+          type: "file_explorer_response",
+          payload: { requestId: "alias", file: null, error: "Worker workspace not found" },
+        },
+      ]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  test("never reads local project icons on Worker hosts", async () => {
+    const cwd = makeDir("workspace-files-worker-icon-");
+    writeFileSync(
+      join(cwd, "favicon.png"),
+      Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
+      ]),
+    );
+    const { subsystem, emitted } = makeSubsystem({ workerHost: true });
+    await subsystem.handleProjectIconRequest({
+      type: "project_icon_request",
+      cwd,
+      requestId: "req-worker-icon",
+    });
+    expect(emitted).toEqual([
+      {
+        type: "project_icon_response",
+        payload: {
+          cwd,
+          icon: null,
+          error: null,
+          requestId: "req-worker-icon",
+        },
+      },
+    ]);
+  });
+
+  test("publishes uploaded file atomically when publishOnComplete is true", async () => {
+    const { subsystem, emitted } = makeSubsystem();
+    const source = {};
+    const ownership = new SessionDelivery((_source, message) => {
+      emitted.push(message);
+    });
+    ownership.attach(source, true);
+    const payload = new TextEncoder().encode("atomic-upload");
+    const request = {
+      type: "file.upload.request",
+      requestId: "upload-atomic",
+      fileName: "atomic.txt",
+      mimeType: "text/plain",
+      size: payload.byteLength,
+      modifiedAt: "2026-05-02T00:00:00.000Z",
+    } as const;
+    await ownership.request(source, request, async () =>
+      subsystem.handleFileUploadRequest(request, ownership, true),
+    );
+    await subsystem.handleFileTransferFrame(
+      uploadFrame({
+        opcode: FileTransferOpcode.FileBegin,
+        requestId: "upload-atomic",
+        metadata: {
+          mime: "text/plain",
+          size: payload.byteLength,
+          encoding: "binary",
+          modifiedAt: "2026-05-02T00:00:00.000Z",
+          fileName: "atomic.txt",
+        },
+      }),
+      source,
+    );
+    await subsystem.handleFileTransferFrame(
+      uploadFrame({
+        opcode: FileTransferOpcode.FileChunk,
+        requestId: "upload-atomic",
+        payload,
+      }),
+      source,
+    );
+    await subsystem.handleFileTransferFrame(
+      uploadFrame({ opcode: FileTransferOpcode.FileEnd, requestId: "upload-atomic" }),
+      source,
+    );
+    expect(emitted).toHaveLength(1);
+    const response = emitted[0];
+    expect(response?.type).toBe("file.upload.response");
+    if (response?.type === "file.upload.response") {
+      expect(response.payload.error).toBeNull();
+      expect(response.payload.file?.path).toBeDefined();
+      expect(readFileSync(response.payload.file!.path, "utf8")).toBe("atomic-upload");
+    }
   });
 });

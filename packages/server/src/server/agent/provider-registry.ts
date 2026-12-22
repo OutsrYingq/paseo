@@ -470,6 +470,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     getPendingPermissions: () => inner.getPendingPermissions(),
     respondToPermission: (requestId, response) => inner.respondToPermission(requestId, response),
     describePersistence: () => mapPersistenceHandle(provider, inner.describePersistence()),
+    validateReplacementImage: inner.validateReplacementImage?.bind(inner),
     interrupt: () => inner.interrupt(),
     forceInterrupt: inner.forceInterrupt?.bind(inner),
     stopBackgroundWork: inner.stopBackgroundWork?.bind(inner),
@@ -519,6 +520,7 @@ function wrapClientProvider(
   const importSession = inner.importSession?.bind(inner);
   const listCommands = inner.listCommands?.bind(inner);
   const listControls = inner.listControls?.bind(inner);
+  const readWorkerAssistantResult = inner.readWorkerAssistantResult?.bind(inner);
   const archiveNativeSession = inner.archiveNativeSession?.bind(inner);
   const unarchiveNativeSession = inner.unarchiveNativeSession?.bind(inner);
   const configuredModelIds = [...profileModels, ...additionalModels].map((model) => model.id);
@@ -647,11 +649,23 @@ function wrapClientProvider(
           };
         }
       : undefined,
+    readWorkerAssistantResult: readWorkerAssistantResult
+      ? async (handle, scope) =>
+          await readWorkerAssistantResult({ ...handle, provider: inner.provider }, scope)
+      : undefined,
     archiveNativeSession: archiveNativeSession
-      ? async (handle) => await archiveNativeSession({ ...handle, provider: inner.provider })
+      ? async (handle, agentId) => {
+          const native = { ...handle, provider: inner.provider };
+          if (agentId === undefined) await archiveNativeSession(native);
+          else await archiveNativeSession(native, agentId);
+        }
       : undefined,
     unarchiveNativeSession: unarchiveNativeSession
-      ? async (handle) => await unarchiveNativeSession({ ...handle, provider: inner.provider })
+      ? async (handle, agentId) => {
+          const native = { ...handle, provider: inner.provider };
+          if (agentId === undefined) await unarchiveNativeSession(native);
+          else await unarchiveNativeSession(native, agentId);
+        }
       : undefined,
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     installation: inner.installation,

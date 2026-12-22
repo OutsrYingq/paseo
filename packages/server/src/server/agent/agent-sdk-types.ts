@@ -456,6 +456,18 @@ export type AgentTimelineItem =
 
 export type AgentStreamEvent =
   | { type: "thread_started"; sessionId: string; provider: AgentProvider }
+  | {
+      type: "provider_history_replaced";
+      provider: AgentProvider;
+      rows: Array<{ item: AgentTimelineItem; turnId: string }>;
+    }
+  | {
+      /** The request is no longer actionable, but no decision was observed. */
+      type: "provider_permission_withdrawn";
+      provider: AgentProvider;
+      requestId: string;
+      turnId?: string;
+    }
   | { type: "turn_started"; provider: AgentProvider; turnId?: string }
   | {
       type: "turn_completed";
@@ -820,8 +832,12 @@ export type AgentResumePurpose = "interactive" | "history";
 export interface AgentResumeSessionOptions {
   /** Defaults to interactive. History loading may be read-only for archived native sessions. */
   purpose?: AgentResumePurpose;
+  /** Cancels a request-owned resume when the provider supports it. */
+  signal?: AbortSignal;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
+  /** Explicit changes requested by a Worker Host caller, subject to native validation. */
+  workerOverrides?: Pick<Partial<AgentSessionConfig>, "model" | "modeId" | "thinkingOptionId">;
 }
 
 /**
@@ -855,6 +871,8 @@ export interface ProviderUsageEnvironment {
 }
 
 export interface AgentSession {
+  /** Reject an unsupported replacement image before interrupting the current turn. */
+  validateReplacementImage?(): Promise<void> | void;
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;
@@ -953,7 +971,10 @@ export interface AgentSession {
    * (e.g. /goal pause) reach the provider without canceling the running turn.
    */
   tryHandleOutOfBand?(prompt: AgentPromptInput): {
-    run(ctx: { emit: (event: AgentStreamEvent) => void }): Promise<void>;
+    run(ctx: {
+      emit: (event: AgentStreamEvent) => void;
+      persist?: () => Promise<void>;
+    }): Promise<void>;
   } | null;
 }
 
@@ -1064,6 +1085,11 @@ export interface AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
   ): Promise<AgentSession>;
+  /** Read one saved Worker result without registering a session or replaying its timeline. */
+  readWorkerAssistantResult?(
+    handle: AgentPersistenceHandle,
+    scope: { agentId: string; cwd: string; signal?: AbortSignal },
+  ): Promise<string | null>;
   /** Equal keys share availability and catalogue discovery within this configured client.
    * Include the execution environment and effective configuration; omit to use target identity.
    * force must not affect identity. Resolve before every cache lookup. */
@@ -1135,12 +1161,12 @@ export interface AgentClient {
    * Archive a durable native session (best-effort). Runtime release belongs to AgentSession.close().
    * Called when Paseo archives an agent so the provider's own UI reflects the same state.
    */
-  archiveNativeSession?(handle: AgentPersistenceHandle): Promise<void>;
+  archiveNativeSession?(handle: AgentPersistenceHandle, agentId?: string): Promise<void>;
   /**
    * Unarchive a durable native session in the provider.
    * Called before Paseo clears its archived flag so provider resume can succeed.
    */
-  unarchiveNativeSession?(handle: AgentPersistenceHandle): Promise<void>;
+  unarchiveNativeSession?(handle: AgentPersistenceHandle, agentId?: string): Promise<void>;
   /**
    * Release any provider-owned resources held by this client (background
    * processes, sockets, cached subprocesses, etc.). Called when the daemon

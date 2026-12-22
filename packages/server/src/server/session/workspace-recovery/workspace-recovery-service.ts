@@ -84,6 +84,8 @@ export function createWorkspaceRecoveryService(deps: {
   getWorkspace: (workspaceId: string) => Promise<PersistedWorkspaceRecord | null>;
   getProject: (projectId: string) => Promise<PersistedProjectRecord | null>;
   isDirectory: (path: string) => Promise<boolean>;
+  workerDirectories?: boolean;
+  validateWorktree?: (workspace: PersistedWorkspaceRecord) => Promise<boolean>;
   unarchiveWorkspace: (workspace: PersistedWorkspaceRecord) => Promise<void>;
   waitForDeferredPublication?: (workspaceId: string) => Promise<boolean>;
   isCheckoutUntrusted?: (checkoutPath: string) => Promise<boolean>;
@@ -124,18 +126,24 @@ export function createWorkspaceRecoveryService(deps: {
       };
     }
 
-    if (await deps.isDirectory(workspace.cwd)) {
+    if (
+      (await deps.isDirectory(workspace.cwd)) &&
+      (workspace.kind !== "worktree" ||
+        !deps.validateWorktree ||
+        (await deps.validateWorktree(workspace)))
+    ) {
       return createRecoveryPlan({ action: "unarchive", workspace });
     }
 
     if (
+      !deps.workerDirectories &&
       workspace.isPaseoOwnedDirectory &&
       (await resolveOwnedManagedWorkspaceRoot(workspace.cwd, deps.paseoHome))
     ) {
       return createRecoveryPlan({ action: "recreate_directory", workspace });
     }
 
-    if (workspace.kind !== "worktree") {
+    if (workspace.kind !== "worktree" || deps.workerDirectories) {
       return {
         kind: "unavailable",
         workspaceId,
@@ -181,6 +189,9 @@ export function createWorkspaceRecoveryService(deps: {
 
     let workspaceToUnarchive = resolved.workspace;
     if (resolved.kind === "recreate_directory") {
+      if (deps.workerDirectories) {
+        throw new Error("Managed workspace directory recovery is not supported on Worker hosts");
+      }
       // Before the record is unarchived: the reconciler archives an active managed workspace whose
       // directory is missing. Unarchiving then reads the empty directory, so a workspace that
       // had become a git checkout returns as a plain directory.

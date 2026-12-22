@@ -275,6 +275,11 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return this.cache.get(id) ?? null;
   }
 
+  /** Read the current in-process record after the caller has loaded the registry. */
+  getCached(id: string): TRecord | null {
+    return this.cache.get(id) ?? null;
+  }
+
   peekSync(id: string): TRecord | null | undefined {
     return this.loaded ? (this.cache.get(id) ?? null) : undefined;
   }
