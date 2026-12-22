@@ -744,6 +744,13 @@ function createSessionForWorkspaceTests(
             updatedAt: input.timestamp,
           }),
         upsert: async () => {},
+        async update(id, mutate) {
+          const current = await this.get(id);
+          if (!current) return null;
+          const updated = mutate(current);
+          await this.upsert(updated);
+          return updated;
+        },
         archive: async () => {},
         remove: async () => {},
       },
@@ -4454,6 +4461,13 @@ test("workspace update stream keeps persisted workspace visible after agents sto
         list: async () => [],
         get: async () => null,
         upsert: async () => {},
+        async update(id, mutate) {
+          const current = await this.get(id);
+          if (!current) return null;
+          const updated = mutate(current);
+          await this.upsert(updated);
+          return updated;
+        },
         archive: async () => {},
         remove: async () => {},
       },
@@ -4487,6 +4501,13 @@ test("workspace update stream keeps persisted workspace visible after agents sto
               })
             : null,
         upsert: async () => {},
+        async update(id, mutate) {
+          const current = await this.get(id);
+          if (!current) return null;
+          const updated = mutate(current);
+          await this.upsert(updated);
+          return updated;
+        },
         archive: async () => {},
         remove: async () => {},
       },

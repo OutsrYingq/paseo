@@ -24,6 +24,7 @@ interface MakeOptions {
   supportsCompactProviderSnapshots?: boolean;
   snapshot?: Partial<ProviderSnapshotManager>;
   host?: Partial<ProviderCatalogSessionHost>;
+  resolveWorkerCwd?: (cwd: string) => Promise<string>;
 }
 
 // A codex entry whose two modes exercise both downgrade branches (unknown icon →
@@ -71,6 +72,7 @@ function makeSubsystem(options: MakeOptions = {}) {
   const subsystem = new ProviderCatalogSession({
     host,
     providerSnapshotManager,
+    resolveWorkerCwd: options.resolveWorkerCwd,
     logger: pino({ level: "silent" }),
   });
   function pushSnapshotChange(
@@ -358,6 +360,105 @@ describe("ProviderCatalogSession", () => {
     expect(findByType(emitted, "provider.controls.list.response")?.payload.error).toBe(
       "controls probe failed",
     );
+  });
+
+  it("rejects controls for an unregistered Worker directory before opening a provider", async () => {
+    const { subsystem, emitted } = makeSubsystem({
+      resolveWorkerCwd: async () => {
+        throw new Error("Worker catalog requires a registered project or workspace directory");
+      },
+      host: {
+        listDraftControls: async () => {
+          throw new Error("The provider should not have opened");
+        },
+      },
+    });
+
+    await subsystem.handleProviderControlsListRequest({
+      type: "provider.controls.list.request",
+      requestId: "c3",
+      draftConfig: { provider: "codex", cwd: "/workspace/unregistered" },
+    });
+
+    expect(findByType(emitted, "provider.controls.list.response")?.payload).toMatchObject({
+      requestId: "c3",
+      error: "Worker catalog requires a registered project or workspace directory",
+    });
+  });
+
+  it("uses getWorkerSettingsSnapshot when resolveWorkerCwd is configured and cwd is omitted", async () => {
+    const getWorkerSettingsSnapshot = vi.fn(async () => createProviderSnapshot(makeEntries()));
+    const getSnapshot = vi.fn(() => createProviderSnapshot([]));
+    const { subsystem, emitted } = makeSubsystem({
+      resolveWorkerCwd: async (cwd) => `/workspace/resolved/${cwd}`,
+      snapshot: {
+        getWorkerSettingsSnapshot,
+        getSnapshot,
+      },
+    });
+
+    await subsystem.handleGetProvidersSnapshotRequest({
+      type: "get_providers_snapshot_request",
+      requestId: "s-worker-global",
+    });
+
+    expect(getWorkerSettingsSnapshot).toHaveBeenCalledTimes(1);
+    expect(getSnapshot).not.toHaveBeenCalled();
+    expect(findByType(emitted, "get_providers_snapshot_response")?.payload).toMatchObject({
+      requestId: "s-worker-global",
+      entries: [expect.objectContaining({ provider: "codex" })],
+    });
+  });
+
+  it("resolves worker cwd before reading or refreshing provider catalogs", async () => {
+    const resolvedCwds: string[] = [];
+    const getSnapshot = vi.fn((cwd?: string) => createProviderSnapshot(makeEntries(), cwd));
+    const refreshSnapshotForCwd = vi.fn(async () => {});
+    const { subsystem, emitted } = makeSubsystem({
+      resolveWorkerCwd: async (cwd) => {
+        resolvedCwds.push(cwd);
+        return `/workspace/canonical`;
+      },
+      snapshot: {
+        getSnapshot,
+        refreshSnapshotForCwd,
+      },
+    });
+
+    await subsystem.handleListProviderModelsRequest({
+      type: "list_provider_models_request",
+      provider: "codex",
+      cwd: "~/project",
+      requestId: "m-worker",
+    });
+    await subsystem.handleListProviderModesRequest({
+      type: "list_provider_modes_request",
+      provider: "codex",
+      cwd: "~/project",
+      requestId: "mo-worker",
+    });
+    await subsystem.handleGetProvidersSnapshotRequest({
+      type: "get_providers_snapshot_request",
+      cwd: "~/project",
+      requestId: "s-worker-cwd",
+    });
+    await subsystem.handleRefreshProvidersSnapshotRequest({
+      type: "refresh_providers_snapshot_request",
+      cwd: "~/project",
+      providers: ["codex"],
+      requestId: "r-worker-cwd",
+    });
+
+    expect(resolvedCwds).toEqual(["~/project", "~/project", "~/project", "~/project"]);
+    expect(getSnapshot).toHaveBeenCalledWith("/workspace/canonical");
+    expect(refreshSnapshotForCwd).toHaveBeenCalledWith({
+      cwd: "/workspace/canonical",
+      providers: ["codex"],
+    });
+    expect(findByType(emitted, "refresh_providers_snapshot_response")?.payload).toMatchObject({
+      requestId: "r-worker-cwd",
+      acknowledged: true,
+    });
   });
 
   it("answers list_provider_features_request from controls, folding legacy featureValues", async () => {

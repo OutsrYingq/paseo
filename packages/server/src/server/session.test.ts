@@ -28,10 +28,12 @@ import {
   assertPullRequestAutoMergeDisableReady,
   assertPullRequestAutoMergeEnableReady,
 } from "../services/github-service.js";
+import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
 import type { UsageReportEntry, WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
+import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
 import {
   decodeFileTransferFrame,
   encodeFileTransferFrame,
@@ -44,6 +46,9 @@ import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
 } from "./agent/agent-messages/index.js";
+import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
+import { BrowserToolsBroker } from "./browser-tools/broker.js";
+import { LogicalHost } from "./logical-hosts.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import {
   terminalCleanupRecordPath,
@@ -51,10 +56,11 @@ import {
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
+import { AdmissionError, WorkerAuthority, workerAdmission } from "./paseo-admission.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
-import type { StoredAgentRecord } from "./agent/agent-storage.js";
-import type { AgentManagerEvent } from "./agent/agent-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { AgentManager, type AgentManagerEvent } from "./agent/agent-manager.js";
 import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { WorkspaceLabelError, type WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
@@ -318,6 +324,9 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 });
 
 interface SessionForTestOptions {
+  logicalHost?: SessionOptions["logicalHost"];
+  workerHost?: SessionOptions["workerHost"];
+  browserToolsBroker?: SessionOptions["browserToolsBroker"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
   clientId?: string;
@@ -404,6 +413,9 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const messages = options.messages ?? [];
 
   const sessionOptions: SessionOptions = {
+    logicalHost: options.logicalHost,
+    workerHost: options.workerHost,
+    browserToolsBroker: options.browserToolsBroker,
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
@@ -412,15 +424,17 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     ...createTestProjectConfigResources(),
     clientId: options.clientId ?? "test-client",
     onMessage: (message) => messages.push(message),
-    ...(options.targetedMessages
-      ? {
-          onMessageToSource: (source: object, message: SessionOutboundMessage) =>
-            options.targetedMessages?.push({ source, message }),
-        }
-      : {
-          onMessageToSource: (_source: object, message: SessionOutboundMessage) =>
-            messages.push(message),
-        }),
+    ...(options.sendToSource
+      ? { onMessageToSource: options.sendToSource }
+      : options.targetedMessages
+        ? {
+            onMessageToSource: (source: object, message: SessionOutboundMessage) =>
+              options.targetedMessages?.push({ source, message }),
+          }
+        : {
+            onMessageToSource: (_source: object, message: SessionOutboundMessage) =>
+              messages.push(message),
+          }),
     onBinaryMessage: createBinaryMessageHandler(options.binaryMessages),
     clientCapabilities: options.clientCapabilities,
     logger,
@@ -430,27 +444,34 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     projectIconStore: new ProjectIconStore({
       paseoHome: options.paseoHome ?? "/tmp/paseo-home",
     }),
-    agentManager: asAgentManager({
-      listAgents: vi.fn(() => []),
-      listProviderAvailability: vi.fn(async () => []),
-      invalidateProviderAvailability: vi.fn(),
-      listProviderSubagentActivity: vi.fn(() => []),
-      getAgentBackgroundWorkSummary: () => undefined,
-      getAgentWaitingOn: () => 0,
-      getAgentLocalWaitingOn: () => 0,
-      subscribe: vi.fn(() => () => {}),
-      ...options.agentManager,
-    }),
-    agentStorage: asAgentStorage({
-      get: vi.fn().mockResolvedValue(undefined),
-      list: vi.fn().mockResolvedValue([]),
-      ...options.agentStorage,
-    }),
+    agentManager:
+      options.agentManager instanceof AgentManager
+        ? options.agentManager
+        : asAgentManager({
+            listAgents: vi.fn(() => []),
+            listProviderAvailability: vi.fn(async () => []),
+            invalidateProviderAvailability: vi.fn(),
+            listProviderSubagentActivity: vi.fn(() => []),
+            getAgentBackgroundWorkSummary: () => undefined,
+            getAgentWaitingOn: () => 0,
+            getAgentLocalWaitingOn: () => 0,
+            subscribe: vi.fn(() => () => {}),
+            ...options.agentManager,
+          }),
+    agentStorage:
+      options.agentStorage instanceof AgentStorage
+        ? options.agentStorage
+        : asAgentStorage({
+            get: vi.fn().mockResolvedValue(undefined),
+            list: vi.fn().mockResolvedValue([]),
+            ...options.agentStorage,
+          }),
     projectRegistry: {
       list: vi.fn().mockResolvedValue([]),
       get: vi.fn(),
       getOrCreateActiveByRoot: vi.fn(),
       upsert: vi.fn(),
+      update: vi.fn(),
       archive: vi.fn(),
       remove: vi.fn(),
       initialize: vi.fn(),
@@ -8778,6 +8799,754 @@ describe("session agent_update and agent_stream ordering", () => {
       });
     } finally {
       await session.cleanup();
+    }
+  });
+});
+
+describe("Worker host refresh, browser hosting, and AP custom conversation controls", () => {
+  test("rejects active-agent refresh requests on non-Worker hosts with unavailable", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ messages });
+    try {
+      await session.handleMessage({
+        type: "refresh_active_agent_request",
+        requestId: "non-worker-active",
+        agentId: "00000000-0000-4000-8000-000000000101",
+      });
+      await session.handleMessage({
+        type: "refresh_scoped_active_agent_request",
+        requestId: "non-worker-scoped",
+        agentId: "00000000-0000-4000-8000-000000000101",
+        expected: { provider: "omp", workspaceId: "wks_1", cwd: "/workspace/a" },
+      });
+
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "non-worker-active",
+          code: "unavailable",
+        }),
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "non-worker-scoped",
+          code: "unavailable",
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("Worker refresh returns all 4 response codes and dedupes concurrent reloads across connections", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
+    const logger = pino({ level: "silent" });
+    const closeStarted = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    const agentId = "00000000-0000-4000-8000-000000000234";
+    const coldAgentId = "00000000-0000-4000-8000-000000000235";
+    const workspaceId = "wks_refresh";
+
+    const logicalHost = new LogicalHost(
+      { hostname: "a", scope: "a", serverId: "srv_a" },
+      root,
+      logger,
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://a.test/v1/process",
+          podUid: "pod-a",
+          tlsServerName: "a.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const cwd = "/workspace/a";
+    let closes = 0;
+    const nativeFile = "/home/worker/.omp/agent/sessions/a.jsonl";
+    const beforeResumeSession = vi.fn(async (handle: { nativeHandle?: string }) => {
+      expect(closes).toBe(1);
+      expect(handle.nativeHandle).toBe(nativeFile);
+    });
+    const client = createTestAgentClient("omp", {
+      beforeResumeSession,
+      closeSession: async () => {
+        if (++closes === 1) {
+          closeStarted.resolve();
+          await releaseClose.promise;
+        }
+      },
+    });
+    const create = client.createSession.bind(client);
+    client.createSession = async (...args) => {
+      const s = await create(...args);
+      const describePersistence = s.describePersistence.bind(s);
+      s.describePersistence = () => {
+        const handle = describePersistence();
+        return handle && { ...handle, nativeHandle: nativeFile };
+      };
+      s.canStopRuntime = async () => true;
+      return s;
+    };
+    const resume = client.resumeSession.bind(client);
+    client.resumeSession = async (handle, ...args) => {
+      const s = await resume(handle, ...args);
+      const describePersistence = s.describePersistence.bind(s);
+      s.describePersistence = () => {
+        const resumed = describePersistence();
+        return resumed && { ...resumed, nativeHandle: handle.nativeHandle };
+      };
+      return s;
+    };
+    const agentManager = new AgentManager({
+      clients: { omp: client },
+      registry: logicalHost.agents,
+      timeline: logicalHost.timeline,
+      logger,
+      resolveWorkerWorkspaceCwd: async (id) => {
+        if (id !== workspaceId) throw new Error(`Unknown workspace: ${id}`);
+        return cwd;
+      },
+    });
+    const runtime = logicalHost.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const first = createSessionForTest({
+      logicalHost,
+      agentManager,
+      agentStorage: logicalHost.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const second = createSessionForTest({
+      logicalHost,
+      agentManager,
+      agentStorage: logicalHost.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+    const call = (session: Session, msg: SessionInboundMessage) =>
+      workerAdmission.run(authority, () => session.handleMessage(msg));
+
+    try {
+      const timestamp = new Date().toISOString();
+      await logicalHost.workspaces.upsert(
+        createPersistedWorkspaceRecord({
+          workspaceId,
+          projectId: "prj_a",
+          cwd,
+          kind: "directory",
+          displayName: "a",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
+
+      // 1. Unknown agent -> agent_refresh_rejected
+      await call(first, {
+        type: "refresh_active_agent_request",
+        requestId: "unknown",
+        agentId,
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "unknown",
+          code: "agent_refresh_rejected",
+        }),
+      });
+
+      // 2. Stored-only (not loaded) agent -> agent_refresh_next_start (without activity_log)
+      await logicalHost.agents.upsert({
+        id: coldAgentId,
+        provider: "omp",
+        cwd,
+        workspaceId,
+        title: "cold",
+        config: {},
+        persistence: { provider: "omp", sessionId: "cold-sess", nativeHandle: nativeFile },
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      const activityCountBefore = messages.filter((m) => m.type === "activity_log").length;
+      await call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "cold-next-start",
+        agentId: coldAgentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "cold-next-start",
+          code: "agent_refresh_next_start",
+        }),
+      });
+      expect(messages.filter((m) => m.type === "activity_log").length).toBe(activityCountBefore);
+
+      // 3. Scope mismatch -> agent_refresh_scope_changed
+      const original = await agentManager.createAgent({ provider: "omp", cwd, title: "a" }, agentId, {
+        workspaceId,
+      });
+      await call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "scope-mismatch",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd: "/workspace/previous" },
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "scope-mismatch",
+          code: "agent_refresh_scope_changed",
+        }),
+      });
+      expect(agentManager.getAgent(agentId)?.session).toBe(original.session);
+
+      // 4. Eligible idle agent -> concurrent scoped refreshes share one reload & return agent_refreshed
+      const refreshing = call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "first",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      await Promise.race([
+        closeStarted.promise,
+        refreshing.then(() => {
+          throw new Error(`Refresh returned before close: ${JSON.stringify(messages)}`);
+        }),
+      ]);
+      const joining = call(second, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "second",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      releaseClose.resolve();
+      await Promise.all([refreshing, joining]);
+
+      expect(beforeResumeSession).toHaveBeenCalledTimes(1);
+      expect(agentManager.getAgent(agentId)?.session).not.toBe(original.session);
+      expect(messages).toEqual(
+        expect.arrayContaining(
+          ["first", "second"].map((requestId) => ({
+            type: "status",
+            payload: expect.objectContaining({
+              requestId,
+              agentId,
+              status: "agent_refreshed",
+              timelineSize: expect.any(Number),
+            }),
+          })),
+        ),
+      );
+    } finally {
+      releaseClose.resolve();
+      await Promise.all([first.cleanup(), second.cleanup()]);
+      if (agentManager.getAgent(agentId)) await agentManager.closeAgent(agentId);
+      await agentManager.flush();
+      await logicalHost.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an admitted stock Desktop can register browser hosting on a Worker", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
+    const logicalHost = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const broker = new BrowserToolsBroker({});
+    const ordinaryMessages: SessionOutboundMessage[] = [];
+    const workerMessages: SessionOutboundMessage[] = [];
+    const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+    const worker = createSessionForTest({ logicalHost, messages: workerMessages });
+    try {
+      const ordinarySocket = {};
+      const workerSocket = {};
+      const registration = {
+        hostKind: "desktop app" as const,
+        label: "Test Desktop",
+        instanceId: "11111111-1111-4111-8111-111111111111",
+        supportedCommands: [...BROWSER_AUTOMATION_COMMAND_NAMES],
+      };
+      const capabilities = {
+        [CLIENT_CAPS.ownedSubscriptions]: true,
+        [CLIENT_CAPS.browserHost]: registration,
+      };
+      ordinary.updateClientCapabilities(capabilities, ordinarySocket, "0.22.2");
+      worker.updateClientCapabilities(capabilities, workerSocket, "0.22.2");
+      const request = SessionInboundMessageSchema.parse({
+        type: "browser.host.register.request",
+        requestId: "stock-registration",
+        ...registration,
+      });
+
+      await ordinary.handleMessage(request, ordinarySocket);
+      expect(ordinaryMessages).toContainEqual({
+        type: "browser.host.register.response",
+        payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+      });
+      expect(broker.getRegisteredClientCount()).toBe(1);
+
+      const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+      await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
+      expect(workerMessages).toContainEqual({
+        type: "browser.host.register.response",
+        payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+      });
+    } finally {
+      await Promise.all([ordinary.cleanup(), worker.cleanup()]);
+      await logicalHost.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("AP controls bind strictly to delivered R1/R2 Run, reject queue/interrupt/commands/cold Stop/mutations, and sync empty queue", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-ap-session-"));
+    let activeRunId: string | undefined = "r1";
+    let snapshotAttempts = 0;
+    let cursor = 0;
+    let observedRunId: string | undefined = activeRunId;
+    const writes: string[] = [];
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+        conversationsAvailable: true,
+        conversations: async (suffix, _signal, payload) => {
+          if (payload) {
+            writes.push(suffix);
+            if (suffix === "/c/command-turns" && !activeRunId && "input" in payload) {
+              return payload.input === "/tool:double 2"
+                ? { status: 202, output: { conversationId: "c", runId: "r4" } }
+                : { status: 400, output: { code: "run_command_not_selected" } };
+            }
+            if (suffix === "/c/runs" && !activeRunId) {
+              return { status: 202, output: { conversationId: "c", runId: "r3" } };
+            }
+            return { status: 409, output: {} };
+          }
+          if (suffix.startsWith("/definitions?definitionId=")) {
+            return {
+              status: 200,
+              output: {
+                definitions: [
+                  {
+                    definitionId: "profile",
+                    model: "test",
+                    commands: [
+                      { name: "compact", kind: "command" },
+                      { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+                      { name: "tool:double", kind: "command", argumentHint: "<instructions>" },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (suffix === "/c?delta=1") {
+            if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
+            return {
+              status: 200,
+              output: {
+                conversationId: "c",
+                definitionId: "profile",
+                activeRunId,
+                runs: [],
+                cursor,
+                snapshotCursor: cursor,
+                events: [],
+              },
+            };
+          }
+          const events =
+            observedRunId && !activeRunId
+              ? [
+                  {
+                    seq: ++cursor,
+                    runId: observedRunId,
+                    type: "run",
+                    id: observedRunId,
+                    status: "failed",
+                  },
+                ]
+              : [];
+          observedRunId = activeRunId;
+          return { status: 200, output: { cursor, events } };
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      providerSnapshotManager: runtime.providerSnapshotManager,
+      workspaceRegistry: host.workspaces as unknown as SessionForTestOptions["workspaceRegistry"],
+      sendToSource: (source, message) => {
+        messages.push(message);
+        session.recordDeliveredAgentState(source, message);
+      },
+    });
+    const source = {};
+    const other = {};
+    for (const socket of [source, other]) {
+      session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.22.2");
+    }
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    const request = (message: SessionInboundMessage, socket = source) =>
+      workerAdmission.run(authority, () => session.handleMessage(message, socket));
+
+    try {
+      const { id: agentId } = await runtime.conversationDirectory!.register({
+        conversationId: "c",
+        definitionId: "profile",
+      });
+
+      // Empty synced queue on agent.queue.sync.request (no spurious error in Desktop v0.22.2)
+      await request({
+        type: "agent.queue.sync.request",
+        requestId: "ap-queue-sync",
+        args: { agentId },
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.sync.response",
+        payload: {
+          requestId: "ap-queue-sync",
+          error: null,
+          snapshot: { items: [], meta: { held: false } },
+        },
+      });
+
+      // Explicit rejections for withdraw, promote, provider switch, and rewind
+      await request({
+        type: "agent.queue.withdraw.request",
+        requestId: "ap-withdraw",
+        agentId,
+        messageId: "m1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.withdraw.response",
+        payload: {
+          requestId: "ap-withdraw",
+          withdrawn: false,
+          error: expect.stringContaining("AP conversations"),
+        },
+      });
+
+      await request({
+        type: "agent.queue.promote.request",
+        requestId: "ap-promote",
+        agentId,
+        messageId: "m1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.promote.response",
+        payload: {
+          requestId: "ap-promote",
+          promoted: false,
+          error: expect.stringContaining("AP conversations"),
+        },
+      });
+
+      await request({
+        type: "agent.provider.switch.request",
+        requestId: "ap-switch-worker",
+        agentId,
+        provider: "codex",
+        text: "switch",
+        messageId: "sw1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "ap-switch-worker", code: "unavailable" },
+      });
+
+      await request({
+        type: "agent.rewind.request",
+        requestId: "ap-rewind-worker",
+        agentId,
+        messageId: "rw1",
+        mode: "chat_only",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "ap-rewind-worker", code: "unavailable" },
+      });
+
+      // Fetch timeline on source so source observes R1 running; other socket has NO delivered evidence
+      await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-1" });
+      // Retry on first temporarily_unavailable happened inside fetch/load if needed; ensure snapshot observed r1
+      if (
+        (messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error
+      ) {
+        await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-2" });
+      }
+      expect(messages.at(-1)).toMatchObject({
+        type: "fetch_agent_timeline_response",
+        payload: { error: null, agent: { activeTurn: { turnId: "r1" } } },
+      });
+
+      const send = (
+        id: string,
+        behavior: "steer" | "interrupt" | "queue",
+        socket = source,
+        text = "Discuss /mcp:source:lookup as ordinary text",
+      ) =>
+        request(
+          {
+            type: "send_agent_message_request",
+            agentId,
+            requestId: id,
+            messageId: id,
+            text,
+            activeTurnBehavior: behavior,
+          },
+          socket,
+        );
+
+      // Cold send & cold Stop on socket without delivered state MUST conflict and never hit AP
+      await send("cold-send", "steer", other);
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining("conflicts") },
+      });
+      await request({ type: "cancel_agent_request", agentId, requestId: "cold-stop" }, other);
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { requestId: "cold-stop", error: expect.stringContaining("conflicts") },
+      });
+
+      // Active R1 rejects queue, interrupt, and all commands
+      for (const behavior of ["queue", "interrupt"] as const) {
+        await send(behavior, behavior);
+        expect(messages.at(-1)).toMatchObject({
+          payload: { accepted: false, error: expect.stringContaining(behavior) },
+        });
+      }
+      for (const [text, expected] of [
+        ["/skill:daily today", "idle conversation"],
+        ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
+        ["/tool:double 2", "idle conversation"],
+        ["/mcp", "Invalid AP command"],
+      ] as const) {
+        await send(`cmd:${text}`, "steer", source, text);
+        expect(messages.at(-1)).toMatchObject({
+          payload: { accepted: false, error: expect.stringContaining(expected) },
+        });
+      }
+      expect(writes).toEqual([]);
+
+      // R1 -> R2 race: source observed R1, backend advances to R2; Stop and steer stay bound to R1
+      activeRunId = "r2";
+      await request({ type: "cancel_agent_request", agentId, requestId: "stop-r1" });
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { requestId: "stop-r1", error: expect.stringContaining("conflicts") },
+      });
+      activeRunId = undefined;
+      await send("steer-r1", "steer");
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining("conflicts") },
+      });
+      expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+
+      // Fetch timeline -> source now observes idle (failed)
+      await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-idle" });
+      expect(messages.at(-1)).toMatchObject({
+        payload: { agent: { status: "error", activeTurn: null } },
+      });
+
+      // Even if R2 starts on backend, idle-stop conflicts locally without writing to AP
+      activeRunId = "r2";
+      await request({ type: "cancel_agent_request", agentId, requestId: "idle-stop" });
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { error: expect.stringContaining("conflicts") },
+      });
+      expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+
+      // Replay with original stop-r1 / steer-r1 stays bound to R1 and NEVER touches R2
+      await request({ type: "cancel_agent_request", agentId, requestId: "stop-r1" });
+      expect(writes.at(-1)).toBe("/c/runs/r1/cancel");
+      await send("steer-r1", "steer");
+      expect(writes.at(-1)).toBe("/c/runs/r1/steer");
+
+      // Idle send starts a new run; idle command uses /command-turns
+      activeRunId = undefined;
+      await send("idle-turn", "steer");
+      expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+      expect(writes.at(-1)).toBe("/c/runs");
+      await send("idle-cmd", "steer", source, "/tool:double 2");
+      expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+      expect(writes.at(-1)).toBe("/c/command-turns");
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("handler-level fail-closed rejection of provider switch and rewind for ap-custom agents", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000777";
+    const apRecord: StoredAgentRecord = {
+      id: agentId,
+      provider: "ap-custom",
+      cwd: "/workspace",
+      workspaceId: "wks_ap",
+      title: "AP Agent",
+      config: {},
+      persistence: { provider: "ap-custom", sessionId: "conv-1" },
+      createdAt: "2026-04-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+      lastStatus: "idle",
+      labels: {},
+      metadata: {},
+    };
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: () => null,
+        getRetiredInternalAgent: () => null,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) => (id === agentId ? apRecord : null)),
+      },
+    });
+    try {
+      await session.handleMessage({
+        type: "agent.provider.switch.request",
+        requestId: "sw-ap",
+        agentId,
+        provider: "codex",
+        text: "switch",
+        messageId: "m-sw",
+      });
+      expect(messages).toContainEqual({
+        type: "agent.provider.switch.response",
+        payload: expect.objectContaining({
+          requestId: "sw-ap",
+          accepted: false,
+          error: expect.stringContaining("AP conversations"),
+        }),
+      });
+
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-ap",
+        agentId,
+        messageId: "m-rw",
+        mode: "chat_only",
+      });
+      expect(messages).toContainEqual({
+        type: "agent.rewind.response",
+        payload: expect.objectContaining({
+          requestId: "rw-ap",
+          ok: false,
+          error: expect.stringContaining("AP conversations"),
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("native Worker cancel_agent_request holds recipient queue in SQLite", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-worker-cancel-hold-"));
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const holdSpy = vi.spyOn(runtime.agentMessages, "holdRecipient");
+    const agentId = "00000000-0000-4000-8000-000000000888";
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    try {
+      const now = new Date().toISOString();
+      await host.agents.upsert({
+        id: agentId,
+        provider: "omp",
+        cwd: "/workspace/demo",
+        workspaceId: "wks_demo",
+        title: "native",
+        config: {},
+        persistence: { provider: "omp", sessionId: "sess-1" },
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      await workerAdmission.run(authority, () =>
+        session.handleMessage({
+          type: "cancel_agent_request",
+          agentId,
+          requestId: "worker-cold-stop",
+        }),
+      );
+      expect(holdSpy).toHaveBeenCalledWith(agentId);
+      expect(messages).toContainEqual({
+        type: "cancel_agent_response",
+        payload: expect.objectContaining({
+          requestId: "worker-cold-stop",
+          agentId,
+          error: null,
+        }),
+      });
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
