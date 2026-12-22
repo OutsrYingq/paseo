@@ -5013,3 +5013,118 @@ test("fail_unknown recovery rejects text-only fallback, drops already-completed 
   expect(await store.listAll()).toEqual([]);
   await deliveryFinal.close();
 });
+
+test("partial promote with separateImagePrompts splits [M1(doc), M2(text), M3(text)] without sweeping trailing held M3, and holdRecipient reports false when both store and fallback fail", async () => {
+  const clock = createClock();
+  const store = createMemoryAgentMessageQueueStore();
+  let running = true;
+  const batches: string[][] = [];
+  const delivery = createAgentMessageDelivery({
+    store,
+    schedule: clock.schedule,
+    separateImagePrompts: true,
+    isRunning: () => running,
+    canSteer: () => false,
+    dispatch: async (request) => {
+      batches.push([...request.messageIds]);
+      running = true;
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+
+  await delivery.enqueue({
+    recipientId: "agent-mix",
+    messageId: "m1-doc",
+    text: "inspect attachment",
+    attachments: [workerDocumentBlock("File: x.ts\nexport const n = 1;") as never],
+    activeTurnBehavior: "queue",
+  });
+  await delivery.enqueue({
+    recipientId: "agent-mix",
+    messageId: "m2-text",
+    text: "explain it",
+    activeTurnBehavior: "queue",
+  });
+  await delivery.enqueue({
+    recipientId: "agent-mix",
+    messageId: "m3-held",
+    text: "do another action",
+    activeTurnBehavior: "queue",
+  });
+
+  running = false;
+  expect(await delivery.holdRecipient("agent-mix")).toBe(true);
+
+  const promoted = await delivery.promote("agent-mix", "m2-text", "steer");
+  expect(promoted.status).toBe("promoted");
+  if (promoted.status === "promoted") {
+    expect(await promoted.dispatched).toEqual(["m1-doc"]);
+  }
+  // Round 1 dispatched M1 alone; M2 is active waiting while M3 remains held.
+  expect(batches).toEqual([["m1-doc"]]);
+
+  // Turn 1 ends -> M2 dispatches ALONE; M3 MUST NOT be swept into M2's batch!
+  running = false;
+  delivery.notifyTurnEnded("agent-mix");
+  await vi.waitFor(() => expect(batches).toEqual([["m1-doc"], ["m2-text"]]));
+
+  // Turn 2 ends -> M3 stays held in memory & store and does NOT auto-dispatch.
+  running = false;
+  delivery.notifyTurnEnded("agent-mix");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(batches).toEqual([["m1-doc"], ["m2-text"]]);
+  expect(delivery.hasPending("agent-mix")).toBe(false);
+  expect(await delivery.list("agent-mix")).toMatchObject({
+    held: true,
+    items: [{ id: "m3-held", held: true }],
+  });
+  await delivery.close();
+
+  // Restart on the same store -> M3 remains held and never auto-dispatches.
+  const restarted = createAgentMessageDelivery({
+    store,
+    schedule: clock.schedule,
+    separateImagePrompts: true,
+    isRunning: () => false,
+    dispatch: async (request) => {
+      batches.push([...request.messageIds]);
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+  await restarted.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(batches).toEqual([["m1-doc"], ["m2-text"]]);
+  expect(await restarted.list("agent-mix")).toMatchObject({
+    held: true,
+    items: [{ id: "m3-held", held: true }],
+  });
+  await restarted.close();
+
+  // Double persistence failure (markHeld + onHoldPersistFailed both fail) -> holdRecipient returns false.
+  const failingStore = {
+    ...createMemoryAgentMessageQueueStore(),
+    markHeld: async () => {
+      throw new Error("EIO: disk full");
+    },
+  };
+  const doubleFail = createAgentMessageDelivery({
+    store: failingStore,
+    schedule: clock.schedule,
+    isRunning: () => true,
+    onHoldPersistFailed: async () => {
+      throw new Error("EROFS: read-only filesystem");
+    },
+    dispatch: async () => "turn_started",
+    onError: () => {},
+  });
+  await doubleFail.enqueue({
+    recipientId: "agent-ro",
+    messageId: "m-ro",
+    text: "cannot persist hold",
+    activeTurnBehavior: "queue",
+  });
+  expect(await doubleFail.holdRecipient("agent-ro")).toBe(false);
+  await doubleFail.close();
+});

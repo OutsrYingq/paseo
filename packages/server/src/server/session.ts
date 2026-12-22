@@ -6883,10 +6883,16 @@ export class Session {
         if (this.workerHost) {
           const delivery =
             this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
+          let holdPersisted = true;
           if ("holdRecipient" in delivery && typeof delivery.holdRecipient === "function") {
-            delivery.holdRecipient(agentId);
+            holdPersisted = await delivery.holdRecipient(agentId);
           }
           await this.agentQueue.flush({ agentId });
+          if (!holdPersisted) {
+            throw new Error(
+              "Agent run stopped, but pausing queued messages could not be durably persisted; queued messages remain paused in memory until storage recovers",
+            );
+          }
         }
       }
       if (requestId) {

@@ -411,13 +411,29 @@ export interface AgentMessageDelivery {
 
 /** Worker-aware extensions over `AgentMessageDelivery` for explicit held-queue control. */
 export interface WorkerAgentMessageDelivery extends AgentMessageDelivery {
-  /** Place the recipient's queue into held phase and persist `held = true`. */
-  holdRecipient(recipientId: string): void;
+  /**
+   * Place the recipient's queue into held phase and persist `held = true`.
+   * Resolves to `true` once SQLite (or a durable hold-guard fallback) confirms persistence,
+   * or `false` if neither persisted and the hold only exists in memory.
+   */
+  holdRecipient(recipientId: string): Promise<boolean>;
   /** Explicitly reopen a held queue after binding checks succeed. */
   releaseHeld(recipientId: string): Promise<void>;
 }
 
 const isQueued = (message: Admitted): boolean => message.state === "queued";
+
+/**
+ * Queued prefix eligible for automatic delivery: everything up to and including the last
+ * non-held message. Preserves FIFO delivery of earlier held items reopened by a newer
+ * enqueued message (`queue → stop → queue`), while never sweeping trailing held items left
+ * behind by a partial prefix `promote()` after `separateImagePrompts` splits the prefix.
+ */
+function deliverablePrefix(ahead: readonly Admitted[]): Admitted[] {
+  const lastActive = ahead.findLastIndex((message) => isQueued(message) && !message.held);
+  if (lastActive < 0) return [];
+  return ahead.slice(0, lastActive + 1).filter(isQueued);
+}
 const isWithdrawn = (message: Admitted): boolean => message.state === "withdrawn";
 const isUrgent = (message: Admitted): boolean => isQueued(message) && message.urgency !== null;
 const isHumanQueued = (message: Admitted): boolean =>
@@ -688,6 +704,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
   const releasing = new Map<string, Promise<void>>();
   /** Store writes that no caller awaits. Shutdown waits for them. */
   const writes = new Set<Promise<void>>();
+  /** In-flight Stop `hold()` durability promises keyed by recipient. */
+  const holdWrites = new Map<string, Promise<boolean>>();
   /** Recipients whose Stop `markHeld` write failed and must be retried before shutdown. */
   const unpersistedHolds = new Set<string>();
   const changeListeners = new Set<(recipientId: string) => void>();
@@ -1384,19 +1402,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
     const running = (): boolean => waiting() && isRunning(recipientId);
+    const eligible = deliverablePrefix(ahead);
     if (running())
-      await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running, onDispatched);
+      await offerOutOfBand(recipientId, beforeSwitch(eligible), stopped, running, onDispatched);
     // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(
-        recipientId,
-        modeGroups(ahead.filter(isQueued), dependencies.separateImagePrompts)[0] ?? [],
-        stopped,
-        {
+    if (waiting() && !isRunning(recipientId)) {
+      const nextGroup = modeGroups(eligible, dependencies.separateImagePrompts)[0] ?? [];
+      if (nextGroup.length) {
+        await deliver(recipientId, nextGroup, stopped, {
           idleOnly: true,
           onDispatched,
-        },
-      );
+        });
+      }
+    }
   }
 
   /**
@@ -1616,7 +1634,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
    * The stopped recipient stays stopped. Its queue, steers and interrupts included, waits until
    * a later prompt reopens it or a queued item is promoted.
    */
-  function hold(recipientId: string, inbox: Inbox): void {
+  function hold(recipientId: string, inbox: Inbox): Promise<boolean> {
     inbox.cancelTimer();
     clearCap(inbox);
     inbox.phase = "held";
@@ -1632,7 +1650,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     }
     const ids = idsOf(inbox.messages);
     const heldRecords = inbox.messages.map(toRecoveryRecord);
-    const markHeldWrite = store.markHeld(recipientId).then(
+    const durability: Promise<boolean> = store.markHeld(recipientId).then(
       () => {
         unpersistedHolds.delete(recipientId);
         changed(recipientId);
@@ -1644,6 +1662,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
             report(error, recipientId, ids),
           );
         }
+        return true;
       },
       async (error: unknown) => {
         unpersistedHolds.add(recipientId);
@@ -1653,15 +1672,23 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         if (dependencies.onHoldPersistFailed) {
           try {
             await dependencies.onHoldPersistFailed(recipientId, heldRecords, error);
+            return true;
           } catch (fallbackError) {
             report(fallbackError, recipientId, ids);
           }
         }
+        return false;
       },
     );
-    writes.add(markHeldWrite);
-    void markHeldWrite.finally(() => writes.delete(markHeldWrite));
+    holdWrites.set(recipientId, durability);
+    const trackedWrite = durability.then(() => undefined);
+    writes.add(trackedWrite);
+    void trackedWrite.finally(() => {
+      writes.delete(trackedWrite);
+      if (holdWrites.get(recipientId) === durability) holdWrites.delete(recipientId);
+    });
     notifyIfFollowUpCleared(recipientId);
+    return durability;
   }
 
   /** A prompt admitted after a Stop unpauses any held queue so it drains after this turn. */
@@ -2324,7 +2351,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     },
     holdRecipient(recipientId) {
       const inbox = inboxes.get(recipientId);
-      if (inbox) hold(recipientId, inbox);
+      if (!inbox || !inbox.messages.length) return Promise.resolve(true);
+      const pending = holdWrites.get(recipientId);
+      if (pending && inbox.phase === "held" && inbox.messages.every((message) => message.held)) {
+        return pending;
+      }
+      return hold(recipientId, inbox);
     },
     releaseHeld(recipientId) {
       return reopenHeld(recipientId, () => false);

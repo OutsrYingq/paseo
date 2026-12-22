@@ -1533,9 +1533,9 @@ test("Stop markHeld persistence failure keeps Host alive, avoids shutdown deadlo
       ),
     );
 
-    // Fault-inject markHeld persistence failure -> Stop MUST NOT release Host idle lease!
+    // Fault-inject markHeld persistence failure -> fallback guard confirms durability, yet Host idle lease stays held!
     vi.spyOn(host.agentMessageQueueStore, "markHeld").mockRejectedValue(new Error("SQLITE_BUSY"));
-    runtime.agentMessages.holdRecipient(agentId);
+    expect(await runtime.agentMessages.holdRecipient(agentId)).toBe(true);
     releaseSession();
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(idleCount).toBe(0);
@@ -1700,12 +1700,18 @@ test("partial promote of held queue [M1, M2, M3] dispatches [M1, M2], keeps M3 h
       signal: host.signal,
       assertAllowed: () => {},
     };
-    for (const [id, text] of [
-      ["m1", "first held"],
-      ["m2", "second held"],
-      ["m3", "third stays held"],
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+    for (const [id, text, images] of [
+      ["m1", "first held image", [{ data: tinyPngBase64, mimeType: "image/png" }]],
+      ["m2", "second held text", undefined],
+      ["m3", "third stays held", undefined],
     ] as const) {
-      const prompt = await resolveAgentPrompt({ paseoHome: host.home, text });
+      const prompt = await resolveAgentPrompt({
+        paseoHome: host.home,
+        text,
+        ...(images ? { images: [...images] } : {}),
+      });
       await host.admitSend(agentId, () =>
         workerAdmission.run(authority, () =>
           sendWorkerMessage({
@@ -1717,6 +1723,7 @@ test("partial promote of held queue [M1, M2, M3] dispatches [M1, M2], keeps M3 h
               agentId,
               messageId: id,
               text,
+              ...(images ? { images: [...images] } : {}),
               activeTurnBehavior: "queue",
             },
             prompt,
@@ -1732,32 +1739,36 @@ test("partial promote of held queue [M1, M2, M3] dispatches [M1, M2], keeps M3 h
 
     // Stop cancels the running turn and holds all 3 messages.
     inFlight = false;
-    runtime.agentMessages.holdRecipient(agentId);
-    await vi.waitFor(async () => {
-      const state = await runtime.agentMessages.list(agentId);
-      expect(state.held).toBe(true);
-      expect(state.items.map((item) => ({ id: item.id, held: item.held }))).toEqual([
-        { id: "m1", held: true },
-        { id: "m2", held: true },
-        { id: "m3", held: true },
-      ]);
-    });
+    expect(await runtime.agentMessages.holdRecipient(agentId)).toBe(true);
+    const stateAfterStop = await runtime.agentMessages.list(agentId);
+    expect(stateAfterStop.held).toBe(true);
+    expect(stateAfterStop.items.map((item) => ({ id: item.id, held: item.held }))).toEqual([
+      { id: "m1", held: true },
+      { id: "m2", held: true },
+      { id: "m3", held: true },
+    ]);
 
-    // Promote M2 -> releases prefix [M1, M2], leaves M3 held without active lease!
+    // Promote M2 -> separateImagePrompts runs M1 (image) alone first, then M2 alone after turn 1,
+    // leaving M3 held in memory & SQLite without active lease!
     const promoted = await runtime.agentMessages.promote(agentId, "m2", "steer");
     expect(promoted.status).toBe("promoted");
     if (promoted.status === "promoted") {
-      expect(await promoted.dispatched).toEqual(["m1", "m2"]);
+      expect(await promoted.dispatched).toEqual(["m1"]);
     }
+    expect(dispatchedPrompts).toHaveLength(1);
+    expect(JSON.stringify(dispatchedPrompts[0])).toContain("first held image");
+    expect(JSON.stringify(dispatchedPrompts[0])).not.toContain("second held text");
 
-    // Turn ends: M3 MUST NOT auto-dispatch, inbox returns to held, hasPending is false, and disconnecting client lets Host idle-retire!
+    // Turn 1 ends -> M2 dispatches ALONE (MUST NOT sweep trailing held M3!).
+    runtime.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(dispatchedPrompts).toHaveLength(2), { timeout: 5_000 });
+    expect(JSON.stringify(dispatchedPrompts[1])).toContain("second held text");
+    expect(JSON.stringify(dispatchedPrompts[1])).not.toContain("third stays held");
+
+    // Turn 2 ends -> M3 stays held, inbox returns to held, hasPending is false, and disconnecting client lets Host idle-retire!
     runtime.agentMessages.notifyTurnEnded(agentId);
     await new Promise((resolve) => setTimeout(resolve, 40));
-
-    expect(dispatchedPrompts).toHaveLength(1);
-    expect(String(dispatchedPrompts[0])).toContain("first held");
-    expect(String(dispatchedPrompts[0])).toContain("second held");
-    expect(String(dispatchedPrompts[0])).not.toContain("third stays held");
+    expect(dispatchedPrompts).toHaveLength(2);
 
     const afterPromote = await runtime.agentMessages.list(agentId);
     expect(afterPromote.held).toBe(true);
