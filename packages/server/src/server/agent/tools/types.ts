@@ -1,10 +1,10 @@
 import type { z } from "zod";
-import type { BuiltInToolGroup, DaemonPermission } from "@getpaseo/protocol/messages";
+import type { DaemonPermission } from "@getpaseo/protocol/messages";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import type { WorkerAuthority } from "../../paseo-admission.js";
+import type { PaseoToolGroup, PaseoToolScope } from "./tool-metadata.js";
 
-export type PaseoToolGroup = BuiltInToolGroup | "voice" | "plugin";
-export type PaseoToolScope = "agent" | "top-level" | "both";
+export type { PaseoToolGroup, PaseoToolScope };
 
 export class PaseoToolInputError extends Error {
   readonly status = 400;

@@ -3,7 +3,9 @@ import {
   type BuiltInToolGroup,
   type DaemonPermission,
 } from "@getpaseo/protocol/messages";
-import type { PaseoToolGroup, PaseoToolScope } from "./types.js";
+
+export type PaseoToolGroup = BuiltInToolGroup | "voice" | "plugin";
+export type PaseoToolScope = "agent" | "top-level" | "both";
 
 export interface PaseoToolMetadata {
   readonly group: PaseoToolGroup;

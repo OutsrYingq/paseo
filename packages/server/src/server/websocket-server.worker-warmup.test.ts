@@ -1,0 +1,595 @@
+import { createServer, type Server as HTTPServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { FrameTransport } from "@getpaseo/protocol/frame-transport";
+import type { DaemonPermission } from "@getpaseo/protocol/messages";
+import { createNodeDeflateRawCodec } from "@getpaseo/protocol/node-frame-codec";
+import pino from "pino";
+import { expect, test, vi } from "vitest";
+import { WebSocket } from "ws";
+
+import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
+
+import { ProjectConfigStore } from "../utils/paseo-config-file.js";
+import type { AgentManager } from "./agent/agent-manager.js";
+import type { AgentStorage } from "./agent/agent-storage.js";
+import type { CheckoutDiffManager } from "./checkout-diff-manager.js";
+import type { DaemonConfigStore } from "./daemon-config-store.js";
+import type { DownloadTokenStore } from "./file-download/token-store.js";
+import { FileObserver } from "./file-explorer/observer.js";
+import { CentralWorkerHosts } from "./logical-hosts.js";
+import {
+  AdmissionError,
+  workerAdmission,
+  type PaseoAdmission,
+  type PaseoWorkerSnapshot,
+} from "./paseo-admission.js";
+import type { ScheduleService } from "./schedule/service.js";
+import { createStub } from "./test-utils/class-mocks.js";
+import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js";
+import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
+import type { WorkspaceAutoName } from "./workspace-auto-name.js";
+import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
+
+function createTestServer(httpServer: HTTPServer, logicalHosts: CentralWorkerHosts) {
+  const logger = pino({ level: "silent" });
+  const workspaceFileObserver = new FileObserver();
+  const projectConfigStore = new ProjectConfigStore({
+    fileObserver: workspaceFileObserver,
+    logger,
+  });
+  const agentManager = {
+    setAgentAttentionCallback() {},
+    setQueuedFollowUpHook() {},
+    subscribe: () => () => {},
+    onStop: () => () => {},
+    getMetricsSnapshot: () => ({
+      total: 0,
+      byLifecycle: {},
+      withActiveForegroundTurn: 0,
+      timelineStats: { totalItems: 0, maxItemsPerAgent: 0 },
+    }),
+  };
+  const daemonConfigStore = {
+    onApply: () => () => {},
+    onChange: () => () => {},
+  };
+  const wsServer = new VoiceAssistantWebSocketServer(
+    httpServer,
+    logger,
+    "srv-central",
+    createStub<AgentManager>(agentManager),
+    createStub<AgentStorage>({ onRecordChange: () => () => {} }),
+    createStub<DownloadTokenStore>({}),
+    join(tmpdir(), "paseo-worker-warmup-ws-test"),
+    createStub<DaemonConfigStore>(daemonConfigStore),
+    null,
+    {
+      allowedOrigins: new Set(["*"]),
+      logicalHosts,
+      workspaceFileObserver,
+      projectConfigStore,
+    },
+    createStub<WorkspaceAutoName>({
+      scheduleForWorktree: () => {},
+      scheduleForDirectory: () => {},
+    }),
+    createWorkspaceRuntimeStore(),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "0.22.2-test",
+    undefined,
+    undefined,
+    undefined,
+    createStub<ScheduleService>({}),
+    createStub<CheckoutDiffManager>({
+      subscribe: () => {},
+      scheduleRefreshForCwd: () => {},
+      getMetrics: () => ({
+        checkoutDiffTargetCount: 0,
+        checkoutDiffSubscriptionCount: 0,
+        checkoutDiffWatcherCount: 0,
+        checkoutDiffFallbackRefreshTargetCount: 0,
+      }),
+      dispose: async () => {},
+    }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    createProviderSnapshotManagerStub().manager,
+  );
+  return {
+    wsServer,
+    dispose() {
+      projectConfigStore.dispose();
+      workspaceFileObserver.dispose();
+    },
+  };
+}
+
+interface ServerInfoPayload {
+  status: "server_info";
+  serverId: string;
+  hostname: string;
+  features?: Record<string, unknown>;
+}
+
+async function connectAndHello(params: {
+  port: number;
+  hostHeader: string;
+  clientId: string;
+  clientType: "browser" | "mobile" | "cli";
+  sessionPermissions?: DaemonPermission[];
+  capabilities?: Record<string, unknown>;
+  password?: string;
+}): Promise<{ ws: WebSocket; serverInfo: ServerInfoPayload }> {
+  const ws = new WebSocket(`ws://127.0.0.1:${params.port}/ws`, {
+    headers: { Host: params.hostHeader },
+  });
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  const serverInfo = new Promise<ServerInfoPayload>((resolve, reject) => {
+    const onMessage = (raw: WebSocket.RawData) => {
+      const frame = JSON.parse(String(raw)) as {
+        type?: string;
+        message?: { type?: string; payload?: ServerInfoPayload };
+      };
+      if (
+        frame.type === "session" &&
+        frame.message?.type === "status" &&
+        frame.message.payload?.status === "server_info"
+      ) {
+        ws.off("message", onMessage);
+        resolve(frame.message.payload);
+      } else if (frame.type === "hello.rejected") {
+        ws.off("message", onMessage);
+        reject(new Error(`Unexpected hello rejection: ${JSON.stringify(frame)}`));
+      }
+    };
+    ws.on("message", onMessage);
+    ws.once("close", (code, reason) =>
+      reject(new Error(`Socket closed before server_info (${code}: ${reason.toString()})`)),
+    );
+  });
+  let authPayload: { auth: { kind: "password"; password: string } } | Record<string, never> = {};
+  if (params.password === undefined) {
+    authPayload = { auth: { kind: "password", password: "worker-password" } };
+  } else if (params.password !== "") {
+    authPayload = { auth: { kind: "password", password: params.password } };
+  }
+  ws.send(
+    JSON.stringify({
+      type: "hello",
+      protocolVersion: 1,
+      clientId: params.clientId,
+      clientType: params.clientType,
+      ...authPayload,
+      ...(params.sessionPermissions ? { sessionPermissions: params.sessionPermissions } : {}),
+      ...(params.capabilities ? { capabilities: params.capabilities } : {}),
+    }),
+  );
+  return { ws, serverInfo: await serverInfo };
+}
+
+function createFakeAdmissionClient(admit: () => Promise<PaseoAdmission>) {
+  let nextState = Promise.withResolvers<PaseoWorkerSnapshot | null | undefined>();
+  return {
+    requestAgentConversations: async () => {
+      throw new Error("unexpected");
+    },
+    admit,
+    bridgeTarget: ({ target }: PaseoAdmission) => ({
+      ...target,
+      workerCaFile: "unused",
+      clientCertFile: "unused",
+      clientKeyFile: "unused",
+    }),
+    async *watchWorkerStates(signal: AbortSignal) {
+      const abort = () => nextState.resolve(undefined);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        while (!signal.aborted) {
+          const state = await nextState.promise;
+          if (state === undefined) return;
+          nextState = Promise.withResolvers<PaseoWorkerSnapshot | null | undefined>();
+          yield state;
+        }
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    },
+    purgedWorkers: async () => ({ version: { epoch: 1, sequence: 1 }, workerIds: [] }),
+  };
+}
+
+test("worker hello warms native catalogs only for interactive clients with clipped daemon.read and binds authority to host.signal", async () => {
+  const root = await createTempDir("paseo-ws-worker-warmup-", { cleanup: "manual" });
+  const workerId = "ctr-00000000000a";
+  const admissionData: PaseoAdmission = {
+    workerId,
+    version: { epoch: 1, sequence: 1 },
+    revision: 1,
+    serverId: "srv_00000000000a",
+    target: { url: "wss://worker.test/v1/process", tlsServerName: "worker.test", podUid: "pod-a" },
+    workerProviders: ["omp", "codex"],
+    permissions: ["daemon.read", "workspace.read"],
+  };
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => admissionData),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+
+    // Pre-retain the Host so we can install a spy on its runtime before clients connect.
+    const admitted = await hosts.admit("a.test", "worker-password", new AbortController().signal);
+    const { host } = admitted;
+    const runtime = host.getWorkerRuntime()!;
+    const calls: Array<{ hasRead: boolean; signal: AbortSignal }> = [];
+    let activeGate = Promise.withResolvers<void>();
+    const warmSpy = vi
+      .spyOn(runtime, "warmUpNativeProviderCatalogs")
+      .mockImplementation(async () => {
+        const authority = workerAdmission.getStore();
+        expect(authority?.host).toBe(host);
+        calls.push({
+          hasRead: authority!.hasPermission("daemon.read"),
+          signal: authority!.signal,
+        });
+        await activeGate.promise;
+      });
+
+    // 1. CLI client (like ops-runtime) with daemon.read must NOT trigger warmup.
+    const cli = await connectAndHello({
+      port,
+      hostHeader: "a.test",
+      clientId: "ops-cli",
+      clientType: "cli",
+    });
+    sockets.push(cli.ws);
+    expect(warmSpy).not.toHaveBeenCalled();
+
+    // 2. Interactive browser client whose sessionPermissions clip out daemon.read must NOT trigger warmup.
+    const clipped = await connectAndHello({
+      port,
+      hostHeader: "a.test",
+      clientId: "clipped-browser",
+      clientType: "browser",
+      sessionPermissions: ["workspace.read"],
+    });
+    sockets.push(clipped.ws);
+    expect(warmSpy).not.toHaveBeenCalled();
+
+    // 3. Interactive browser client with daemon.read triggers warmup; immediate disconnect does NOT abort host.signal.
+    const browser = await connectAndHello({
+      port,
+      hostHeader: "a.test",
+      clientId: "interactive-browser",
+      clientType: "browser",
+      sessionPermissions: ["daemon.read"],
+    });
+    sockets.push(browser.ws);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.hasRead).toBe(true);
+    expect(calls[0]!.signal).toBe(host.signal);
+    browser.ws.close();
+    await new Promise<void>((resolve) => browser.ws.once("close", () => resolve()));
+    expect(calls[0]!.signal.aborted).toBe(false);
+    activeGate.resolve();
+
+    // 4. resumeSession with clipped permissions strips daemon.read -> no warmup.
+    const resumedClipped = await connectAndHello({
+      port,
+      hostHeader: "a.test",
+      clientId: "interactive-browser",
+      clientType: "browser",
+      sessionPermissions: ["workspace.read"],
+    });
+    sockets.push(resumedClipped.ws);
+    expect(calls).toHaveLength(1);
+
+    // 5. resumeSession with daemon.read triggers warmup; Host retirement aborts authority.signal cleanly without unhandled rejection.
+    activeGate = Promise.withResolvers<void>();
+    warmSpy.mockImplementationOnce(async () => {
+      const authority = workerAdmission.getStore()!;
+      calls.push({ hasRead: authority.hasPermission("daemon.read"), signal: authority.signal });
+      await new Promise<void>((_resolve, reject) => {
+        authority.signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        });
+      });
+    });
+    const resumedOk = await connectAndHello({
+      port,
+      hostHeader: "a.test",
+      clientId: "interactive-browser",
+      clientType: "mobile",
+      sessionPermissions: ["daemon.read"],
+    });
+    sockets.push(resumedOk.ws);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.hasRead).toBe(true);
+    host.stopAccepting("retired");
+    expect(calls[1]!.signal.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(unhandled).toEqual([]);
+
+    admitted.release();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    for (const socket of sockets) {
+      socket.terminate();
+    }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});
+
+test("worker server_info enforces exact feature allowlist, negotiates deflate-raw frameCodecs, and supports evolvableHelloRejection", async () => {
+  const root = await createTempDir("paseo-ws-worker-features-", { cleanup: "manual" });
+  let admissionHandler: () => Promise<PaseoAdmission> = async () => ({
+    workerId: "ctr-00000000000b",
+    version: { epoch: 1, sequence: 1 },
+    revision: 1,
+    serverId: "srv_00000000000b",
+    target: { url: "wss://worker.test/v1/process", tlsServerName: "worker.test", podUid: "pod-b" },
+    workerProviders: ["codex", "omp"],
+    terminalUrl: "https://worker.test:4602/v1/terminal",
+    workerSkillsVersion: "1",
+    permissions: ["daemon.read", "workspace.read", "workspace.write"],
+  });
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(() => admissionHandler()),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+
+    // 1. Verify exact Worker feature allowlist & deflate-raw frameCodecs negotiation.
+    const { ws, serverInfo } = await connectAndHello({
+      port,
+      hostHeader: "b.test",
+      clientId: "feature-check",
+      clientType: "browser",
+      capabilities: {
+        [CLIENT_CAPS.binaryChunkingV1]: true,
+        [CLIENT_CAPS.frameCodecs]: ["deflate-raw"],
+      },
+    });
+    sockets.push(ws);
+
+    const features = serverInfo.features ?? {};
+    expect(features).toMatchObject({
+      agentProfiles: true,
+      binaryChunkingV1: true,
+      frameCodecs: ["deflate-raw"],
+      ownedSubscriptions: true,
+      explicitEventSubscriptions: true,
+      stableProjectIdentity: true,
+      workspaceSortTimes: true,
+      directorySync: true,
+      backgroundWorkspaces: true,
+      backgroundAgents: true,
+      providerShownModels: true,
+      daemonToolsConfig: true,
+      creationLifecycle: true,
+      agentRequestReceipts: true,
+      nonAgentMessageQueue: true,
+      agentMessageQueue: true,
+      uploadedImageAttachments: true,
+      agentActiveTurnBehaviors: true,
+      projectAdd: true,
+      projectCreateDirectory: true,
+      projectList: true,
+      projectRemove: true,
+      workspaceMultiplicity: true,
+      workspacePinning: true,
+      workspaceMarkUnread: true,
+      workspaceArchiveUndo: true,
+      workspaceRecovery: true,
+      agentHistorySearch: true,
+      agentTimelinePromptIndex: true,
+      agentConfigApply: true,
+      providerOptionControls: true,
+      providersSnapshot: true,
+      entityMetadata: true,
+      networkTunnel: false,
+      workspaceTerminals: true,
+      terminalCollection: true,
+      "terminal-restore-modes": true,
+      "terminal-input-mode-replay": true,
+      "terminal-size-ownership": true,
+      "terminal-palette-ownership": true,
+      "terminal-grapheme-widths": true,
+      skillManagement: true,
+    });
+
+    // Retired custom-client flags MUST NOT be emitted.
+    for (const retired of ["browserHosting", "workerBrowserHosting", "workerOrchestration"]) {
+      expect(features).not.toHaveProperty(retired);
+    }
+
+    // Unadapted v0.22.2 features MUST NOT be emitted.
+    for (const unadapted of [
+      "providerSwitching",
+      "timelineRewindOperations",
+      "rewind",
+      "projectlessWorkspaces",
+      "workspaceArchiveWarnings",
+      "workspaceArchiveList",
+      "archiveHeads",
+      "archivedAgentsFilter",
+      "unarchiveAgent",
+      "providerSubagentArchive",
+      "mcpServer",
+      "mcpServerOAuth",
+      "daemonPasswordManagement",
+      "connectedClients",
+      "workspaceScriptTunnels",
+      "routedNetworkTunnel",
+      "pluginRequired",
+      "plugins",
+      "pluginManagement",
+      "toolPolicyEvaluation",
+      "discoveryQuery",
+    ]) {
+      expect(features).not.toHaveProperty(unadapted);
+    }
+
+    // Verify compressed frame round-trip over deflate-raw after server_info.
+    const receivedFrames: string[] = [];
+    const clientTransport = new FrameTransport({
+      frameBytes: 1024 * 1024,
+      send: (frame) => {
+        ws.send(frame);
+      },
+      deliver: (frame) => {
+        receivedFrames.push(
+          typeof frame === "string" ? frame : Buffer.from(frame).toString("utf8"),
+        );
+      },
+    });
+    clientTransport.enabled = true;
+    clientTransport.codec = createNodeDeflateRawCodec();
+    ws.on("message", (raw) => {
+      let frame: string | Buffer;
+      if (typeof raw === "string" || Buffer.isBuffer(raw)) {
+        frame = raw;
+      } else {
+        frame = Buffer.from(raw as ArrayBuffer);
+      }
+      clientTransport.receive(frame);
+    });
+    await clientTransport.send(
+      JSON.stringify({
+        type: "session",
+        message: { type: "get_daemon_config_request", requestId: "cfg-1" },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        receivedFrames.some((frame) => {
+          const parsed = JSON.parse(frame) as {
+            message?: { type?: string; payload?: { requestId?: string } };
+          };
+          return (
+            parsed.message?.type === "get_daemon_config_response" &&
+            parsed.message.payload?.requestId === "cfg-1"
+          );
+        }),
+      ).toBe(true),
+    );
+    clientTransport.close();
+
+    // 2. Verify evolvableHelloRejection for missing password and wrong password.
+    const expectHelloRejection = async (helloPayload: Record<string, unknown>) => {
+      const sock = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { Host: "b.test" },
+      });
+      sockets.push(sock);
+      await new Promise<void>((resolve, reject) => {
+        sock.once("open", () => resolve());
+        sock.once("error", reject);
+      });
+      const frames: unknown[] = [];
+      sock.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        sock.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      sock.send(JSON.stringify(helloPayload));
+      return { frames, closed: await closed };
+    };
+
+    const missingPassword = await expectHelloRejection({
+      type: "hello",
+      protocolVersion: 1,
+      clientId: "no-pass",
+      clientType: "browser",
+      capabilities: { [CLIENT_CAPS.evolvableHelloRejection]: true },
+    });
+    expect(missingPassword.frames).toContainEqual({
+      type: "hello.rejected",
+      reason: "password_required",
+      accepts: ["password"],
+    });
+    expect(missingPassword.closed.code).toBe(4401);
+
+    admissionHandler = async () => {
+      throw new AdmissionError("invalid_credentials", "bad password");
+    };
+    const badPassword = await expectHelloRejection({
+      type: "hello",
+      protocolVersion: 1,
+      clientId: "bad-pass",
+      clientType: "browser",
+      auth: { kind: "password", password: "wrong" },
+      capabilities: { [CLIENT_CAPS.evolvableHelloRejection]: true },
+    });
+    expect(badPassword.frames).toContainEqual({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    });
+    expect(badPassword.closed.code).toBe(4401);
+
+    // 3. Verify 1013 close reasons for worker_released, target_changed, incompatible_admission_protocol, unavailable.
+    for (const [code, expectedReason] of [
+      ["worker_released", /Worker is released/],
+      ["target_changed", /Worker connection changed/],
+      ["incompatible_admission_protocol", /admission protocol is incompatible/],
+      ["service_unavailable", /Worker is unavailable/],
+    ] as const) {
+      admissionHandler = async () => {
+        throw new AdmissionError(code, "admission failure");
+      };
+      const result = await expectHelloRejection({
+        type: "hello",
+        protocolVersion: 1,
+        clientId: `err-${code}`,
+        clientType: "browser",
+        auth: { kind: "password", password: "pw" },
+        capabilities: { [CLIENT_CAPS.evolvableHelloRejection]: true },
+      });
+      expect(result.frames).toEqual([]);
+      expect(result.closed.code).toBe(1013);
+      expect(result.closed.reason).toMatch(expectedReason);
+    }
+  } finally {
+    for (const socket of sockets) {
+      socket.terminate();
+    }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});

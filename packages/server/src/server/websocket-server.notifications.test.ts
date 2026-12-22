@@ -222,6 +222,7 @@ function connectClient(
         options.supportsAgentWorkspace ?? true,
       ),
       delivery,
+      recordDeliveredAgentState: vi.fn(),
       wantsSourceNotification: () => true,
     },
     clientId: "client-test",
