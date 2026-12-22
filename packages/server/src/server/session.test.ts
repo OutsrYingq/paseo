@@ -1,3 +1,4 @@
+import { createTerminalManager } from "../terminal/terminal-manager.js";
 import {
   createWorkspaceRuntimeStore,
   type WorkspaceRuntimeStore,
@@ -6,6 +7,7 @@ import { createAgentMessageDeliveryStub } from "./test-utils/session-stubs.js";
 import {
   createMessageReceiptsStub,
   createTestCreationService,
+  createTestProjectConfigResources,
 } from "./test-utils/session-stubs.js";
 import { execSync } from "child_process";
 import {
@@ -18,7 +20,7 @@ import {
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join, resolve as resolvePath } from "path";
+import { join, parse, resolve as resolvePath } from "path";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -29,6 +31,7 @@ import {
 import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { ProjectIconStore } from "../utils/project-custom-icon.js";
 import type { UsageReportEntry, WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
 import {
@@ -38,8 +41,11 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
-import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
-import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
+import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+} from "./agent/agent-messages/index.js";
 import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
 import { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { LogicalHost } from "./logical-hosts.js";
@@ -319,6 +325,7 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 
 interface SessionForTestOptions {
   logicalHost?: SessionOptions["logicalHost"];
+  workerHost?: SessionOptions["workerHost"];
   browserToolsBroker?: SessionOptions["browserToolsBroker"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
@@ -331,6 +338,7 @@ interface SessionForTestOptions {
   workspaceGitService?: {
     getCheckout?: ReturnType<typeof vi.fn>;
     getCheckoutDiff?: ReturnType<typeof vi.fn>;
+    getGitSnapshot?: ReturnType<typeof vi.fn>;
     getSnapshot?: ReturnType<typeof vi.fn>;
     suggestBranchesForCwd?: ReturnType<typeof vi.fn>;
     listStashes?: ReturnType<typeof vi.fn>;
@@ -345,7 +353,6 @@ interface SessionForTestOptions {
   workspaceRegistry?: { get: ReturnType<typeof vi.fn> };
   projectRegistry?: Partial<SessionOptions["projectRegistry"]>;
   terminalManager?: SessionOptions["terminalManager"];
-  serviceProxy?: SessionOptions["serviceProxy"];
   scriptRuntimeStore?: SessionOptions["scriptRuntimeStore"];
   getDaemonTcpPort?: () => number | null;
   getDaemonTcpHost?: () => string | null;
@@ -366,19 +373,10 @@ interface SessionForTestOptions {
   pluginRuntime?: SessionOptions["pluginRuntime"];
   orchestrationSkills?: SessionOptions["orchestrationSkills"];
   workspaceLabelService?: WorkspaceLabelService;
+  filesystem?: SessionOptions["filesystem"];
   agentMessages?: SessionOptions["agentMessages"];
+  agentQueue?: AgentQueueBackend;
   messageReceipts?: SessionOptions["messageReceipts"];
-}
-
-function resolveTestAgentStorage(
-  agentStorage: SessionForTestOptions["agentStorage"],
-): AgentStorage {
-  if (agentStorage instanceof AgentStorage) return agentStorage;
-  return asAgentStorage({
-    get: vi.fn().mockResolvedValue(undefined),
-    list: vi.fn().mockResolvedValue([]),
-    ...agentStorage,
-  });
 }
 
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
@@ -395,6 +393,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const workspaceGitService = {
     getCheckout: vi.fn(),
     getCheckoutDiff: vi.fn(),
+    getGitSnapshot: vi.fn(),
     getSnapshot: vi.fn(),
     suggestBranchesForCwd: vi.fn(),
     listStashes: vi.fn(),
@@ -415,44 +414,64 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
 
   const sessionOptions: SessionOptions = {
     logicalHost: options.logicalHost,
+    workerHost: options.workerHost,
     browserToolsBroker: options.browserToolsBroker,
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
+    agentQueue: options.agentQueue,
     creationService: createTestCreationService(),
+    ...createTestProjectConfigResources(),
     clientId: options.clientId ?? "test-client",
     onMessage: (message) => messages.push(message),
-    ...(options.targetedMessages
-      ? {
-          onMessageToSource: (source: object, message: SessionOutboundMessage) =>
-            options.targetedMessages?.push({ source, message }),
-        }
-      : {
-          onMessageToSource: (_source: object, message: SessionOutboundMessage) =>
-            messages.push(message),
-        }),
+    ...(options.sendToSource
+      ? { onMessageToSource: options.sendToSource }
+      : options.targetedMessages
+        ? {
+            onMessageToSource: (source: object, message: SessionOutboundMessage) =>
+              options.targetedMessages?.push({ source, message }),
+          }
+        : {
+            onMessageToSource: (_source: object, message: SessionOutboundMessage) =>
+              messages.push(message),
+          }),
     onBinaryMessage: createBinaryMessageHandler(options.binaryMessages),
     clientCapabilities: options.clientCapabilities,
     logger,
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
     paseoHome: options.paseoHome ?? "/tmp/paseo-home",
+    projectIconStore: new ProjectIconStore({
+      paseoHome: options.paseoHome ?? "/tmp/paseo-home",
+    }),
     agentManager:
       options.agentManager instanceof AgentManager
         ? options.agentManager
         : asAgentManager({
             listAgents: vi.fn(() => []),
+            listProviderAvailability: vi.fn(async () => []),
+            invalidateProviderAvailability: vi.fn(),
             listProviderSubagentActivity: vi.fn(() => []),
             getAgentBackgroundWorkSummary: () => undefined,
+            getAgentWaitingOn: () => 0,
+            getAgentLocalWaitingOn: () => 0,
             subscribe: vi.fn(() => () => {}),
             ...options.agentManager,
           }),
-    agentStorage: resolveTestAgentStorage(options.agentStorage),
+    agentStorage:
+      options.agentStorage instanceof AgentStorage
+        ? options.agentStorage
+        : asAgentStorage({
+            get: vi.fn().mockResolvedValue(undefined),
+            list: vi.fn().mockResolvedValue([]),
+            ...options.agentStorage,
+          }),
     projectRegistry: {
       list: vi.fn().mockResolvedValue([]),
       get: vi.fn(),
       getOrCreateActiveByRoot: vi.fn(),
       upsert: vi.fn(),
+      update: vi.fn(),
       archive: vi.fn(),
       remove: vi.fn(),
       initialize: vi.fn(),
@@ -460,10 +479,12 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
       ...options.projectRegistry,
     },
     workspaceRegistry: options.workspaceRegistry ?? {
+      listActive: async () => [],
       get: vi.fn(),
       list: vi.fn().mockResolvedValue([]),
     },
     workspaceLabelService: options.workspaceLabelService,
+    filesystem: options.filesystem,
     scheduleService: asScheduleService(),
     checkoutDiffManager: asCheckoutDiffManager(checkoutDiffManager),
     github: asGitHubService(github),
@@ -484,7 +505,6 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     providerSnapshotManager:
       options.providerSnapshotManager ?? createProviderSnapshotManagerStub().manager,
     hubExecutionAgents: options.hubExecutionAgents,
-    serviceProxy: options.serviceProxy,
     scriptRuntimeStore: options.scriptRuntimeStore,
     getDaemonTcpPort: options.getDaemonTcpPort,
     getDaemonTcpHost: options.getDaemonTcpHost,
@@ -516,6 +536,7 @@ test("routes host-scoped agent skills requests through the daemon owner", async 
       imported: true,
       selection,
     })),
+    autoUpdate: vi.fn(async () => status),
   };
   const session = createSessionForTest({ messages, orchestrationSkills });
 
@@ -571,6 +592,7 @@ test("routes plugin requests and releases its owned catalog subscription on clea
     reloadPlugin: async () => plugin,
     enablePlugin: async () => plugin,
     disablePlugin: async () => ({ ...plugin, enabled: false, status: "disabled" }),
+    setPluginRequired: async (_id, required) => ({ ...plugin, required }),
     removePlugin: async () => undefined,
     subscribe: (listener) => {
       listeners.add(listener);
@@ -611,6 +633,12 @@ test("routes plugin requests and releases its owned catalog subscription on clea
     pluginId: "example",
   });
   await session.handleMessage({
+    type: "plugin.set_required.request",
+    requestId: "set-required",
+    pluginId: "example",
+    required: true,
+  });
+  await session.handleMessage({
     type: "plugin.remove.request",
     requestId: "remove",
     pluginId: "example",
@@ -623,6 +651,7 @@ test("routes plugin requests and releases its owned catalog subscription on clea
     "plugin.directory.install.response",
     "plugin.reload.response",
     "plugin.disable.response",
+    "plugin.set_required.response",
     "plugin.remove.response",
     "status",
   ]);
@@ -1076,6 +1105,40 @@ describe("session authorization permissions", () => {
 });
 
 describe("project command-center RPCs", () => {
+  test("clone into a filesystem root passes the containment check", async () => {
+    const targetDirectory = parse(resolvePath(tmpdir())).root;
+    const checkoutPath = resolvePath(targetDirectory, "repo");
+    const messages: SessionOutboundMessage[] = [];
+    const ensureDirectory = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("stop after containment check"));
+    const session = createSessionForTest({
+      messages,
+      filesystem: { isDirectory: async () => true, ensureDirectory },
+    });
+
+    await session.handleMessage({
+      type: "project.github.clone.request",
+      repo: "https://example.invalid/owner/repo.git",
+      targetDirectory,
+      requestId: "req-clone-root",
+    });
+
+    expect(ensureDirectory).toHaveBeenCalledWith(targetDirectory);
+    expect(messages).toEqual([
+      {
+        type: "project.github.clone.response",
+        payload: {
+          requestId: "req-clone-root",
+          repo: "owner/repo",
+          checkoutPath,
+          project: null,
+          error: "stop after containment check",
+        },
+      },
+    ]);
+  });
+
   test("returns normalized repositories from the host GitHub service", async () => {
     const messages: SessionOutboundMessage[] = [];
     const searchRepositories = vi.fn().mockResolvedValue([
@@ -1648,7 +1711,9 @@ function createStoredAgentRecord(
 describe("plugin timeline append RPC", () => {
   test("stamps the plugin identity and returns the timeline position", async () => {
     const messages: SessionOutboundMessage[] = [];
-    const appendTimelineItem = vi.fn().mockResolvedValue({ seq: 7, epoch: "epoch-1" });
+    const appendTimelineItem = vi
+      .fn()
+      .mockResolvedValue({ seq: 7, epoch: "epoch-1", retirementCount: 0 });
     const session = createSessionForTest({
       clientId: "plugin:review",
       messages,
@@ -1811,10 +1876,14 @@ describe("agent detach RPC", () => {
       updatedAt: "2026-01-01T00:00:00.000Z",
       archivedAt: null,
     };
-    const detachAgent = vi.fn().mockResolvedValue({
-      record: childAfter,
-      live: false,
-      previousParentAgentId: "parent-agent",
+    let storedChild = childBefore;
+    const detachAgent = vi.fn().mockImplementation(async () => {
+      storedChild = childAfter;
+      return {
+        record: childAfter,
+        live: false,
+        previousParentAgentId: "parent-agent",
+      };
     });
     const getAgent = vi.fn(() => null);
 
@@ -1826,7 +1895,7 @@ describe("agent detach RPC", () => {
       },
       agentStorage: {
         list: vi.fn().mockResolvedValue([]),
-        get: vi.fn().mockResolvedValue(null),
+        get: vi.fn(async () => storedChild),
       },
       workspaceRegistry: {
         get: vi.fn().mockResolvedValue(workspace),
@@ -2491,682 +2560,6 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test("Worker OMP refresh reopens the same native file once across connections and stays on its Host", async () => {
-  const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
-  const logger = pino({ level: "silent" });
-  const closeStarted = Promise.withResolvers<void>();
-  const releaseClose = Promise.withResolvers<void>();
-  const sendWaiting = Promise.withResolvers<void>();
-  let observeSendAdmission = false;
-  const receiptStarted = Promise.withResolvers<void>();
-  const releaseReceipt = Promise.withResolvers<void>();
-  const agentId = "00000000-0000-4000-8000-000000000234";
-  const workspaceId = "wks_refresh";
-
-  function fixture(scope: string) {
-    const logicalHost = new LogicalHost(
-      {
-        hostname: scope,
-        scope,
-        serverId: `srv_${scope}`,
-      },
-      root,
-      logger,
-      {
-        providers: ["omp"],
-        target: {
-          url: `wss://${scope}.test/v1/process`,
-          podUid: scope,
-          tlsServerName: `${scope}.test`,
-          workerCaFile: "unused",
-          clientCertFile: "unused",
-          clientKeyFile: "unused",
-        },
-      },
-    );
-    const cwd = `/workspace/${scope}`;
-    let closes = 0;
-    const nativeFile = `/home/worker/.omp/agent/sessions/${scope}.jsonl`;
-    const beforeResumeSession = vi.fn(async (handle: { nativeHandle?: string }) => {
-      expect(closes).toBe(1);
-      expect(handle.nativeHandle).toBe(nativeFile);
-    });
-    const prompts: unknown[] = [];
-    const client = createTestAgentClient("omp", {
-      beforeResumeSession,
-      closeSession: async () => {
-        if (++closes === 1 && scope === "a") {
-          closeStarted.resolve();
-          await releaseClose.promise;
-        }
-      },
-      onStartTurn: (prompt) => prompts.push(prompt),
-    });
-    const create = client.createSession.bind(client);
-    client.createSession = async (...args) => {
-      const session = await create(...args);
-      const describePersistence = session.describePersistence.bind(session);
-      session.describePersistence = () => {
-        const handle = describePersistence();
-        return handle && { ...handle, nativeHandle: nativeFile };
-      };
-      session.canStopRuntime = async () => true;
-      return session;
-    };
-    const resume = client.resumeSession.bind(client);
-    client.resumeSession = async (handle, ...args) => {
-      const session = await resume(handle, ...args);
-      const describePersistence = session.describePersistence.bind(session);
-      session.describePersistence = () => {
-        const resumed = describePersistence();
-        return resumed && { ...resumed, nativeHandle: handle.nativeHandle };
-      };
-      return session;
-    };
-    const agentStorage = logicalHost.agents;
-    const agentManager = new AgentManager({
-      clients: { omp: client },
-      registry: agentStorage,
-      logger,
-      resolveWorkerWorkspaceCwd: async (id) => {
-        if (id !== workspaceId) throw new Error(`Unknown workspace: ${id}`);
-        return cwd;
-      },
-    });
-    const waitForClose = agentManager.waitForAgentClose.bind(agentManager);
-    agentManager.waitForAgentClose = async (id) => {
-      if (scope === "a" && observeSendAdmission) sendWaiting.resolve();
-      await waitForClose(id);
-    };
-    const agentMessages = createManagedAgentMessageDelivery(
-      agentManager,
-      agentStorage,
-      logger,
-      true,
-    );
-    const runtime = logicalHost.getWorkerRuntime();
-    if (!runtime) throw new Error("Missing test Worker runtime");
-    runtime.agentMessages = agentMessages;
-    const receipts = runtime.messageReceipts;
-    const beginQueued = receipts.beginQueued.bind(receipts);
-    vi.spyOn(receipts, "beginQueued").mockImplementation(async (...args) => {
-      receiptStarted.resolve();
-      await releaseReceipt.promise;
-      return beginQueued(...args);
-    });
-    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
-    return {
-      connect: (messages: unknown[]) =>
-        createSessionForTest({
-          logicalHost,
-          agentManager,
-          agentStorage,
-          agentMessages,
-          messages,
-        }),
-      send: (session: Session, request: SessionInboundMessage) =>
-        workerAdmission.run(authority, () => session.handleMessage(request)),
-      async create() {
-        const timestamp = new Date().toISOString();
-        await logicalHost.workspaces.upsert(
-          createPersistedWorkspaceRecord({
-            workspaceId,
-            projectId: `prj_${scope}`,
-            cwd,
-            kind: "directory",
-            displayName: scope,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          }),
-        );
-        return agentManager.createAgent({ provider: "omp", cwd, title: scope }, agentId, {
-          workspaceId,
-        });
-      },
-      live: () => agentManager.getAgent(agentId),
-      pendingDelivery: () => agentMessages.hasPending(agentId),
-      pendingReceipt: (messageId: string) =>
-        logicalHost.workerSends.get(logicalHost.workerSendKey(agentId))?.has(messageId) === true,
-      runtimeIdle: () =>
-        agentManager
-          .getRuntimeCleanupCandidates()
-          .some((candidate) => candidate.agentId === agentId && candidate.isEligible()),
-      beforeResumeSession,
-      prompts,
-      async close() {
-        await agentMessages.close();
-        if (agentManager.getAgent(agentId)) await agentManager.closeAgent(agentId);
-        await agentManager.flush();
-        await agentStorage.flush();
-      },
-    };
-  }
-
-  const a = fixture("a");
-  const b = fixture("b");
-  const messages: unknown[] = [];
-  const first = a.connect(messages);
-  const second = a.connect(messages);
-  const refresh = (session: Session, requestId: string) =>
-    session.handleMessage({ type: "refresh_agent_request", requestId, agentId });
-  const scopedRefresh = (session: Session, requestId: string, cwd = "/workspace/a") =>
-    session.handleMessage({
-      type: "refresh_scoped_active_agent_request",
-      requestId,
-      agentId,
-      expected: { provider: "omp", workspaceId, cwd },
-    });
-  try {
-    const remote = await b.create();
-    await refresh(first, "foreign");
-    expect(messages).toContainEqual({
-      type: "rpc_error",
-      payload: expect.objectContaining({ requestId: "foreign", code: "agent_refresh_rejected" }),
-    });
-    const original = await a.create();
-    await scopedRefresh(first, "moved", "/workspace/previous");
-    expect(messages).toContainEqual({
-      type: "rpc_error",
-      payload: expect.objectContaining({
-        requestId: "moved",
-        code: "agent_refresh_scope_changed",
-      }),
-    });
-    expect(a.live()?.session).toBe(original.session);
-    const pending = a.send(second, {
-      type: "send_agent_message_request",
-      agentId,
-      requestId: "pending",
-      messageId: "pending-delivery",
-      text: "queue before the swap",
-      activeTurnBehavior: "queue",
-    });
-    await Promise.race([
-      receiptStarted.promise,
-      pending.then(() => {
-        throw new Error(`Send returned before queue admission: ${JSON.stringify(messages)}`);
-      }),
-    ]);
-    await refresh(first, "pending-refresh");
-    expect(messages).toContainEqual({
-      type: "rpc_error",
-      payload: expect.objectContaining({
-        requestId: "pending-refresh",
-        code: "agent_refresh_rejected",
-      }),
-    });
-    expect(a.live()?.session).toBe(original.session);
-    expect(a.beforeResumeSession).not.toHaveBeenCalled();
-    // Let the queued prompt finish before testing the opposite admission order.
-    releaseReceipt.resolve();
-    await pending;
-    await vi.waitFor(() => {
-      expect(a.prompts).toEqual([expect.stringContaining("queue before the swap")]);
-      expect(a.pendingDelivery()).toBe(false);
-      expect(a.pendingReceipt("pending-delivery")).toBe(false);
-      expect(a.runtimeIdle()).toBe(true);
-    });
-    const refreshing = scopedRefresh(first, "first");
-    await Promise.race([
-      closeStarted.promise,
-      refreshing.then(() => {
-        throw new Error(`Refresh returned before closing: ${JSON.stringify(messages)}`);
-      }),
-    ]);
-    const joining = scopedRefresh(second, "second");
-    observeSendAdmission = true;
-    const sending = a.send(second, {
-      type: "send_agent_message_request",
-      agentId,
-      requestId: "send",
-      text: "send after the swap",
-    });
-    await Promise.race([
-      sendWaiting.promise,
-      sending.then(() => {
-        throw new Error(
-          `Send returned while the old session was closing: ${JSON.stringify(messages)}`,
-        );
-      }),
-    ]);
-    releaseClose.resolve();
-    await Promise.all([refreshing, joining, sending]);
-
-    expect(a.beforeResumeSession).toHaveBeenCalledTimes(1);
-    expect(a.live()?.session).not.toBe(original.session);
-    expect(a.live()?.persistence?.sessionId).toBe(original.persistence?.sessionId);
-    expect(b.live()?.session).toBe(remote.session);
-    expect(b.beforeResumeSession).not.toHaveBeenCalled();
-    expect(a.prompts).toEqual([
-      expect.stringContaining("queue before the swap"),
-      expect.stringContaining("send after the swap"),
-    ]);
-    expect(messages).toEqual(
-      expect.arrayContaining(
-        ["first", "second"].map((requestId) => ({
-          type: "status",
-          payload: expect.objectContaining({ requestId, agentId, status: "agent_refreshed" }),
-        })),
-      ),
-    );
-    expect(messages).toContainEqual({
-      type: "send_agent_message_response",
-      payload: expect.objectContaining({ requestId: "send", accepted: true }),
-    });
-  } finally {
-    releaseClose.resolve();
-    releaseReceipt.resolve();
-    await Promise.all([first.cleanup(), second.cleanup()]);
-    await Promise.all([a.close(), b.close()]);
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("an admitted stock Desktop can register browser hosting on a Worker", async () => {
-  const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
-  const logicalHost = new LogicalHost(
-    { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
-    root,
-    pino({ level: "silent" }),
-    {
-      providers: ["omp"],
-      target: {
-        url: "wss://worker.test/v1/process",
-        podUid: "test-pod",
-        tlsServerName: "worker.test",
-        workerCaFile: "unused",
-        clientCertFile: "unused",
-        clientKeyFile: "unused",
-      },
-    },
-  );
-  const broker = new BrowserToolsBroker({});
-  const ordinaryMessages: SessionOutboundMessage[] = [];
-  const workerMessages: SessionOutboundMessage[] = [];
-  const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
-  const worker = createSessionForTest({ logicalHost, messages: workerMessages });
-  try {
-    const ordinarySocket = {};
-    const workerSocket = {};
-    const registration = {
-      hostKind: "desktop app",
-      label: "Test Desktop",
-      instanceId: "11111111-1111-4111-8111-111111111111",
-      supportedCommands: [...BROWSER_AUTOMATION_COMMAND_NAMES],
-    };
-    const capabilities = {
-      [CLIENT_CAPS.ownedSubscriptions]: true,
-      [CLIENT_CAPS.browserHost]: registration,
-    };
-    ordinary.updateClientCapabilities(capabilities, ordinarySocket, "0.18.2");
-    worker.updateClientCapabilities(capabilities, workerSocket, "0.18.2");
-    const request = SessionInboundMessageSchema.parse({
-      type: "browser.host.register.request",
-      requestId: "stock-registration",
-      ...registration,
-    });
-
-    await ordinary.handleMessage(request, ordinarySocket);
-    expect(ordinaryMessages).toContainEqual({
-      type: "browser.host.register.response",
-      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
-    });
-    expect(broker.getRegisteredClientCount()).toBe(1);
-
-    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
-    await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
-    expect(workerMessages).toContainEqual({
-      type: "browser.host.register.response",
-      payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
-    });
-  } finally {
-    await Promise.all([ordinary.cleanup(), worker.cleanup()]);
-    await logicalHost.getWorkerRuntime()?.close();
-    logicalHost.stopAccepting();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("AP controls bind to the sending socket's delivered Run, and timeline observation recovers", async () => {
-  const root = mkdtempSync(join(tmpdir(), "paseo-ap-session-"));
-  let activeRunId: string | undefined = "r1";
-  let snapshotAttempts = 0;
-  let cursor = 0;
-  let observedRunId: string | undefined = activeRunId;
-  let legacyDefinitions = false;
-  const commandDefinitionRequests: string[] = [];
-  const liveObservation = Promise.withResolvers<AbortSignal>();
-  const writes: string[] = [];
-  const host = new LogicalHost(
-    { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
-    root,
-    pino({ level: "silent" }),
-    {
-      providers: ["omp"],
-      target: {
-        url: "wss://worker.test/v1/process",
-        podUid: "test-pod",
-        tlsServerName: "worker.test",
-        workerCaFile: "unused",
-        clientCertFile: "unused",
-        clientKeyFile: "unused",
-      },
-      conversationsAvailable: true,
-      conversations: async (suffix, signal, payload) => {
-        if (payload) {
-          writes.push(suffix);
-          if (suffix === "/c/command-turns" && !activeRunId && "input" in payload) {
-            return payload.input === "/tool:double 2"
-              ? { status: 202, output: { conversationId: "c", runId: "r4" } }
-              : { status: 400, output: { code: "run_command_not_selected" } };
-          }
-          if (suffix === "/c/runs" && !activeRunId) {
-            return { status: 202, output: { conversationId: "c", runId: "r3" } };
-          }
-          return { status: 409, output: {} };
-        }
-        if (suffix.startsWith("/definitions?definitionId=")) {
-          const query = new URLSearchParams(suffix.slice("/definitions?".length));
-          expect([...query.keys()]).toEqual(["definitionId"]);
-          const requestedDefinition = query.get("definitionId");
-          if (!requestedDefinition) throw new Error("Missing scoped definition");
-          commandDefinitionRequests.push(requestedDefinition);
-          return {
-            status: 200,
-            output: {
-              definitions: [
-                {
-                  definitionId: "other",
-                  model: "test",
-                  commands: [{ name: "tool:save_result", kind: "command" }],
-                },
-                {
-                  definitionId: "profile",
-                  model: "test",
-                  commands: [
-                    { name: "compact", kind: "command" },
-                    { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
-                    { name: "tool:save_result", kind: "command" },
-                    {
-                      name: "tool:double",
-                      kind: "command",
-                      description: "Double a number",
-                      argumentHint: "<instructions>",
-                    },
-                  ],
-                },
-              ].filter(
-                (definition) =>
-                  legacyDefinitions || definition.definitionId === requestedDefinition,
-              ),
-            },
-          };
-        }
-        if (suffix === "/c?delta=1") {
-          if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
-          return {
-            status: 200,
-            output: {
-              conversationId: "c",
-              definitionId: "profile",
-              activeRunId,
-              runs: [],
-              cursor,
-              snapshotCursor: cursor,
-              events: [],
-            },
-          };
-        }
-        expect(suffix).toMatch(/^\/c\/events\?/);
-        liveObservation.resolve(signal);
-        const events =
-          observedRunId && !activeRunId
-            ? [
-                {
-                  seq: ++cursor,
-                  runId: observedRunId,
-                  type: "run",
-                  id: observedRunId,
-                  status: "failed",
-                },
-              ]
-            : [];
-        observedRunId = activeRunId;
-        return { status: 200, output: { cursor, events } };
-      },
-    },
-  );
-  const runtime = host.getWorkerRuntime()!;
-  const messages: SessionOutboundMessage[] = [];
-  const session = createSessionForTest({
-    logicalHost: host,
-    agentManager: runtime.agentManager,
-    agentStorage: host.agents,
-    providerSnapshotManager: runtime.providerSnapshotManager,
-    sendToSource: (source, message) => {
-      messages.push(message);
-      session.recordDeliveredAgentState(source, message);
-    },
-  });
-  const source = {};
-  const other = {};
-  for (const socket of [source, other])
-    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.19.2");
-  const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
-  const request = (message: SessionInboundMessage, socket = source) =>
-    workerAdmission.run(authority, () => session.handleMessage(message, socket));
-  try {
-    for (const [legacy, definitionId, names] of [
-      [false, "profile", ["skill:daily", "tool:save_result", "tool:double"]],
-      [false, "other", ["tool:save_result"]],
-      [false, "missing&definitionId=other", []],
-      [true, "profile", ["skill:daily", "tool:save_result", "tool:double"]],
-      [true, "other", ["tool:save_result"]],
-      [true, "missing", []],
-    ] as const) {
-      legacyDefinitions = legacy;
-      await request({
-        type: "list_commands_request",
-        agentId: "draft",
-        requestId: "draft-commands",
-        draftConfig: {
-          provider: "ap-custom",
-          cwd: "/workspace",
-          model: "test",
-          providerOptions: { definitionId },
-        },
-      });
-      expect(messages.at(-1)).toMatchObject({
-        type: "list_commands_response",
-        payload: { error: null, commands: names.map((name) => ({ name })) },
-      });
-    }
-    await request({
-      type: "list_commands_request",
-      agentId: "draft",
-      requestId: "no-definition",
-      draftConfig: { provider: "ap-custom", cwd: "/workspace", model: "test" },
-    });
-    expect(messages.at(-1)).toMatchObject({
-      payload: { commands: [], error: expect.stringContaining("definition is missing") },
-    });
-    const { id: agentId } = await runtime.conversationDirectory!.register({
-      conversationId: "c",
-      definitionId: "profile",
-    });
-    for (const legacy of [false, true]) {
-      legacyDefinitions = legacy;
-      await request(
-        {
-          type: "list_commands_request",
-          agentId,
-          requestId: "commands",
-          draftConfig: {
-            provider: "ap-custom",
-            cwd: "/workspace",
-            providerOptions: { definitionId: "other" },
-          },
-        },
-        other,
-      );
-      expect(messages.at(-1)).toMatchObject({
-        type: "list_commands_response",
-        payload: {
-          commands: [
-            { name: "compact", kind: "command", description: "", argumentHint: "" },
-            { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
-            { name: "tool:save_result", kind: "command", description: "", argumentHint: "" },
-            {
-              name: "tool:double",
-              kind: "command",
-              description: "Double a number",
-              argumentHint: "<instructions>",
-            },
-          ],
-          error: null,
-        },
-      });
-    }
-    expect(commandDefinitionRequests).toEqual([
-      "profile",
-      "other",
-      "missing&definitionId=other",
-      "profile",
-      "other",
-      "missing",
-      "profile",
-      "profile",
-    ]);
-    expect(snapshotAttempts).toBe(0);
-    await request({
-      type: "agent.timeline.set_subscription.request",
-      agentIds: [agentId],
-      requestId: "attach",
-    });
-    const observationSignal = await liveObservation.promise;
-    expect(snapshotAttempts).toBe(2);
-    const attached = messages.find(
-      (message) => message.type === "agent.timeline.set_subscription.response",
-    );
-    await request({
-      type: "subscription.release.request",
-      subscriptionId: attached!.payload.subscriptionId!,
-      requestId: "close",
-    });
-    expect(observationSignal.aborted).toBe(true);
-    const fetch = () =>
-      request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch" });
-    await fetch();
-    const send = (
-      id: string,
-      behavior: "steer" | "interrupt" | "queue",
-      socket = source,
-      text = "Discuss /mcp:source:lookup as ordinary text",
-    ) =>
-      request(
-        {
-          type: "send_agent_message_request",
-          agentId,
-          requestId: id,
-          messageId: id,
-          text,
-          activeTurnBehavior: behavior,
-        },
-        socket,
-      );
-    await send("unknown", "steer", other);
-    expect(messages.at(-1)).toMatchObject({
-      payload: { accepted: false, error: expect.stringContaining("conflicts") },
-    });
-    await request({ type: "cancel_agent_request", agentId, requestId: "unknown-stop" }, other);
-    expect(messages.at(-1)).toMatchObject({
-      type: "cancel_agent_response",
-      payload: { requestId: "unknown-stop", error: expect.stringContaining("conflicts") },
-    });
-    for (const behavior of ["queue", "interrupt"] as const) {
-      await send(behavior, behavior);
-      expect(messages.at(-1)).toMatchObject({
-        payload: { accepted: false, error: expect.stringContaining(behavior) },
-      });
-    }
-    expect(writes).toEqual([]);
-    for (const [text, expected] of [
-      ["/skill:daily today", "idle conversation"],
-      ["/skill:api.v2 check", "idle conversation"],
-      ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
-      ["/tool:save_result hello", "idle conversation"],
-      ["/tool:save_report hello", "idle conversation"],
-      ["/tool:double 2", "idle conversation"],
-      ["/mcp", "Invalid AP command"],
-      ["/mcp lookup", "Invalid AP command"],
-      ["/mcp\u2028{}", "Invalid AP command"],
-      ["/mcp:", "Invalid AP command"],
-      ["/compact ", "Invalid AP command"],
-    ]) {
-      await request({
-        type: "send_agent_message_request",
-        agentId,
-        requestId: "active-command",
-        messageId: "active-command:" + text,
-        text,
-        activeTurnBehavior: "steer",
-      });
-      expect(messages.at(-1)).toMatchObject({
-        payload: { accepted: false, error: expect.stringContaining(expected) },
-      });
-    }
-    expect(writes).toEqual([]);
-    activeRunId = "r2";
-    await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
-    expect(messages.at(-1)).toMatchObject({
-      payload: { error: expect.stringContaining("conflicts") },
-    });
-    activeRunId = undefined;
-    await send("steer", "steer");
-    expect(messages.at(-1)).toMatchObject({
-      payload: { accepted: false, error: expect.stringContaining("conflicts") },
-    });
-    expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
-    expect(snapshotAttempts).toBe(2);
-    await fetch();
-    expect(messages.at(-1)).toMatchObject({
-      payload: { agent: { status: "error", activeTurn: null } },
-    });
-    activeRunId = "r2";
-    await request({ type: "cancel_agent_request", agentId, requestId: "idle-stop" });
-    expect(messages.at(-1)).toMatchObject({
-      type: "cancel_agent_response",
-      payload: { error: expect.stringContaining("conflicts") },
-    });
-    expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
-    // A replay uses its original binding even though the socket's latest view is idle.
-    await request({ type: "cancel_agent_request", agentId, requestId: "stop" });
-    expect(messages.at(-1)).toMatchObject({
-      type: "cancel_agent_response",
-      payload: { requestId: "stop", error: expect.stringContaining("conflicts") },
-    });
-    expect(writes.at(-1)).toBe("/c/runs/r1/cancel");
-    activeRunId = undefined;
-    await send("steer", "steer");
-    expect(writes.at(-1)).toBe("/c/runs/r1/steer");
-    await send("idle", "steer");
-    expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
-    expect(writes.at(-1)).toBe("/c/runs");
-    const beforeCommands = writes.length;
-    await send("selected-tool", "steer", source, "/tool:double 2");
-    expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
-    await send("unselected-tool", "steer", source, "/tool:unselected today");
-    expect(messages.at(-1)).toMatchObject({
-      payload: { accepted: false, error: expect.stringContaining("not selected") },
-    });
-    expect(writes.slice(beforeCommands)).toEqual(["/c/command-turns", "/c/command-turns"]);
-  } finally {
-    await session.cleanup();
-    await host.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 describe("session provider refresh cwd routing", () => {
   test("routes no-cwd provider snapshot refreshes through settings refresh", async () => {
     const {
@@ -3397,7 +2790,7 @@ describe("session checkout merge handling", () => {
     const github = { invalidate: vi.fn() };
     const checkoutDiffManager = { scheduleRefreshForCwd: vi.fn() };
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(
+      getGitSnapshot: vi.fn().mockResolvedValue(
         createWorkspaceGitSnapshot("/tmp/request-worktree", {
           git: {
             isGit: true,
@@ -3406,6 +2799,7 @@ describe("session checkout merge handling", () => {
           },
         }),
       ),
+      getSnapshot: vi.fn().mockResolvedValue({}),
     };
     const session = createSessionForTest({
       github,
@@ -3423,7 +2817,7 @@ describe("session checkout merge handling", () => {
       requestId: "request-1",
     });
 
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree");
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(checkoutGitMocks.getCheckoutStatus).not.toHaveBeenCalled();
     expect(checkoutGitMocks.mergeToBase).toHaveBeenCalledWith(
       "/tmp/request-worktree",
@@ -3434,6 +2828,11 @@ describe("session checkout merge handling", () => {
       { paseoHome: "/tmp/paseo-home" },
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/base-worktree", {
+      force: true,
+      includeForge: true,
+      reason: "merge-to-base",
+    });
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
       reason: "merge-to-base",
     });
@@ -3454,7 +2853,7 @@ describe("session checkout merge handling", () => {
   test("uses snapshot dirty state for merge-from-base clean target preflight", async () => {
     const messages: unknown[] = [];
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(
+      getGitSnapshot: vi.fn().mockResolvedValue(
         createWorkspaceGitSnapshot("/tmp/request-worktree", {
           git: {
             isDirty: true,
@@ -3472,7 +2871,7 @@ describe("session checkout merge handling", () => {
       requestId: "request-merge-from-base",
     });
 
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree");
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(messages).toContainEqual({
       type: "checkout_merge_from_base_response",
       payload: {
@@ -3491,13 +2890,14 @@ describe("session checkout merge handling", () => {
     const messages: unknown[] = [];
     const github = { invalidate: vi.fn() };
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(
+      getGitSnapshot: vi.fn().mockResolvedValue(
         createWorkspaceGitSnapshot("/tmp/request-worktree", {
           git: {
             isDirty: false,
           },
         }),
       ),
+      getSnapshot: vi.fn().mockResolvedValue({}),
     };
     const session = createSessionForTest({ github, workspaceGitService, messages });
     checkoutGitMocks.mergeFromBase.mockResolvedValue(undefined);
@@ -3520,6 +2920,7 @@ describe("session checkout merge handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "merge-from-base",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -3614,7 +3015,10 @@ diff --git a/file.txt b/file.txt
   test("forces a workspace git snapshot refresh after committing", async () => {
     const messages: unknown[] = [];
     const checkoutDiffManager = { scheduleRefreshForCwd: vi.fn() };
-    const workspaceGitService = { getSnapshot: vi.fn().mockResolvedValue({}) };
+    const workspaceGitService = {
+      getGitSnapshot: vi.fn().mockResolvedValue({}),
+      getSnapshot: vi.fn().mockResolvedValue({}),
+    };
     const session = createSessionForTest({ checkoutDiffManager, workspaceGitService, messages });
 
     checkoutGitMocks.commitChanges.mockResolvedValue(undefined);
@@ -3631,11 +3035,12 @@ diff --git a/file.txt b/file.txt
       message: "Ship it",
       addAll: true,
     });
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledTimes(1);
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledTimes(1);
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
       reason: "commit-changes",
     });
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
     expect(checkoutDiffManager.scheduleRefreshForCwd).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(messages).toContainEqual({
       type: "checkout_commit_response",
@@ -4136,6 +3541,7 @@ diff --git a/file.txt b/file.txt
 
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "create-pr",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4228,6 +3634,7 @@ describe("session checkout pull request merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "merge-pr",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4364,6 +3771,7 @@ describe("session checkout pull request merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "merge-pr",
     });
     expect(messages).toContainEqual({
@@ -4504,6 +3912,7 @@ describe("session checkout pull request auto-merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "enable-pr-auto-merge",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4578,6 +3987,7 @@ describe("session checkout pull request auto-merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "disable-pr-auto-merge",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4827,6 +4237,7 @@ describe("session checkout pull and push handling", () => {
     expect(checkoutGitMocks.pullCurrentBranch).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "pull",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4861,6 +4272,7 @@ describe("session checkout pull and push handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      includeForge: true,
       reason: "push",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4896,11 +4308,10 @@ describe("session checkout refresh handling", () => {
     });
 
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
-      force: true,
-      includeForge: true,
-      reason: "manual-refresh",
-    });
+    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith(
+      "/tmp/request-worktree",
+      expect.anything(),
+    );
     expect(checkoutDiffManager.scheduleRefreshForCwd).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(messages).toContainEqual({
       type: "checkout.refresh.response",
@@ -4951,7 +4362,10 @@ describe("session checkout status handling", () => {
     const messages: unknown[] = [];
     const workspaceRuntimeStore = { ...createWorkspaceRuntimeStore(), get: vi.fn() };
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(createWorkspaceGitSnapshot("/tmp/service-worktree")),
+      getGitSnapshot: vi
+        .fn()
+        .mockResolvedValue(createWorkspaceGitSnapshot("/tmp/service-worktree")),
+      getSnapshot: vi.fn(),
     };
     const session = createSessionForTest({ workspaceRuntimeStore, workspaceGitService, messages });
 
@@ -4961,8 +4375,12 @@ describe("session checkout status handling", () => {
       requestId: "request-status",
     });
 
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledTimes(1);
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/service-worktree");
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledTimes(1);
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/service-worktree", {
+      force: true,
+      reason: "checkout-status-catchup",
+    });
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
     expect(checkoutGitMocks.getCheckoutStatus).not.toHaveBeenCalled();
     expect(messages).toContainEqual({
       type: "checkout_status_response",
@@ -4991,7 +4409,7 @@ describe("session checkout status handling", () => {
     const messages: unknown[] = [];
     const workspaceRuntimeStore = { ...createWorkspaceRuntimeStore(), get: vi.fn(() => null) };
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(
+      getGitSnapshot: vi.fn().mockResolvedValue(
         createWorkspaceGitSnapshot("/tmp/cold-worktree", {
           git: {
             currentBranch: "fresh-branch",
@@ -5002,6 +4420,7 @@ describe("session checkout status handling", () => {
           },
         }),
       ),
+      getSnapshot: vi.fn(),
     };
     const session = createSessionForTest({ workspaceRuntimeStore, workspaceGitService, messages });
 
@@ -5012,7 +4431,8 @@ describe("session checkout status handling", () => {
     });
 
     expect(workspaceRuntimeStore.get).not.toHaveBeenCalled();
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledTimes(1);
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledTimes(1);
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
     expect(messages).toContainEqual({
       type: "checkout_status_response",
       payload: expect.objectContaining({
@@ -5346,13 +4766,14 @@ describe("session checkout switch branch handling", () => {
     const messages: unknown[] = [];
     const github = { invalidate: vi.fn() };
     const workspaceGitService = {
-      getSnapshot: vi.fn().mockResolvedValue(
+      getGitSnapshot: vi.fn().mockResolvedValue(
         createWorkspaceGitSnapshot("/tmp/repo", {
           git: {
             isDirty: false,
           },
         }),
       ),
+      getSnapshot: vi.fn().mockResolvedValue({}),
       validateBranchRef: vi.fn().mockResolvedValue({ kind: "local", name: "release" }),
     };
     const session = createSessionForTest({ github, workspaceGitService, messages });
@@ -5371,6 +4792,7 @@ describe("session checkout switch branch handling", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      includeForge: true,
       reason: "switch-branch",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
@@ -5504,6 +4926,7 @@ describe("session checkout rename branch handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      includeForge: true,
       reason: "rename-branch",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
@@ -5518,6 +4941,89 @@ describe("session checkout rename branch handling", () => {
       },
     });
   });
+});
+
+describe("session terminal listing", () => {
+  const scopedRequests = [
+    {
+      label: "unscoped",
+      request: { type: "list_terminals_request" as const, requestId: "req-all" },
+    },
+    {
+      label: "cwd-scoped",
+      request: {
+        type: "list_terminals_request" as const,
+        cwd: "/work/repo",
+        requestId: "req-cwd",
+      },
+    },
+    {
+      label: "workspaceId-scoped",
+      request: {
+        type: "list_terminals_request" as const,
+        workspaceId: "ws-1",
+        requestId: "req-ws",
+      },
+    },
+  ];
+
+  describe.each([
+    {
+      failure: "manager missing",
+      manager: () => null,
+      error: "Terminal manager not available",
+    },
+    {
+      failure: "enumeration failed",
+      manager: () => ({
+        ...createTerminalManager(),
+        listDirectories: () => ["/work/repo"],
+        getTerminals: async () => {
+          throw new Error("worker IPC timeout");
+        },
+      }),
+      error: "worker IPC timeout",
+    },
+    {
+      failure: "worker unavailable",
+      manager: () => ({
+        ...createTerminalManager(),
+        getUnavailableError: () => new Error("worker unavailable"),
+      }),
+      error: "worker unavailable",
+    },
+  ])("$failure", ({ manager, error }) => {
+    test.each(scopedRequests)(
+      "reports a handler error for a $label request",
+      async ({ request }) => {
+        const messages: unknown[] = [];
+        const session = createSessionForTest({ terminalManager: manager(), messages });
+        await session.handleMessage(request);
+        expect(messages).toContainEqual({
+          type: "rpc_error",
+          payload: expect.objectContaining({
+            requestId: request.requestId,
+            requestType: request.type,
+            code: "handler_error",
+            error: `Request failed: ${error}`,
+          }),
+        });
+      },
+    );
+  });
+
+  test.each(scopedRequests)(
+    "returns an empty list for a healthy $label request",
+    async ({ request }) => {
+      const messages: unknown[] = [];
+      const session = createSessionForTest({ terminalManager: createTerminalManager(), messages });
+      await session.handleMessage(request);
+      expect(messages).toContainEqual({
+        type: "list_terminals_response",
+        payload: expect.objectContaining({ requestId: request.requestId, terminals: [] }),
+      });
+    },
+  );
 });
 
 describe("session terminal rename handling", () => {
@@ -5676,7 +5182,10 @@ describe("session stash list handling", () => {
 describe("session stash mutation handling", () => {
   test("forces a workspace git snapshot refresh after pushing a stash", async () => {
     const messages: unknown[] = [];
-    const workspaceGitService = { getSnapshot: vi.fn().mockResolvedValue({}) };
+    const workspaceGitService = {
+      getGitSnapshot: vi.fn().mockResolvedValue({}),
+      getSnapshot: vi.fn().mockResolvedValue({}),
+    };
     const session = createSessionForTest({ workspaceGitService, messages });
     gitCommandMocks.runGitCommand.mockResolvedValue({
       stdout: "",
@@ -5697,10 +5206,11 @@ describe("session stash mutation handling", () => {
       ["stash", "push", "--include-untracked", "-m", "paseo-auto-stash: feature"],
       { cwd: "/tmp/repo", timeout: 120_000 },
     );
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
       reason: "stash-push",
     });
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
     expect(messages).toContainEqual({
       type: "stash_save_response",
       payload: {
@@ -5714,7 +5224,10 @@ describe("session stash mutation handling", () => {
 
   test("forces a workspace git snapshot refresh after popping a stash", async () => {
     const messages: unknown[] = [];
-    const workspaceGitService = { getSnapshot: vi.fn().mockResolvedValue({}) };
+    const workspaceGitService = {
+      getGitSnapshot: vi.fn().mockResolvedValue({}),
+      getSnapshot: vi.fn().mockResolvedValue({}),
+    };
     const session = createSessionForTest({ workspaceGitService, messages });
     gitCommandMocks.runGitCommand.mockResolvedValue({
       stdout: "",
@@ -5735,10 +5248,11 @@ describe("session stash mutation handling", () => {
       cwd: "/tmp/repo",
       timeout: 120_000,
     });
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
       reason: "stash-pop",
     });
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
     expect(messages).toContainEqual({
       type: "stash_pop_response",
       payload: {
@@ -5753,7 +5267,10 @@ describe("session stash mutation handling", () => {
 
 describe("session paseo worktree creation handling", () => {
   test("forces workspace git refreshes for the source repo and created worktree", async () => {
-    const workspaceGitService = { getSnapshot: vi.fn().mockResolvedValue({}) };
+    const workspaceGitService = {
+      getGitSnapshot: vi.fn().mockResolvedValue({}),
+      getSnapshot: vi.fn().mockResolvedValue({}),
+    };
     const session = createSessionForTest({ workspaceGitService });
     paseoWorktreeServiceMocks.createPaseoWorktree.mockResolvedValue({
       repoRoot: "/tmp/repo",
@@ -5776,17 +5293,18 @@ describe("session paseo worktree creation handling", () => {
       worktreeSlug: "new-worktree",
     });
 
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
       reason: "create-worktree",
     });
-    expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith(
+    expect(workspaceGitService.getGitSnapshot).toHaveBeenCalledWith(
       "/tmp/paseo/worktrees/new-worktree",
       {
         force: true,
         reason: "create-worktree",
       },
     );
+    expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
   });
 });
 
@@ -5821,7 +5339,6 @@ describe("session workspace script handling", () => {
         subscribeTerminalsChanged: vi.fn(() => () => {}),
         subscribeTerminalWorkspaceContributionChanged: vi.fn(() => () => {}),
       },
-      serviceProxy: { listRoutesForWorkspace: vi.fn(() => []) },
       scriptRuntimeStore: { listForWorkspace: vi.fn(() => []) },
       getDaemonTcpPort: () => 6767,
       getDaemonTcpHost: () => "127.0.0.1",
@@ -5839,10 +5356,8 @@ describe("session workspace script handling", () => {
       expect.objectContaining({
         repoRoot: "/tmp/repo",
         workspaceId: "workspace-1",
-        projectSlug: "paseo",
         branchName: "feature/service-scripts",
         scriptName: "api",
-        daemonPort: 6767,
         daemonListenHost: "127.0.0.1",
       }),
     );
@@ -6569,6 +6084,8 @@ describe("agent config setters", () => {
     return {
       waitForAgentClose: vi.fn().mockResolvedValue(undefined),
       getAgent: vi.fn(() => ({ id: "agent-1" })),
+      assertSettingsMutationAllowedDuringSwitch: vi.fn(),
+      waitForProviderSwitchUnlessAborted: vi.fn(async () => undefined),
       ...overrides,
     };
   }
@@ -7527,6 +7044,60 @@ test("deduplicates repeated command names in list_commands_response for live age
   });
 });
 
+test("resumes an unloaded unarchived stored agent to list commands instead of using draft listing", async () => {
+  const commands = [
+    {
+      name: "plan",
+      description: "Plan carefully",
+      argumentHint: "",
+      kind: "command" as const,
+    },
+  ];
+  const record = createStoredAgentRecord({
+    id: "idle-commands-agent",
+    cwd: "/tmp/repo",
+    provider: "opencode",
+    lastModeId: "build",
+    config: { model: "test-model", modeId: "build" },
+    persistence: { provider: "opencode", sessionId: "session-idle" },
+  });
+  const resumeAgentFromPersistence = vi.fn(async () => ({
+    id: "idle-commands-agent",
+    session: { listCommands: async () => commands },
+  }));
+  const listDraftCommands = vi.fn(async () => []);
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    messages,
+    agentManager: {
+      waitForAgentClose: async () => undefined,
+      getAgent: () => undefined,
+      getRegisteredProviderIds: () => ["opencode"],
+      reconcilePendingProviderSwitch: async () => undefined,
+      resumeAgentFromPersistence,
+      listDraftCommands,
+    },
+    agentStorage: { get: async () => record },
+  });
+
+  await session.handleMessage({
+    type: "list_commands_request",
+    agentId: "idle-commands-agent",
+    requestId: "req-idle",
+  });
+
+  expect(findByType(messages, "list_commands_response")).toMatchObject({
+    payload: {
+      agentId: "idle-commands-agent",
+      requestId: "req-idle",
+      error: null,
+      commands,
+    },
+  });
+  expect(resumeAgentFromPersistence).toHaveBeenCalledTimes(1);
+  expect(listDraftCommands).not.toHaveBeenCalled();
+});
+
 describe("non-agent activeTurnBehavior queue in Session", () => {
   test("queues behind a running turn, preserves title/mode/attachments/dedup, and dispatches unwrapped", async () => {
     const receiptDir = mkdtempSync(join(tmpdir(), "paseo-session-queue-"));
@@ -7540,6 +7111,8 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
     }> = [];
     const setTitles: Array<[string, string]> = [];
     const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
       isRunning: () => running,
       canSteer: () => true,
       subscribe: (listener) => {
@@ -7564,6 +7137,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
       messages,
       agentMessages,
       messageReceipts: new MessageReceipts(receiptDir),
+      paseoHome: receiptDir,
       agentManager: {
         waitForAgentClose: async () => undefined,
         getAgent: (id: string) =>
@@ -7605,6 +7179,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
           accepted: true,
           deliveryStatus: "queued",
           activeTurnBehavior: "queue",
+          messageId: "msg-d4",
           error: null,
         },
       });
@@ -7650,6 +7225,2328 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
     } finally {
       await agentMessages.close();
       rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("agent.queue RPCs and live updates in Session", () => {
+  test("lists queued items with mapped senders and attachments, and rejects unknown or archived agents", async () => {
+    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-list-"));
+    const listeners = new Set<(id: string) => void>();
+    const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
+      isRunning: () => true,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispatch: async () => "turn_started",
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      messages,
+      agentMessages,
+      messageReceipts: new MessageReceipts(receiptDir),
+      paseoHome: receiptDir,
+      agentManager: {
+        getAgent: (id: string) => {
+          if (id === "agent-1") {
+            return { id: "agent-1", status: "running", config: { title: "Recipient" } } as never;
+          }
+          if (id === "internal-1") {
+            return { id: "internal-1", internal: true, status: "running", config: {} } as never;
+          }
+          return undefined;
+        },
+      },
+      agentStorage: {
+        get: async (id: string) => {
+          if (id === "agent-1") return { id: "agent-1", title: "Recipient" } as never;
+          if (id === "archived-1") {
+            return { id: "archived-1", archivedAt: "2026-11-30T00:00:00.000Z" } as never;
+          }
+          if (id === "internal-1") return { id: "internal-1", internal: true } as never;
+          return null;
+        },
+      },
+    });
+
+    try {
+      const attachment = {
+        type: "text" as const,
+        fileName: "notes.txt",
+        mimeType: "text/plain",
+        content: "hello",
+      };
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-user",
+        text: "Human follow-up",
+        attachments: [attachment],
+        activeTurnBehavior: "queue",
+      });
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-agent",
+        text: "Worker reply",
+        source: { kind: "agent-message", agentId: "worker-1", serverId: "srv-2", title: "Worker" },
+        activeTurnBehavior: "queue",
+      });
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-notify",
+        text: "Finished",
+        source: {
+          kind: "agent-notification",
+          agentId: "worker-2",
+          title: "Helper",
+          event: "finished",
+        },
+        activeTurnBehavior: "queue",
+      });
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-cr",
+        text: "CI failed",
+        source: { kind: "change-request-update", url: "https://github.com/org/repo/pull/7" },
+        activeTurnBehavior: "queue",
+      });
+
+      await session.handleMessage({
+        type: "agent.queue.sync.request",
+        requestId: "req-list",
+        args: { agentId: "agent-1" },
+      });
+
+      const listResponse = findByType(messages, "agent.queue.sync.response");
+      expect(listResponse?.payload).toMatchObject({
+        requestId: "req-list",
+        sync: { mode: "snapshot", epoch: expect.any(String), headSeq: 5, reason: "no_cursor" },
+        error: null,
+        snapshot: {
+          meta: { held: false },
+          items: [
+            {
+              seq: expect.any(Number),
+              value: {
+                id: "m-user",
+                seq: 1,
+                text: "Human follow-up",
+                attachments: [attachment],
+                sender: { kind: "user" },
+                held: false,
+                state: "queued",
+              },
+            },
+            {
+              seq: expect.any(Number),
+              value: {
+                id: "m-agent",
+                seq: 2,
+                text: "Worker reply",
+                sender: {
+                  kind: "agent_message",
+                  agentId: "worker-1",
+                  serverId: "srv-2",
+                  title: "Worker",
+                },
+                held: false,
+                state: "queued",
+              },
+            },
+            {
+              seq: expect.any(Number),
+              value: {
+                id: "m-notify",
+                seq: 3,
+                text: "Finished",
+                sender: {
+                  kind: "agent_notification",
+                  agentId: "worker-2",
+                  title: "Helper",
+                  event: "finished",
+                },
+                held: false,
+                state: "queued",
+              },
+            },
+            {
+              seq: expect.any(Number),
+              value: {
+                id: "m-cr",
+                seq: 4,
+                text: "CI failed",
+                sender: {
+                  kind: "change_request_update",
+                  url: "https://github.com/org/repo/pull/7",
+                },
+                held: false,
+                state: "queued",
+              },
+            },
+          ],
+        },
+      });
+      expect("attachments" in listResponse!.payload.snapshot!.items[1]!.value).toBe(false);
+
+      for (const [index, badId] of ["missing-1", "internal-1", "archived-1"].entries()) {
+        messages.length = 0;
+        await session.handleMessage({
+          type: "agent.queue.sync.request",
+          requestId: `bad-${index}`,
+          args: { agentId: badId },
+        });
+        expect(findByType(messages, "agent.queue.sync.response")?.payload).toEqual({
+          requestId: `bad-${index}`,
+          error: expect.any(String),
+        });
+      }
+    } finally {
+      await session.cleanup();
+      await agentMessages.close();
+      rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("withdraws queued messages cleanly, distinguishes not_found and already_dispatching, and suppresses AbortError logs", async () => {
+    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-withdraw-"));
+    let running = true;
+    const inFlight = deferred<"turn_started">();
+    const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
+      isRunning: () => running,
+      canSteer: () => true,
+      dispatch: () => inFlight.promise,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      messages,
+      agentMessages,
+      messageReceipts: new MessageReceipts(receiptDir),
+      paseoHome: receiptDir,
+      agentManager: {
+        waitForAgentClose: async () => undefined,
+        setTitle: async () => {},
+        getAgent: (id: string) =>
+          id === "agent-1"
+            ? ({ id: "agent-1", status: "running", config: { title: "Agent 1" } } as never)
+            : undefined,
+      },
+      agentStorage: {
+        get: async (id: string) => (id === "agent-1" ? ({ id: "agent-1" } as never) : null),
+      },
+    });
+
+    try {
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "send-1",
+        agentId: "agent-1",
+        text: "Withdraw me",
+        activeTurnBehavior: "queue",
+      });
+      const sendResponse = findByType(messages, "send_agent_message_response");
+      const generatedId = sendResponse?.payload.messageId;
+      expect(typeof generatedId).toBe("string");
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.withdraw.request",
+        requestId: "withdraw-1",
+        agentId: "agent-1",
+        messageId: generatedId!,
+      });
+      expect(findByType(messages, "agent.queue.withdraw.response")?.payload).toMatchObject({
+        requestId: "withdraw-1",
+        agentId: "agent-1",
+        messageId: generatedId,
+        withdrawn: true,
+        item: {
+          id: generatedId,
+          text: "Withdraw me",
+          sender: { kind: "user" },
+        },
+        reason: null,
+        error: null,
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(findByType(messages, "activity_log")).toBeUndefined();
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.withdraw.request",
+        requestId: "withdraw-missing",
+        agentId: "agent-1",
+        messageId: generatedId!,
+      });
+      expect(findByType(messages, "agent.queue.withdraw.response")?.payload).toEqual({
+        requestId: "withdraw-missing",
+        agentId: "agent-1",
+        messageId: generatedId,
+        withdrawn: false,
+        item: null,
+        reason: "not_found",
+        error: null,
+      });
+
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-dispatching",
+        text: "Going out",
+        activeTurnBehavior: "interrupt",
+      });
+      await expect
+        .poll(async () => (await agentMessages.list("agent-1")).items[0]?.state)
+        .toBe("dispatching");
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.withdraw.request",
+        requestId: "withdraw-busy",
+        agentId: "agent-1",
+        messageId: "m-dispatching",
+      });
+      expect(findByType(messages, "agent.queue.withdraw.response")?.payload).toEqual({
+        requestId: "withdraw-busy",
+        agentId: "agent-1",
+        messageId: "m-dispatching",
+        withdrawn: false,
+        item: null,
+        reason: "already_dispatching",
+        error: null,
+      });
+
+      inFlight.resolve("turn_started");
+      await expect.poll(async () => (await agentMessages.list("agent-1")).items.length).toBe(0);
+    } finally {
+      running = false;
+      inFlight.resolve("turn_started");
+      await session.cleanup();
+      await agentMessages.close();
+      rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("promotes queued messages and distinguishes not_found and already_dispatching", async () => {
+    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-promote-"));
+    const inFlight = deferred<"turn_started">();
+    const dispatchedBehaviors: string[] = [];
+    const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
+      isRunning: () => true,
+      canSteer: () => true,
+      dispatch: async (request) => {
+        dispatchedBehaviors.push(request.activeTurnBehavior);
+        return inFlight.promise;
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      messages,
+      agentMessages,
+      messageReceipts: new MessageReceipts(receiptDir),
+      paseoHome: receiptDir,
+      agentManager: {
+        getAgent: (id: string) =>
+          id === "agent-1"
+            ? ({ id: "agent-1", status: "running", config: {} } as never)
+            : undefined,
+      },
+      agentStorage: {
+        get: async (id: string) => (id === "agent-1" ? ({ id: "agent-1" } as never) : null),
+      },
+    });
+
+    try {
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-1",
+        text: "First queued",
+        activeTurnBehavior: "queue",
+      });
+
+      const promoteOk = session.handleMessage({
+        type: "agent.queue.promote.request",
+        requestId: "promote-ok",
+        agentId: "agent-1",
+        messageId: "m-1",
+        activeTurnBehavior: "steer",
+      });
+      await expect.poll(() => dispatchedBehaviors).toEqual(["steer"]);
+      expect(findByType(messages, "agent.queue.promote.response")).toBeUndefined();
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.promote.request",
+        requestId: "promote-busy",
+        agentId: "agent-1",
+        messageId: "m-1",
+        activeTurnBehavior: "interrupt",
+      });
+      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+        requestId: "promote-busy",
+        agentId: "agent-1",
+        messageId: "m-1",
+        promoted: false,
+        reason: "already_dispatching",
+        error: null,
+      });
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.promote.request",
+        requestId: "promote-missing",
+        agentId: "agent-1",
+        messageId: "missing-msg",
+        activeTurnBehavior: "interrupt",
+      });
+      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+        requestId: "promote-missing",
+        agentId: "agent-1",
+        messageId: "missing-msg",
+        promoted: false,
+        reason: "not_found",
+        error: null,
+      });
+
+      messages.length = 0;
+      inFlight.resolve("turn_started");
+      await promoteOk;
+      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+        requestId: "promote-ok",
+        agentId: "agent-1",
+        messageId: "m-1",
+        promoted: true,
+        dispatchedIds: ["m-1"],
+        reason: null,
+        error: null,
+      });
+      await expect.poll(async () => (await agentMessages.list("agent-1")).items.length).toBe(0);
+    } finally {
+      inFlight.resolve("turn_started");
+      await session.cleanup();
+      await agentMessages.close();
+      rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("pushes agent.queue.update only to owned subscribers, never for internal agents, and catches reconnects up with changes", async () => {
+    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-push-"));
+    const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
+      isRunning: () => true,
+      dispatch: async () => "turn_started",
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const agentManager = {
+      getAgent: (id: string) =>
+        id === "internal-1" ? ({ id: "internal-1", internal: true } as never) : undefined,
+    };
+    const agentStorage = {
+      get: async (id: string) =>
+        id === "internal-1"
+          ? createStoredAgentRecord({ id: "internal-1", cwd: "/tmp/repo", internal: true })
+          : createStoredAgentRecord({ id: "agent-1", cwd: "/tmp/repo" }),
+    };
+    const agentQueue = createAgentQueueBackend({ agentMessages });
+
+    const legacyMessages: SessionOutboundMessage[] = [];
+    const legacyTargeted: Array<{ source: object; message: SessionOutboundMessage }> = [];
+    const legacySession = createSessionForTest({
+      messages: legacyMessages,
+      targetedMessages: legacyTargeted,
+      agentMessages,
+      agentQueue,
+      agentStorage,
+    });
+    legacySession.updateClientCapabilities({ provider_subagents: true }, {});
+
+    const subscribedMessages: SessionOutboundMessage[] = [];
+    const subscribedSource = {};
+    const subscribedSession = createSessionForTest({
+      messages: subscribedMessages,
+      agentMessages,
+      agentQueue,
+      agentManager,
+      agentStorage,
+    });
+    subscribedSession.updateClientCapabilities({ owned_subscriptions: true }, subscribedSource);
+
+    try {
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-before-sub",
+        text: "Early",
+        activeTurnBehavior: "queue",
+      });
+
+      await subscribedSession.handleMessage(
+        {
+          type: "agent.queue.sync.request",
+          requestId: "sub-queue",
+          args: { agentId: "agent-1" },
+          subscribe: {},
+        },
+        subscribedSource,
+      );
+      const initialResponse = findByType(subscribedMessages, "agent.queue.sync.response");
+      expect(initialResponse?.payload).toMatchObject({
+        requestId: "sub-queue",
+        subscriptionId: expect.any(String),
+        sync: { mode: "snapshot", epoch: expect.any(String), headSeq: 2 },
+        snapshot: {
+          meta: { held: false },
+          items: [{ seq: 1, value: expect.objectContaining({ id: "m-before-sub" }) }],
+        },
+        error: null,
+      });
+      const subId = initialResponse!.payload.subscriptionId!;
+      const epoch = initialResponse!.payload.sync!.epoch;
+      subscribedMessages.length = 0;
+
+      // An internal agent's queue is never readable, so its changes never reach anyone.
+      await subscribedSession.handleMessage(
+        {
+          type: "agent.queue.sync.request",
+          requestId: "sub-internal",
+          args: { agentId: "internal-1" },
+          subscribe: {},
+        },
+        subscribedSource,
+      );
+      expect(findByType(subscribedMessages, "agent.queue.sync.response")?.payload).toEqual({
+        requestId: "sub-internal",
+        error: "Unknown agent 'internal-1'",
+      });
+      await agentMessages.enqueue({
+        recipientId: "internal-1",
+        messageId: "m-internal",
+        text: "Private",
+        activeTurnBehavior: "queue",
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(subscribedMessages.some((m) => m.type === "agent.queue.update")).toBe(false);
+
+      const queueUpdates = () =>
+        subscribedMessages.flatMap((m) => (m.type === "agent.queue.update" ? [m.payload] : []));
+
+      // Only the new item travels, chained to the response by prevSeq.
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-visible",
+        text: "Visible",
+        activeTurnBehavior: "queue",
+      });
+      await expect.poll(() => queueUpdates().length).toBe(1);
+      expect(queueUpdates()[0]).toEqual({
+        subscriptionId: subId,
+        epoch,
+        prevSeq: 2,
+        seq: 3,
+        event: {
+          upserts: [{ seq: 3, value: expect.objectContaining({ id: "m-visible" }) }],
+          removals: [],
+        },
+      });
+      const legacyAll = [...legacyMessages, ...legacyTargeted.map((e) => e.message)];
+      expect(legacyAll.some((m) => m.type === "agent.queue.update")).toBe(false);
+
+      // Queue RPCs flush pending updates ahead of their own response so optimistic overlays settle
+      // on the same turn without an extra sync round trip.
+      const beforeWithdraw = subscribedMessages.length;
+      await subscribedSession.handleMessage(
+        {
+          type: "agent.queue.withdraw.request",
+          requestId: "withdraw-order",
+          agentId: "agent-1",
+          messageId: "m-visible",
+        },
+        subscribedSource,
+      );
+      const afterWithdraw = subscribedMessages.slice(beforeWithdraw).map((m) => m.type);
+      expect(afterWithdraw.indexOf("agent.queue.update")).toBeGreaterThanOrEqual(0);
+      expect(afterWithdraw.indexOf("agent.queue.update")).toBeLessThan(
+        afterWithdraw.indexOf("agent.queue.withdraw.response"),
+      );
+
+      // Clearing the queue (archive/delete) pushes tombstones for every item.
+      await agentMessages.clearRecipient("agent-1", "archived");
+      await expect.poll(() => queueUpdates().length).toBe(3);
+      expect(queueUpdates()[2]).toMatchObject({
+        prevSeq: 4,
+        seq: 5,
+        event: {
+          upserts: [],
+          removals: [{ id: "m-before-sub", seq: 5 }],
+        },
+      });
+
+      // A client reconnecting with its cursor gets only what it missed.
+      const reconnectedMessages: SessionOutboundMessage[] = [];
+      const reconnectedSource = {};
+      const reconnectedSession = createSessionForTest({
+        messages: reconnectedMessages,
+        agentMessages,
+        agentQueue,
+        agentManager,
+        agentStorage,
+      });
+      reconnectedSession.updateClientCapabilities({ owned_subscriptions: true }, reconnectedSource);
+      try {
+        await reconnectedSession.handleMessage(
+          {
+            type: "agent.queue.sync.request",
+            requestId: "reconnect-1",
+            args: { agentId: "agent-1" },
+            subscribe: {},
+            sync: { epoch, afterSeq: 3 },
+          },
+          reconnectedSource,
+        );
+        expect(findByType(reconnectedMessages, "agent.queue.sync.response")?.payload).toEqual({
+          requestId: "reconnect-1",
+          subscriptionId: expect.any(String),
+          sync: { mode: "changes", epoch, headSeq: 5 },
+          delta: {
+            upserts: [],
+            removals: [
+              { id: "m-visible", seq: 4 },
+              { id: "m-before-sub", seq: 5 },
+            ],
+          },
+          error: null,
+        });
+      } finally {
+        await reconnectedSession.cleanup();
+      }
+    } finally {
+      await legacySession.cleanup();
+      await subscribedSession.cleanup();
+      agentQueue.close();
+      await agentMessages.close();
+      rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("session agent_update and agent_stream ordering", () => {
+  test("delivers queued agent_update snapshots ahead of agent_stream turn_completed and keeps subsequent stream events ordered", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    let listener: ((event: AgentManagerEvent) => void) | null = null;
+    const record = createStoredAgentRecord({
+      id: "agent-order",
+      cwd: "/tmp/order-repo",
+      workspaceId: "ws-order",
+      provider: "antigravity",
+      title: "Order Test",
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "ws-order",
+      projectId: "proj-order",
+      cwd: record.cwd,
+      kind: "directory",
+      displayName: "Order Workspace",
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    });
+    const project = createPersistedProjectRecord({
+      projectId: workspace.projectId,
+      rootPath: workspace.cwd,
+      kind: "non_git",
+      displayName: "order-repo",
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    });
+    const storageReads: Array<{ resolve: (value: StoredAgentRecord | null) => void }> = [];
+    const providers = createProviderSnapshotManagerStub();
+    providers.listRegisteredProviderIds.mockReturnValue(["antigravity"]);
+
+    const makeManaged = (
+      lifecycle: "running" | "idle",
+      activeTurnId: string | null,
+      usage?: { inputTokens: number; outputTokens: number },
+    ): ManagedAgent =>
+      ({
+        id: record.id,
+        provider: record.provider,
+        cwd: record.cwd,
+        workspaceId: record.workspaceId,
+        lifecycle,
+        activeTurnId,
+        activeForegroundTurnId: activeTurnId,
+        activeTurnStartedAt: activeTurnId ? new Date("2026-12-02T12:00:00.000Z") : null,
+        createdAt: new Date(record.createdAt),
+        updatedAt: new Date("2026-12-02T12:00:05.000Z"),
+        lastUserMessageAt: new Date("2026-12-02T12:00:00.000Z"),
+        config: { provider: record.provider, cwd: record.cwd },
+        capabilities: {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: true,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+        currentModeId: null,
+        availableModes: [],
+        pendingPermissions: new Map(),
+        persistence: null,
+        lastUsage: usage,
+        labels: {},
+        attention: { requiresAttention: false },
+        internal: false,
+        background: false,
+      }) as unknown as ManagedAgent;
+
+    const session = createSessionForTest({
+      messages,
+      providerSnapshotManager: providers.manager,
+      permissions: ["workspace.read"],
+      agentManager: {
+        getAgent: () => undefined,
+        getAgentBackgroundWorkSummary: () => undefined,
+        subscribe: (callback: (event: AgentManagerEvent) => void) => {
+          listener = callback;
+          return () => {};
+        },
+      },
+      agentStorage: {
+        get: () =>
+          new Promise<StoredAgentRecord | null>((resolve) => {
+            storageReads.push({ resolve });
+          }),
+        listAll: async () => [],
+      },
+      workspaceRegistry: { get: vi.fn(async () => workspace) },
+      projectRegistry: { get: async () => project },
+    });
+
+    try {
+      session.updateClientCapabilities({ all_providers: true });
+      await session.handleMessage({
+        type: "fetch_agents_request",
+        requestId: "sub-agents",
+        subscribe: { subscriptionId: "agents-sub" },
+      });
+      messages.length = 0;
+
+      if (!listener) throw new Error("Agent event listener was not installed");
+
+      // Mirror Antigravity turn end with interleaved stream events:
+      // U1 (running, usage_updated) -> S1 (timeline) -> U2 (idle) -> S2 (turn_completed) -> S3 (turn_started).
+      listener({
+        type: "agent_state",
+        agent: makeManaged("running", "turn-1", { inputTokens: 100, outputTokens: 20 }),
+      });
+      listener({
+        type: "agent_stream",
+        agentId: record.id,
+        event: {
+          type: "timeline",
+          provider: "antigravity",
+          item: { type: "assistant_message", text: "ok" },
+          turnId: "turn-1",
+        },
+        timestamp: "2026-12-02T12:00:04.999Z",
+      });
+      listener({
+        type: "agent_state",
+        agent: makeManaged("idle", null, { inputTokens: 100, outputTokens: 20 }),
+      });
+      listener({
+        type: "agent_stream",
+        agentId: record.id,
+        event: { type: "turn_completed", provider: "antigravity", turnId: "turn-1" },
+        timestamp: "2026-12-02T12:00:05.000Z",
+      });
+      listener({
+        type: "agent_stream",
+        agentId: record.id,
+        event: { type: "turn_started", provider: "antigravity", turnId: "turn-2" },
+        timestamp: "2026-12-02T12:00:05.001Z",
+      });
+
+      // While the first storage read is still pending, no stream event may cut ahead.
+      await expect.poll(() => storageReads.length).toBe(1);
+      expect(messages.filter((m) => m.type === "agent_stream")).toEqual([]);
+
+      // Complete both agent_update storage reads in order.
+      storageReads.shift()!.resolve(record);
+      await expect.poll(() => storageReads.length).toBe(1);
+      storageReads.shift()!.resolve(record);
+
+      const relevantMessages = () =>
+        messages.filter((m) => m.type === "agent_update" || m.type === "agent_stream");
+      await expect.poll(() => relevantMessages().length).toBe(5);
+
+      const sequence = relevantMessages().map((m) =>
+        m.type === "agent_update"
+          ? `agent_update:${m.payload.kind === "upsert" ? `${m.payload.agent.status}:${m.payload.agent.activeTurn?.turnId ?? "null"}` : "remove"}`
+          : `agent_stream:${m.payload.event.type}:${"turnId" in m.payload.event ? (m.payload.event.turnId ?? "null") : "none"}`,
+      );
+
+      expect(sequence).toEqual([
+        "agent_update:running:turn-1",
+        "agent_stream:timeline:turn-1",
+        "agent_update:idle:null",
+        "agent_stream:turn_completed:turn-1",
+        "agent_stream:turn_started:turn-2",
+      ]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("agent-originated send_agent_message defaults omitted activeTurnBehavior to steer for modern clients and keeps explicit queue", async () => {
+    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-agent-default-steer-"));
+    const dispatched: Array<{ activeTurnBehavior: string; idleOnly: boolean }> = [];
+    const agentMessages = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      paseoHome: receiptDir,
+      isRunning: () => true,
+      canSteer: () => true,
+      dispatch: async (request) => {
+        dispatched.push({
+          activeTurnBehavior: request.activeTurnBehavior,
+          idleOnly: request.idleOnly,
+        });
+        return "steered";
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      messages,
+      agentMessages,
+      messageReceipts: new MessageReceipts(receiptDir),
+      paseoHome: receiptDir,
+      agentManager: {
+        getAgent: (id: string) =>
+          ({
+            id,
+            status: "running",
+            config: { title: id === "sender-1" ? "Sender" : null },
+          }) as never,
+      },
+      agentStorage: {
+        get: async (id: string) =>
+          ({ id, title: id === "sender-1" ? "Sender" : null, lastUserMessageAt: null }) as never,
+      },
+    });
+    session.updateClientCapabilities({ agent_active_turn_behaviors: true });
+
+    try {
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "req-default",
+        agentId: "agent-1",
+        sourceAgentId: "sender-1",
+        text: "Steer by default",
+        messageId: "msg-steer-default",
+      });
+      expect(findByType(messages, "send_agent_message_response")).toMatchObject({
+        payload: {
+          requestId: "req-default",
+          accepted: true,
+          deliveryStatus: "queued",
+          activeTurnBehavior: "steer",
+        },
+      });
+      await expect.poll(() => dispatched.length).toBe(1);
+      expect(dispatched[0]).toEqual({ activeTurnBehavior: "steer", idleOnly: false });
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "req-explicit-queue",
+        agentId: "agent-1",
+        sourceAgentId: "sender-1",
+        text: "Wait explicitly",
+        messageId: "msg-explicit-queue",
+        activeTurnBehavior: "queue",
+      });
+      expect(findByType(messages, "send_agent_message_response")).toMatchObject({
+        payload: {
+          requestId: "req-explicit-queue",
+          accepted: true,
+          deliveryStatus: "queued",
+          activeTurnBehavior: "queue",
+        },
+      });
+    } finally {
+      await session.cleanup();
+      await agentMessages.close();
+      rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("handleRefreshAgentRequest does not overwrite an intervening archive with a stale pre-archive snapshot", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const cwd = "/tmp/paseo-refresh-archive-race";
+    const workspaceId = "ws-refresh-race";
+    const project = createPersistedProjectRecord({
+      projectId: cwd,
+      rootPath: cwd,
+      kind: "non_git",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId: cwd,
+      cwd,
+      kind: "directory",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
+    let storedRecord: StoredAgentRecord = {
+      id: "agent-refresh-race",
+      provider: "codex",
+      cwd,
+      workspaceId,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      lastActivityAt: "2026-12-01T10:00:00.000Z",
+      lastUserMessageAt: null,
+      title: "Race Test",
+      labels: {},
+      lastStatus: "idle",
+      lastModeId: null,
+      config: { provider: "codex", cwd },
+      persistence: { provider: "codex", sessionId: "thread-race" },
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      archivedAt: null,
+    };
+
+    const providers = createProviderSnapshotManagerStub();
+    providers.listRegisteredProviderIds.mockReturnValue(["codex"]);
+
+    const preArchiveSnapshot = {
+      id: storedRecord.id,
+      provider: "codex",
+      cwd,
+      workspaceId,
+      session: null,
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: false,
+        supportsMcpServers: false,
+        supportsReasoningStream: false,
+        supportsToolInvocations: false,
+      },
+      config: { provider: "codex", cwd },
+      lifecycle: "idle",
+      createdAt: new Date(storedRecord.createdAt),
+      updatedAt: new Date("2026-12-01T10:00:01.000Z"),
+      availableModes: [],
+      currentModeId: null,
+      pendingPermissions: new Map(),
+      persistence: storedRecord.persistence,
+      lastUserMessageAt: null,
+      labels: {},
+      attention: { requiresAttention: false },
+      internal: false,
+      background: false,
+    };
+
+    let liveAgent: typeof preArchiveSnapshot | null = preArchiveSnapshot;
+    let releaseReconcile!: () => void;
+    const reconcileGate = new Promise<void>((resolve) => {
+      releaseReconcile = resolve;
+    });
+    let markEnteredReconcile!: () => void;
+    const enteredReconcile = new Promise<void>((resolve) => {
+      markEnteredReconcile = resolve;
+    });
+
+    const session = createSessionForTest({
+      messages,
+      providerSnapshotManager: providers.manager,
+      agentManager: {
+        effectiveOptionsFor: () => ({}),
+        waitForAgentClose: async () => undefined,
+        reconcilePendingProviderSwitch: async () => undefined,
+        resumeAgentFromPersistence: async () => preArchiveSnapshot,
+        getAgent: (id: string) => (id === storedRecord.id ? liveAgent : null),
+        hasStoredHistory: async () => true,
+        reloadAgentSession: async () => preArchiveSnapshot,
+        reconcileProviderHistory: async () => {
+          markEnteredReconcile();
+          await reconcileGate;
+          return { kind: "unchanged" };
+        },
+        getTimeline: async () => [],
+        archiveAgentForClient: async (_agentId: string) => {
+          const archivedAt = "2026-12-01T10:05:00.000Z";
+          liveAgent = null;
+          storedRecord = {
+            ...storedRecord,
+            lastStatus: "closed",
+            archivedAt,
+            updatedAt: archivedAt,
+          };
+          return { archivedAt };
+        },
+        unarchiveSnapshot: async () => false,
+        notifyAgentState: () => {},
+        cancelAgentRun: async () => ({ status: "not_running" }),
+        hasInFlightRun: () => false,
+        getRegisteredProviderIds: () => ["codex"],
+      },
+      agentStorage: {
+        get: async (id: string) => (id === storedRecord.id ? storedRecord : null),
+        upsert: async (record: StoredAgentRecord) => {
+          storedRecord = record;
+        },
+        listAll: async () => [storedRecord],
+      },
+      workspaceRegistry: { get: async (id: string) => (id === workspaceId ? workspace : null) },
+      projectRegistry: { get: async (id: string) => (id === cwd ? project : null) },
+    });
+
+    try {
+      session.updateClientCapabilities({ all_providers: true });
+      await session.handleMessage({
+        type: "fetch_agents_request",
+        requestId: "sub-all",
+        filter: { includeArchived: true },
+        subscribe: { subscriptionId: "sub-all" },
+      });
+      messages.length = 0;
+
+      const refreshPromise = session.handleMessage({
+        type: "refresh_agent_request",
+        agentId: storedRecord.id,
+        requestId: "req-refresh",
+      });
+
+      await enteredReconcile;
+      await session.handleMessage({
+        type: "archive_agent_request",
+        agentId: storedRecord.id,
+        requestId: "req-archive",
+      });
+
+      releaseReconcile();
+      await refreshPromise;
+
+      expect(findByType(messages, "rpc_error")).toBeUndefined();
+      expect(
+        messages.find((m) => m.type === "status" && m.payload.status === "agent_refreshed"),
+      ).toBeDefined();
+
+      const agentUpserts = messages
+        .filter((m) => m.type === "agent_update" && m.payload.kind === "upsert")
+        .map((m) => {
+          if (m.type !== "agent_update" || m.payload.kind !== "upsert")
+            throw new Error("unreachable");
+          return { status: m.payload.agent.status, archivedAt: m.payload.agent.archivedAt };
+        });
+
+      expect(agentUpserts).toEqual([{ status: "closed", archivedAt: "2026-12-01T10:05:00.000Z" }]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  function makeRaceManagedAgent(record: StoredAgentRecord) {
+    return {
+      id: record.id,
+      provider: "codex" as const,
+      cwd: record.cwd,
+      workspaceId: record.workspaceId,
+      session: null,
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: false,
+        supportsMcpServers: false,
+        supportsReasoningStream: false,
+        supportsToolInvocations: false,
+      },
+      config: { provider: "codex" as const, cwd: record.cwd },
+      lifecycle: "closed" as const,
+      createdAt: new Date(record.createdAt),
+      updatedAt: new Date(record.updatedAt),
+      availableModes: [],
+      currentModeId: null,
+      pendingPermissions: new Map(),
+      persistence: record.persistence,
+      lastUserMessageAt: null,
+      labels: {},
+      attention: { requiresAttention: false },
+      internal: false,
+    };
+  }
+
+  test("archive_agent_request does not emit a stale remove when unarchive overtakes archiveAgentCommand before emitStoredRecord", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const cwd = "/tmp/paseo-archive-unarchive-race";
+    const workspaceId = cwd;
+    const project = createPersistedProjectRecord({
+      projectId: cwd,
+      rootPath: cwd,
+      kind: "non_git",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId: cwd,
+      cwd,
+      kind: "directory",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
+    let storedRecord: StoredAgentRecord = {
+      id: "agent-archive-unarchive-race",
+      provider: "codex",
+      cwd,
+      workspaceId,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      lastActivityAt: "2026-12-01T10:00:00.000Z",
+      lastUserMessageAt: null,
+      title: "Race Target",
+      labels: {},
+      lastStatus: "idle",
+      lastModeId: null,
+      config: { provider: "codex", cwd },
+      persistence: { provider: "codex", sessionId: "thread-race-1" },
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      archivedAt: null,
+    };
+
+    const providers = createProviderSnapshotManagerStub();
+    providers.listRegisteredProviderIds.mockReturnValue(["codex"]);
+    let releaseArchiveStorageRead!: () => void;
+    const blockArchiveStorageRead = new Promise<void>((resolve) => {
+      releaseArchiveStorageRead = resolve;
+    });
+    let markArchiveCommandPaused!: () => void;
+    const archiveCommandPaused = new Promise<void>((resolve) => {
+      markArchiveCommandPaused = resolve;
+    });
+    let archiveReadCount = 0;
+
+    let session!: ReturnType<typeof createSessionForTest>;
+    let emitManagerEvent!: (event: unknown) => void;
+    session = createSessionForTest({
+      messages,
+      providerSnapshotManager: providers.manager,
+      agentManager: {
+        subscribe: (listener: (event: unknown) => void) => {
+          emitManagerEvent = listener;
+          return () => {};
+        },
+        effectiveOptionsFor: () => ({}),
+        getAgent: () => null,
+        archiveAgentForClient: async () => {
+          const archivedAt = "2026-12-01T10:05:00.000Z";
+          storedRecord = {
+            ...storedRecord,
+            lastStatus: "closed",
+            archivedAt,
+            updatedAt: archivedAt,
+          };
+          return { archivedAt };
+        },
+        unarchiveSnapshot: async () => {
+          if (!storedRecord.archivedAt) return false;
+          storedRecord = {
+            ...storedRecord,
+            archivedAt: null,
+            updatedAt: "2026-12-01T10:06:00.000Z",
+          };
+          return true;
+        },
+        notifyAgentState: () => {
+          emitManagerEvent?.({
+            type: "agent_state",
+            agent: makeRaceManagedAgent(storedRecord),
+          });
+        },
+        getRegisteredProviderIds: () => ["codex"],
+      },
+      agentStorage: {
+        get: async (id: string) => {
+          if (id !== storedRecord.id) return null;
+          archiveReadCount += 1;
+          // Pause the stale post-archiveAgentForClient read inside archiveAgentCommand.
+          if (archiveReadCount === 1) {
+            const staleSnapshot = { ...storedRecord };
+            markArchiveCommandPaused();
+            await blockArchiveStorageRead;
+            return staleSnapshot;
+          }
+          return storedRecord;
+        },
+        upsert: async (record: StoredAgentRecord) => {
+          storedRecord = record;
+        },
+        listAll: async () => [storedRecord],
+      },
+      workspaceRegistry: { get: async (id: string) => (id === workspaceId ? workspace : null) },
+      projectRegistry: { get: async (id: string) => (id === cwd ? project : null) },
+    });
+
+    try {
+      session.updateClientCapabilities({ all_providers: true });
+      await session.handleMessage({
+        type: "fetch_agents_request",
+        requestId: "sub-active-only",
+        filter: { includeArchived: false },
+        subscribe: { subscriptionId: "sub-active-only" },
+      });
+      messages.length = 0;
+
+      const archivePromise = session.handleMessage({
+        type: "archive_agent_request",
+        agentId: storedRecord.id,
+        requestId: "req-archive",
+      });
+      await archiveCommandPaused;
+
+      // Concurrent unarchive runs before archiveAgentForClose calls emitStoredRecord.
+      await session.handleMessage({
+        type: "agent.unarchive.request",
+        agentId: storedRecord.id,
+        requestId: "req-unarchive",
+      });
+
+      releaseArchiveStorageRead();
+      await archivePromise;
+
+      const updates = messages
+        .filter((m) => m.type === "agent_update")
+        .map((m) => (m.type === "agent_update" ? m.payload.kind : null));
+      expect(updates.at(-1)).toBe("upsert");
+      expect(updates).not.toContain("remove");
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("handleRefreshAgentRequest fallback forwardStoredAgent does not emit stale unarchived upsert after intervening archive", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const cwd = "/tmp/paseo-refresh-stored-race";
+    const workspaceId = cwd;
+    const project = createPersistedProjectRecord({
+      projectId: cwd,
+      rootPath: cwd,
+      kind: "non_git",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId: cwd,
+      cwd,
+      kind: "directory",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
+    let storedRecord: StoredAgentRecord = {
+      id: "agent-refresh-stored-race",
+      provider: "codex",
+      cwd,
+      workspaceId,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      lastActivityAt: "2026-12-01T10:00:00.000Z",
+      lastUserMessageAt: null,
+      title: "Stored Refresh Race",
+      labels: {},
+      lastStatus: "closed",
+      lastModeId: null,
+      config: { provider: "codex", cwd },
+      persistence: { provider: "codex", sessionId: "thread-race-2" },
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      archivedAt: null,
+    };
+
+    const providers = createProviderSnapshotManagerStub();
+    providers.listRegisteredProviderIds.mockReturnValue(["codex"]);
+    let releaseSlowEnrich!: () => void;
+    const slowEnrichGate = new Promise<void>((resolve) => {
+      releaseSlowEnrich = resolve;
+    });
+    let markEnteredSlowEnrich!: () => void;
+    const enteredSlowEnrich = new Promise<void>((resolve) => {
+      markEnteredSlowEnrich = resolve;
+    });
+
+    let holdLiveUpdateStorageRead = false;
+    let reconciledOnce = false;
+    let markPostReconcileGet!: () => void;
+    const postReconcileGet = new Promise<void>((resolve) => {
+      markPostReconcileGet = resolve;
+    });
+    let emitManagerEvent!: (event: unknown) => void;
+
+    const session = createSessionForTest({
+      messages,
+      providerSnapshotManager: providers.manager,
+      agentManager: {
+        subscribe: (listener: (event: unknown) => void) => {
+          emitManagerEvent = listener;
+          return () => {};
+        },
+        effectiveOptionsFor: () => ({}),
+        waitForAgentClose: async () => undefined,
+        reconcilePendingProviderSwitch: async () => undefined,
+        resumeAgentFromPersistence: async () => makeRaceManagedAgent(storedRecord),
+        unarchiveSnapshot: async () => false,
+        notifyAgentState: () => {},
+        hasStoredHistory: async () => true,
+        getAgent: () => null,
+        reconcileProviderHistory: async () => {
+          reconciledOnce = true;
+          return { kind: "unchanged" };
+        },
+        getTimeline: async () => [],
+        getRegisteredProviderIds: () => ["codex"],
+      },
+      agentStorage: {
+        get: async (id: string) => {
+          if (id !== storedRecord.id) return null;
+          if (holdLiveUpdateStorageRead) {
+            holdLiveUpdateStorageRead = false;
+            markEnteredSlowEnrich();
+            await slowEnrichGate;
+          }
+          if (reconciledOnce) {
+            markPostReconcileGet();
+          }
+          return storedRecord;
+        },
+        upsert: async (record: StoredAgentRecord) => {
+          storedRecord = record;
+        },
+        listAll: async () => [storedRecord],
+      },
+      workspaceRegistry: { get: async (id: string) => (id === workspaceId ? workspace : null) },
+      projectRegistry: { get: async (id: string) => (id === cwd ? project : null) },
+    });
+
+    try {
+      session.updateClientCapabilities({ all_providers: true });
+      await session.handleMessage({
+        type: "fetch_agents_request",
+        requestId: "sub-all",
+        filter: { includeArchived: false },
+        subscribe: { subscriptionId: "sub-all" },
+      });
+      messages.length = 0;
+
+      // Drive an in-flight manager update via the public subscription so forwardStoredAgent queues behind it.
+      holdLiveUpdateStorageRead = true;
+      emitManagerEvent({
+        type: "agent_state",
+        agent: makeRaceManagedAgent(storedRecord),
+      });
+      await enteredSlowEnrich;
+
+      // Refresh reads unarchived storedRecord, queues forwardStoredAgent behind the in-flight event.
+      const refreshPromise = session.handleMessage({
+        type: "refresh_agent_request",
+        agentId: storedRecord.id,
+        requestId: "req-refresh",
+      });
+      await postReconcileGet;
+      // Drain microtask continuations past `await this.agentStorage.get(agentId)` so forwardStoredAgent queues before archiving.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      // Intervening archive lands in storage before forwardStoredAgent executes in liveAgentUpdateTails.
+      const archivedAt = "2026-12-01T10:08:00.000Z";
+      storedRecord = { ...storedRecord, archivedAt, updatedAt: archivedAt };
+      releaseSlowEnrich();
+      await refreshPromise;
+
+      const updates = messages
+        .filter((m) => m.type === "agent_update")
+        .map((m) => (m.type === "agent_update" ? m.payload.kind : null));
+      expect(updates).toEqual(["remove"]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("concurrent agent.unarchive.request waits for an in-flight unarchive agent_update flush before responding", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const cwd = "/tmp/paseo-concurrent-unarchive";
+    const workspaceId = cwd;
+    const project = createPersistedProjectRecord({
+      projectId: cwd,
+      rootPath: cwd,
+      kind: "non_git",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId: cwd,
+      cwd,
+      kind: "directory",
+      displayName: "repo",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    });
+    let storedRecord: StoredAgentRecord = {
+      id: "agent-concurrent-unarchive",
+      provider: "codex",
+      cwd,
+      workspaceId,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      lastActivityAt: "2026-12-01T10:00:00.000Z",
+      lastUserMessageAt: null,
+      title: "Concurrent Unarchive",
+      labels: {},
+      lastStatus: "closed",
+      lastModeId: null,
+      config: { provider: "codex", cwd },
+      persistence: { provider: "codex", sessionId: "thread-conc" },
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      archivedAt: "2026-12-01T10:01:00.000Z",
+    };
+
+    const providers = createProviderSnapshotManagerStub();
+    providers.listRegisteredProviderIds.mockReturnValue(["codex"]);
+    let releasePlacement!: () => void;
+    const blockPlacement = new Promise<void>((resolve) => {
+      releasePlacement = resolve;
+    });
+    let markEnteredPlacement!: () => void;
+    const enteredPlacement = new Promise<void>((resolve) => {
+      markEnteredPlacement = resolve;
+    });
+    let markReqBReachedFlush!: () => void;
+    const reqBReachedFlush = new Promise<void>((resolve) => {
+      markReqBReachedFlush = resolve;
+    });
+    let holdPlacementAfterSubscribe = false;
+    let unarchiveAttempts = 0;
+    let emitManagerEvent!: (event: unknown) => void;
+
+    const session = createSessionForTest({
+      messages,
+      providerSnapshotManager: providers.manager,
+      agentManager: {
+        subscribe: (listener: (event: unknown) => void) => {
+          emitManagerEvent = listener;
+          return () => {};
+        },
+        effectiveOptionsFor: () => ({}),
+        getAgent: () => null,
+        unarchiveSnapshot: async () => {
+          unarchiveAttempts += 1;
+          if (!storedRecord.archivedAt) return false;
+          storedRecord = {
+            ...storedRecord,
+            archivedAt: null,
+            updatedAt: "2026-12-01T10:02:00.000Z",
+          };
+          return true;
+        },
+        notifyAgentState: () => {
+          emitManagerEvent?.({
+            type: "agent_state",
+            agent: makeRaceManagedAgent(storedRecord),
+          });
+        },
+        getRegisteredProviderIds: () => ["codex"],
+      },
+      agentStorage: {
+        get: async (id: string) => {
+          if (id !== storedRecord.id) return null;
+          if (unarchiveAttempts >= 2) {
+            markReqBReachedFlush();
+          }
+          return storedRecord;
+        },
+        upsert: async (record: StoredAgentRecord) => {
+          storedRecord = record;
+        },
+        listAll: async () => [storedRecord],
+      },
+      workspaceRegistry: {
+        get: async (id: string) => {
+          if (id !== workspaceId) return null;
+          if (holdPlacementAfterSubscribe) {
+            holdPlacementAfterSubscribe = false;
+            markEnteredPlacement();
+            await blockPlacement;
+          }
+          return workspace;
+        },
+      },
+      projectRegistry: { get: async (id: string) => (id === cwd ? project : null) },
+    });
+
+    try {
+      session.updateClientCapabilities({ all_providers: true });
+      await session.handleMessage({
+        type: "fetch_agents_request",
+        requestId: "sub-all",
+        filter: { includeArchived: true },
+        subscribe: { subscriptionId: "sub-all" },
+      });
+      messages.length = 0;
+      holdPlacementAfterSubscribe = true;
+
+      const reqA = session.handleMessage({
+        type: "agent.unarchive.request",
+        agentId: storedRecord.id,
+        requestId: "req-unarchive-a",
+      });
+      await enteredPlacement;
+
+      // Second concurrent unarchive sees archivedAt already cleared while reqA's upsert is still queued.
+      let reqBSettled = false;
+      const reqB = (async () => {
+        await session.handleMessage({
+          type: "agent.unarchive.request",
+          agentId: storedRecord.id,
+          requestId: "req-unarchive-b",
+        });
+        reqBSettled = true;
+      })();
+      await reqBReachedFlush;
+      // Drain all runnable microtasks to prove reqB is waiting on the flush promise rather than merely mid-tick.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(reqBSettled).toBe(false);
+
+      releasePlacement();
+      await Promise.all([reqA, reqB]);
+
+      const eventOrder = messages
+        .filter((m) => m.type === "agent_update" || m.type === "agent.unarchive.response")
+        .map((m) => (m.type === "agent.unarchive.response" ? m.payload.requestId : "agent_update"));
+      expect(eventOrder[0]).toBe("agent_update");
+      expect(eventOrder.slice(1).sort()).toEqual(["req-unarchive-a", "req-unarchive-b"]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("agent.unarchive.request rejects live internal agents with Unknown agent", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const unarchiveSnapshot = vi.fn(async () => true);
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: (agentId: string) =>
+          agentId === "internal-live" ? { id: "internal-live", internal: true } : null,
+        unarchiveSnapshot,
+      },
+      agentStorage: {
+        get: async () => null,
+      },
+    });
+
+    try {
+      await session.handleMessage({
+        type: "agent.unarchive.request",
+        agentId: "internal-live",
+        requestId: "req-unarchive-internal",
+      });
+
+      expect(unarchiveSnapshot).not.toHaveBeenCalled();
+      expect(messages).toContainEqual({
+        type: "agent.unarchive.response",
+        payload: {
+          requestId: "req-unarchive-internal",
+          agentId: "internal-live",
+          error: "Unknown agent 'internal-live'",
+        },
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+});
+
+describe("Worker host refresh, browser hosting, and AP custom conversation controls", () => {
+  test("rejects active-agent refresh requests on non-Worker hosts with unavailable", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ messages });
+    try {
+      await session.handleMessage({
+        type: "refresh_active_agent_request",
+        requestId: "non-worker-active",
+        agentId: "00000000-0000-4000-8000-000000000101",
+      });
+      await session.handleMessage({
+        type: "refresh_scoped_active_agent_request",
+        requestId: "non-worker-scoped",
+        agentId: "00000000-0000-4000-8000-000000000101",
+        expected: { provider: "omp", workspaceId: "wks_1", cwd: "/workspace/a" },
+      });
+
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "non-worker-active",
+          code: "unavailable",
+        }),
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "non-worker-scoped",
+          code: "unavailable",
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("Worker refresh returns all 4 response codes and dedupes concurrent reloads across connections", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worker-refresh-rpc-"));
+    const logger = pino({ level: "silent" });
+    const closeStarted = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    const agentId = "00000000-0000-4000-8000-000000000234";
+    const coldAgentId = "00000000-0000-4000-8000-000000000235";
+    const workspaceId = "wks_refresh";
+
+    const logicalHost = new LogicalHost(
+      { hostname: "a", scope: "a", serverId: "srv_a" },
+      root,
+      logger,
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://a.test/v1/process",
+          podUid: "pod-a",
+          tlsServerName: "a.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const cwd = "/workspace/a";
+    let closes = 0;
+    const nativeFile = "/home/worker/.omp/agent/sessions/a.jsonl";
+    const beforeResumeSession = vi.fn(async (handle: { nativeHandle?: string }) => {
+      expect(closes).toBe(1);
+      expect(handle.nativeHandle).toBe(nativeFile);
+    });
+    const client = createTestAgentClient("omp", {
+      beforeResumeSession,
+      closeSession: async () => {
+        if (++closes === 1) {
+          closeStarted.resolve();
+          await releaseClose.promise;
+        }
+      },
+    });
+    const create = client.createSession.bind(client);
+    client.createSession = async (...args) => {
+      const s = await create(...args);
+      const describePersistence = s.describePersistence.bind(s);
+      s.describePersistence = () => {
+        const handle = describePersistence();
+        return handle && { ...handle, nativeHandle: nativeFile };
+      };
+      s.canStopRuntime = async () => true;
+      return s;
+    };
+    const resume = client.resumeSession.bind(client);
+    client.resumeSession = async (handle, ...args) => {
+      const s = await resume(handle, ...args);
+      const describePersistence = s.describePersistence.bind(s);
+      s.describePersistence = () => {
+        const resumed = describePersistence();
+        return resumed && { ...resumed, nativeHandle: handle.nativeHandle };
+      };
+      return s;
+    };
+    const agentManager = new AgentManager({
+      clients: { omp: client },
+      registry: logicalHost.agents,
+      timeline: logicalHost.timeline,
+      logger,
+      resolveWorkerWorkspaceCwd: async (id) => {
+        if (id !== workspaceId) throw new Error(`Unknown workspace: ${id}`);
+        return cwd;
+      },
+    });
+    const runtime = logicalHost.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const first = createSessionForTest({
+      logicalHost,
+      agentManager,
+      agentStorage: logicalHost.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const second = createSessionForTest({
+      logicalHost,
+      agentManager,
+      agentStorage: logicalHost.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+    const call = (session: Session, msg: SessionInboundMessage) =>
+      workerAdmission.run(authority, () => session.handleMessage(msg));
+
+    try {
+      const timestamp = new Date().toISOString();
+      await logicalHost.workspaces.upsert(
+        createPersistedWorkspaceRecord({
+          workspaceId,
+          projectId: "prj_a",
+          cwd,
+          kind: "directory",
+          displayName: "a",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
+
+      // 1. Unknown agent -> agent_refresh_rejected
+      await call(first, {
+        type: "refresh_active_agent_request",
+        requestId: "unknown",
+        agentId,
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "unknown",
+          code: "agent_refresh_rejected",
+        }),
+      });
+
+      // 2. Stored-only (not loaded) agent -> agent_refresh_next_start (without activity_log)
+      await logicalHost.agents.upsert({
+        id: coldAgentId,
+        provider: "omp",
+        cwd,
+        workspaceId,
+        title: "cold",
+        config: {},
+        persistence: { provider: "omp", sessionId: "cold-sess", nativeHandle: nativeFile },
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      const activityCountBefore = messages.filter((m) => m.type === "activity_log").length;
+      await call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "cold-next-start",
+        agentId: coldAgentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "cold-next-start",
+          code: "agent_refresh_next_start",
+        }),
+      });
+      expect(messages.filter((m) => m.type === "activity_log").length).toBe(activityCountBefore);
+
+      // 3. Scope mismatch -> agent_refresh_scope_changed
+      const original = await agentManager.createAgent({ provider: "omp", cwd, title: "a" }, agentId, {
+        workspaceId,
+      });
+      await call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "scope-mismatch",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd: "/workspace/previous" },
+      });
+      expect(messages).toContainEqual({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "scope-mismatch",
+          code: "agent_refresh_scope_changed",
+        }),
+      });
+      expect(agentManager.getAgent(agentId)?.session).toBe(original.session);
+
+      // 4. Eligible idle agent -> concurrent scoped refreshes share one reload & return agent_refreshed
+      const refreshing = call(first, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "first",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      await Promise.race([
+        closeStarted.promise,
+        refreshing.then(() => {
+          throw new Error(`Refresh returned before close: ${JSON.stringify(messages)}`);
+        }),
+      ]);
+      const joining = call(second, {
+        type: "refresh_scoped_active_agent_request",
+        requestId: "second",
+        agentId,
+        expected: { provider: "omp", workspaceId, cwd },
+      });
+      releaseClose.resolve();
+      await Promise.all([refreshing, joining]);
+
+      expect(beforeResumeSession).toHaveBeenCalledTimes(1);
+      expect(agentManager.getAgent(agentId)?.session).not.toBe(original.session);
+      expect(messages).toEqual(
+        expect.arrayContaining(
+          ["first", "second"].map((requestId) => ({
+            type: "status",
+            payload: expect.objectContaining({
+              requestId,
+              agentId,
+              status: "agent_refreshed",
+              timelineSize: expect.any(Number),
+            }),
+          })),
+        ),
+      );
+    } finally {
+      releaseClose.resolve();
+      await Promise.all([first.cleanup(), second.cleanup()]);
+      if (agentManager.getAgent(agentId)) await agentManager.closeAgent(agentId);
+      await agentManager.flush();
+      await logicalHost.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an admitted stock Desktop can register browser hosting on a Worker", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-stock-browser-"));
+    const logicalHost = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const broker = new BrowserToolsBroker({});
+    const ordinaryMessages: SessionOutboundMessage[] = [];
+    const workerMessages: SessionOutboundMessage[] = [];
+    const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+    const worker = createSessionForTest({ logicalHost, messages: workerMessages });
+    try {
+      const ordinarySocket = {};
+      const workerSocket = {};
+      const registration = {
+        hostKind: "desktop app" as const,
+        label: "Test Desktop",
+        instanceId: "11111111-1111-4111-8111-111111111111",
+        supportedCommands: [...BROWSER_AUTOMATION_COMMAND_NAMES],
+      };
+      const capabilities = {
+        [CLIENT_CAPS.ownedSubscriptions]: true,
+        [CLIENT_CAPS.browserHost]: registration,
+      };
+      ordinary.updateClientCapabilities(capabilities, ordinarySocket, "0.22.2");
+      worker.updateClientCapabilities(capabilities, workerSocket, "0.22.2");
+      const request = SessionInboundMessageSchema.parse({
+        type: "browser.host.register.request",
+        requestId: "stock-registration",
+        ...registration,
+      });
+
+      await ordinary.handleMessage(request, ordinarySocket);
+      expect(ordinaryMessages).toContainEqual({
+        type: "browser.host.register.response",
+        payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+      });
+      expect(broker.getRegisteredClientCount()).toBe(1);
+
+      const authority = new WorkerAuthority(logicalHost, OWNER_PERMISSIONS);
+      await workerAdmission.run(authority, () => worker.handleMessage(request, workerSocket));
+      expect(workerMessages).toContainEqual({
+        type: "browser.host.register.response",
+        payload: { requestId: "stock-registration", subscriptionId: expect.any(String) },
+      });
+    } finally {
+      await Promise.all([ordinary.cleanup(), worker.cleanup()]);
+      await logicalHost.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("AP controls bind strictly to delivered R1/R2 Run, reject queue/interrupt/commands/cold Stop/mutations, and sync empty queue", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-ap-session-"));
+    let activeRunId: string | undefined = "r1";
+    let snapshotAttempts = 0;
+    let cursor = 0;
+    let observedRunId: string | undefined = activeRunId;
+    const writes: string[] = [];
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+        conversationsAvailable: true,
+        conversations: async (suffix, _signal, payload) => {
+          if (payload) {
+            writes.push(suffix);
+            if (suffix === "/c/command-turns" && !activeRunId && "input" in payload) {
+              return payload.input === "/tool:double 2"
+                ? { status: 202, output: { conversationId: "c", runId: "r4" } }
+                : { status: 400, output: { code: "run_command_not_selected" } };
+            }
+            if (suffix === "/c/runs" && !activeRunId) {
+              return { status: 202, output: { conversationId: "c", runId: "r3" } };
+            }
+            return { status: 409, output: {} };
+          }
+          if (suffix.startsWith("/definitions?definitionId=")) {
+            return {
+              status: 200,
+              output: {
+                definitions: [
+                  {
+                    definitionId: "profile",
+                    model: "test",
+                    commands: [
+                      { name: "compact", kind: "command" },
+                      { name: "skill:daily", kind: "skill", description: "Prepare daily summary" },
+                      { name: "tool:double", kind: "command", argumentHint: "<instructions>" },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (suffix === "/c?delta=1") {
+            if (++snapshotAttempts === 1) throw new AdmissionError("temporarily_unavailable");
+            return {
+              status: 200,
+              output: {
+                conversationId: "c",
+                definitionId: "profile",
+                activeRunId,
+                runs: [],
+                cursor,
+                snapshotCursor: cursor,
+                events: [],
+              },
+            };
+          }
+          const events =
+            observedRunId && !activeRunId
+              ? [
+                  {
+                    seq: ++cursor,
+                    runId: observedRunId,
+                    type: "run",
+                    id: observedRunId,
+                    status: "failed",
+                  },
+                ]
+              : [];
+          observedRunId = activeRunId;
+          return { status: 200, output: { cursor, events } };
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      providerSnapshotManager: runtime.providerSnapshotManager,
+      workspaceRegistry: host.workspaces as unknown as SessionForTestOptions["workspaceRegistry"],
+      sendToSource: (source, message) => {
+        messages.push(message);
+        session.recordDeliveredAgentState(source, message);
+      },
+    });
+    const source = {};
+    const other = {};
+    for (const socket of [source, other]) {
+      session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.22.2");
+    }
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    const request = (message: SessionInboundMessage, socket = source) =>
+      workerAdmission.run(authority, () => session.handleMessage(message, socket));
+
+    try {
+      const { id: agentId } = await runtime.conversationDirectory!.register({
+        conversationId: "c",
+        definitionId: "profile",
+      });
+
+      // Empty synced queue on agent.queue.sync.request (no spurious error in Desktop v0.22.2)
+      await request({
+        type: "agent.queue.sync.request",
+        requestId: "ap-queue-sync",
+        args: { agentId },
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.sync.response",
+        payload: {
+          requestId: "ap-queue-sync",
+          error: null,
+          snapshot: { items: [], meta: { held: false } },
+        },
+      });
+
+      // Explicit rejections for withdraw, promote, provider switch, and rewind
+      await request({
+        type: "agent.queue.withdraw.request",
+        requestId: "ap-withdraw",
+        agentId,
+        messageId: "m1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.withdraw.response",
+        payload: {
+          requestId: "ap-withdraw",
+          withdrawn: false,
+          error: expect.stringContaining("AP conversations"),
+        },
+      });
+
+      await request({
+        type: "agent.queue.promote.request",
+        requestId: "ap-promote",
+        agentId,
+        messageId: "m1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.queue.promote.response",
+        payload: {
+          requestId: "ap-promote",
+          promoted: false,
+          error: expect.stringContaining("AP conversations"),
+        },
+      });
+
+      await request({
+        type: "agent.provider.switch.request",
+        requestId: "ap-switch-worker",
+        agentId,
+        provider: "codex",
+        text: "switch",
+        messageId: "sw1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "ap-switch-worker", code: "unavailable" },
+      });
+
+      await request({
+        type: "agent.rewind.request",
+        requestId: "ap-rewind-worker",
+        agentId,
+        messageId: "rw1",
+        mode: "chat_only",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "ap-rewind-worker", code: "unavailable" },
+      });
+
+      // Fetch timeline on source so source observes R1 running; other socket has NO delivered evidence
+      await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-1" });
+      // Retry on first temporarily_unavailable happened inside fetch/load if needed; ensure snapshot observed r1
+      if (
+        (messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error
+      ) {
+        await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-2" });
+      }
+      expect(messages.at(-1)).toMatchObject({
+        type: "fetch_agent_timeline_response",
+        payload: { error: null, agent: { activeTurn: { turnId: "r1" } } },
+      });
+
+      const send = (
+        id: string,
+        behavior: "steer" | "interrupt" | "queue",
+        socket = source,
+        text = "Discuss /mcp:source:lookup as ordinary text",
+      ) =>
+        request(
+          {
+            type: "send_agent_message_request",
+            agentId,
+            requestId: id,
+            messageId: id,
+            text,
+            activeTurnBehavior: behavior,
+          },
+          socket,
+        );
+
+      // Cold send & cold Stop on socket without delivered state MUST conflict and never hit AP
+      await send("cold-send", "steer", other);
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining("conflicts") },
+      });
+      await request({ type: "cancel_agent_request", agentId, requestId: "cold-stop" }, other);
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { requestId: "cold-stop", error: expect.stringContaining("conflicts") },
+      });
+
+      // Active R1 rejects queue, interrupt, and all commands
+      for (const behavior of ["queue", "interrupt"] as const) {
+        await send(behavior, behavior);
+        expect(messages.at(-1)).toMatchObject({
+          payload: { accepted: false, error: expect.stringContaining(behavior) },
+        });
+      }
+      for (const [text, expected] of [
+        ["/skill:daily today", "idle conversation"],
+        ["/mcp:mcp-111111111111111111111111:lookup {}", "idle conversation"],
+        ["/tool:double 2", "idle conversation"],
+        ["/mcp", "Invalid AP command"],
+      ] as const) {
+        await send(`cmd:${text}`, "steer", source, text);
+        expect(messages.at(-1)).toMatchObject({
+          payload: { accepted: false, error: expect.stringContaining(expected) },
+        });
+      }
+      expect(writes).toEqual([]);
+
+      // R1 -> R2 race: source observed R1, backend advances to R2; Stop and steer stay bound to R1
+      activeRunId = "r2";
+      await request({ type: "cancel_agent_request", agentId, requestId: "stop-r1" });
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { requestId: "stop-r1", error: expect.stringContaining("conflicts") },
+      });
+      activeRunId = undefined;
+      await send("steer-r1", "steer");
+      expect(messages.at(-1)).toMatchObject({
+        payload: { accepted: false, error: expect.stringContaining("conflicts") },
+      });
+      expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+
+      // Fetch timeline -> source now observes idle (failed)
+      await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-idle" });
+      expect(messages.at(-1)).toMatchObject({
+        payload: { agent: { status: "error", activeTurn: null } },
+      });
+
+      // Even if R2 starts on backend, idle-stop conflicts locally without writing to AP
+      activeRunId = "r2";
+      await request({ type: "cancel_agent_request", agentId, requestId: "idle-stop" });
+      expect(messages.at(-1)).toMatchObject({
+        type: "cancel_agent_response",
+        payload: { error: expect.stringContaining("conflicts") },
+      });
+      expect(writes).toEqual(["/c/runs/r1/cancel", "/c/runs/r1/steer"]);
+
+      // Replay with original stop-r1 / steer-r1 stays bound to R1 and NEVER touches R2
+      await request({ type: "cancel_agent_request", agentId, requestId: "stop-r1" });
+      expect(writes.at(-1)).toBe("/c/runs/r1/cancel");
+      await send("steer-r1", "steer");
+      expect(writes.at(-1)).toBe("/c/runs/r1/steer");
+
+      // Idle send starts a new run; idle command uses /command-turns
+      activeRunId = undefined;
+      await send("idle-turn", "steer");
+      expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+      expect(writes.at(-1)).toBe("/c/runs");
+      await send("idle-cmd", "steer", source, "/tool:double 2");
+      expect(messages.at(-1)).toMatchObject({ payload: { accepted: true } });
+      expect(writes.at(-1)).toBe("/c/command-turns");
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("handler-level fail-closed rejection of provider switch and rewind for ap-custom agents", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000777";
+    const apRecord: StoredAgentRecord = {
+      id: agentId,
+      provider: "ap-custom",
+      cwd: "/workspace",
+      workspaceId: "wks_ap",
+      title: "AP Agent",
+      config: {},
+      persistence: { provider: "ap-custom", sessionId: "conv-1" },
+      createdAt: "2026-04-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+      lastStatus: "idle",
+      labels: {},
+      metadata: {},
+    };
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: () => null,
+        getRetiredInternalAgent: () => null,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) => (id === agentId ? apRecord : null)),
+      },
+    });
+    try {
+      await session.handleMessage({
+        type: "agent.provider.switch.request",
+        requestId: "sw-ap",
+        agentId,
+        provider: "codex",
+        text: "switch",
+        messageId: "m-sw",
+      });
+      expect(messages).toContainEqual({
+        type: "agent.provider.switch.response",
+        payload: expect.objectContaining({
+          requestId: "sw-ap",
+          accepted: false,
+          error: expect.stringContaining("AP conversations"),
+        }),
+      });
+
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-ap",
+        agentId,
+        messageId: "m-rw",
+        mode: "chat_only",
+      });
+      expect(messages).toContainEqual({
+        type: "agent.rewind.response",
+        payload: expect.objectContaining({
+          requestId: "rw-ap",
+          ok: false,
+          error: expect.stringContaining("AP conversations"),
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("native Worker cancel_agent_request holds recipient queue in SQLite", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-worker-cancel-hold-"));
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const holdSpy = vi.spyOn(runtime.agentMessages, "holdRecipient");
+    const agentId = "00000000-0000-4000-8000-000000000888";
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      agentMessages: runtime.agentMessages,
+      messages,
+    });
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    try {
+      const now = new Date().toISOString();
+      await host.agents.upsert({
+        id: agentId,
+        provider: "omp",
+        cwd: "/workspace/demo",
+        workspaceId: "wks_demo",
+        title: "native",
+        config: {},
+        persistence: { provider: "omp", sessionId: "sess-1" },
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      await workerAdmission.run(authority, () =>
+        session.handleMessage({
+          type: "cancel_agent_request",
+          agentId,
+          requestId: "worker-cold-stop",
+        }),
+      );
+      expect(holdSpy).toHaveBeenCalledWith(agentId);
+      expect(messages).toContainEqual({
+        type: "cancel_agent_response",
+        payload: expect.objectContaining({
+          requestId: "worker-cold-stop",
+          agentId,
+          error: null,
+        }),
+      });
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

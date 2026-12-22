@@ -103,8 +103,13 @@ export async function expectQueuedMessageButton(page: Page): Promise<void> {
   });
 }
 
+/** The composer's Stop button. Queued rows also have a Cancel button, so match the whole name. */
+export function agentStopButton(page: Page) {
+  return page.getByRole("button", { name: /^(stop|canceling) agent$/i });
+}
+
 export async function cancelAgent(page: Page): Promise<void> {
-  const stopButton = page.getByRole("button", { name: /stop|cancel/i }).first();
+  const stopButton = agentStopButton(page).first();
   await expect(stopButton).toBeVisible({ timeout: 10_000 });
   await stopButton.click();
 }
@@ -173,24 +178,50 @@ export async function attachFileFromMenu(
   await (await chooserPromise).setFiles(file);
 }
 
-export async function dropFileOnComposer(
-  page: Page,
-  file: { name: string; mimeType: string; buffer: Buffer },
-): Promise<void> {
-  const dataTransfer = await page.evaluateHandle(
-    ({ name, mimeType, base64 }) => {
-      const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
-      const droppedFile = new File([bytes], name, { type: mimeType });
+interface TransferFile {
+  name: string;
+  mimeType: string;
+  buffer: Buffer;
+}
+
+function createFileTransfer(page: Page, files: TransferFile[]) {
+  return page.evaluateHandle(
+    (entries) => {
       const transfer = new DataTransfer();
-      transfer.items.add(droppedFile);
+      for (const { name, mimeType, base64 } of entries) {
+        const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+        transfer.items.add(new File([bytes], name, { type: mimeType }));
+      }
       return transfer;
     },
-    {
-      name: file.name,
-      mimeType: file.mimeType,
-      base64: file.buffer.toString("base64"),
-    },
+    files.map(({ name, mimeType, buffer }) => ({
+      name,
+      mimeType,
+      base64: buffer.toString("base64"),
+    })),
   );
+}
+
+export async function pasteFilesIntoComposer(page: Page, files: TransferFile[]): Promise<boolean> {
+  const clipboardData = await createFileTransfer(page, files);
+  try {
+    const input = composerInput(page);
+    await input.focus();
+    return await input.evaluate((element, transfer) => {
+      const event = new ClipboardEvent("paste", {
+        clipboardData: transfer,
+        bubbles: true,
+        cancelable: true,
+      });
+      return !element.dispatchEvent(event);
+    }, clipboardData);
+  } finally {
+    await clipboardData.dispose();
+  }
+}
+
+export async function dropFileOnComposer(page: Page, file: TransferFile): Promise<void> {
+  const dataTransfer = await createFileTransfer(page, [file]);
 
   const composerRoot = page.getByTestId("message-input-root").filter({ visible: true }).first();
   await expect(composerRoot).toBeVisible({ timeout: 10_000 });
@@ -200,7 +231,7 @@ export async function dropFileOnComposer(
   await dataTransfer.dispose();
 }
 
-/** Hover to reveal the X button (hidden until hover on desktop web), then click by accessible label. */
+/** Remove an attachment through its X button, found by accessible label. */
 export async function removeAttachmentPill(
   page: Page,
   pillTestId: string,
@@ -300,9 +331,7 @@ export async function startRunningMockAgent(
   await page.goto(agentUrl);
   await expectComposerVisible(page);
   await client.sendAgentMessage(agent.id, opts.prompt);
-  await expect(page.getByRole("button", { name: /stop|cancel/i }).first()).toBeVisible({
-    timeout: 30_000,
-  });
+  await expect(agentStopButton(page).first()).toBeVisible({ timeout: 30_000 });
   return {
     client,
     repo,
@@ -338,13 +367,15 @@ export async function openGithubWorkspace(
   await waitForTabBar(page);
   return {
     cleanup: async () => {
-      await client.removeProject(workspace.projectId).catch(() => undefined);
+      if (workspace.projectId) {
+        await client.removeProject(workspace.projectId).catch(() => undefined);
+      }
       await client.close().catch(() => undefined);
     },
   };
 }
 
-const COMPOSER_TEST_IMAGE_BASE64 =
+export const COMPOSER_TEST_IMAGE_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 export async function attachComposerTestImage(page: Page): Promise<void> {
@@ -464,6 +495,12 @@ export async function queueComposerWithButton(page: Page): Promise<void> {
 export async function configureComposerQueueSend(page: Page): Promise<void> {
   await page.addInitScript(() =>
     localStorage.setItem("@paseo:app-settings", JSON.stringify({ sendBehavior: "queue" })),
+  );
+}
+
+export async function configureComposerInterruptSend(page: Page): Promise<void> {
+  await page.addInitScript(() =>
+    localStorage.setItem("@paseo:app-settings", JSON.stringify({ sendBehavior: "interrupt" })),
   );
 }
 
@@ -593,27 +630,33 @@ export async function roundTripComposerTabBeforePaint(
   expect(result.focused, "returning on touch must leave the composer unfocused").toBe(false);
 }
 
-/** Paste both clipboard representations through the browser's normal paste command. */
-export async function pasteRichTextIntoComposer({
+/** Paste the supplied clipboard formats through the browser's normal paste command. */
+export async function pasteClipboardIntoComposer({
   page,
   html,
   text,
+  png,
 }: {
   page: Page;
-  html: string;
-  text: string;
+  html?: string;
+  text?: string;
+  png?: Buffer;
 }): Promise<void> {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.evaluate(
-    async ({ html: richHtml, text: plainText }) => {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          "text/html": new Blob([richHtml], { type: "text/html" }),
-          "text/plain": new Blob([plainText], { type: "text/plain" }),
-        }),
-      ]);
+    async ({ text: plainText, html: richHtml, pngBase64 }) => {
+      const formats: Record<string, Blob> = {};
+      if (plainText !== undefined)
+        formats["text/plain"] = new Blob([plainText], { type: "text/plain" });
+      if (richHtml !== undefined)
+        formats["text/html"] = new Blob([richHtml], { type: "text/html" });
+      if (pngBase64 !== undefined) {
+        const bytes = Uint8Array.from(atob(pngBase64), (char) => char.charCodeAt(0));
+        formats["image/png"] = new Blob([bytes], { type: "image/png" });
+      }
+      await navigator.clipboard.write([new ClipboardItem(formats)]);
     },
-    { html, text },
+    { text, html, pngBase64: png?.toString("base64") },
   );
   await composerInput(page).press("ControlOrMeta+v");
 }

@@ -1,6 +1,10 @@
 import type { z } from "zod";
+import type { DaemonPermission } from "@getpaseo/protocol/messages";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import type { WorkerAuthority } from "../../paseo-admission.js";
+import type { PaseoToolGroup, PaseoToolScope } from "./tool-metadata.js";
+
+export type { PaseoToolGroup, PaseoToolScope };
 
 export class PaseoToolInputError extends Error {
   readonly status = 400;
@@ -21,6 +25,8 @@ export interface PaseoToolExecutionContext {
   /** Undefined leaves mode selection to the catalog. Null preserves provider-native defaults. */
   workerChildModeId?: string | null;
   sendUpdate?: (update: PaseoToolResult) => void;
+  /** Tells the caller the tool is still working. Absent when the caller did not ask for progress. */
+  notifyProgress?: () => void;
 }
 
 export interface PaseoToolResult {
@@ -39,6 +45,9 @@ export interface PaseoToolConfig {
 export interface PaseoToolDefinition extends PaseoToolConfig {
   name: string;
   description: string;
+  group: PaseoToolGroup;
+  scope: PaseoToolScope;
+  permission: DaemonPermission;
   handler: (input: unknown, context: PaseoToolExecutionContext) => Promise<PaseoToolResult>;
 }
 

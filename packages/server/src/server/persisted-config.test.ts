@@ -22,6 +22,7 @@ import {
   savePersistedConfig,
   savePersistedConfigAsync,
 } from "./persisted-config.js";
+import { BUILTIN_TOOL_METADATA } from "./agent/tools/tool-metadata.js";
 import { PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "./private-files.js";
 
 const MODE_MASK = 0o777;
@@ -1091,28 +1092,117 @@ describe("speech provider config normalization", () => {
 });
 
 test.each([
-  ["goose", "goose"],
-  ["goose", "/opt/bin/goose"],
-  ["hermes", "hermes"],
-  ["hermes", "/opt/bin/hermes"],
-])("migrates the legacy %s entry and preserves command overrides (%s acp)", (provider, binary) => {
-  const command = [binary, "acp"];
-  const overrides = {
-    enabled: false,
-    label: `My ${provider}`,
-    env: { PROVIDER_ENV: "value" },
-    models: [{ id: "primary", label: "Primary" }],
-    additionalModels: [{ id: "secondary", label: "Secondary" }],
-  };
-  const parsed = PersistedConfigSchema.parse({
-    agents: {
-      providers: {
-        [provider]: { ...overrides, extends: "acp", description: "Old description", command },
+  ["goose", ["goose", "acp"], true],
+  ["goose", ["/opt/bin/goose", "acp"], false],
+  ["hermes", ["hermes", "acp"], true],
+  ["hermes", ["/opt/bin/hermes", "acp"], false],
+  ["mistral-vibe", ["vibe-acp"], true],
+  ["mistral-vibe", ["/opt/bin/vibe-acp"], false],
+] as const)(
+  "migrates the legacy %s entry and preserves command overrides (%j)",
+  (provider, command, isDefaultCommand) => {
+    const overrides = {
+      enabled: false,
+      label: `My ${provider}`,
+      env: { PROVIDER_ENV: "value" },
+      models: [{ id: "primary", label: "Primary" }],
+      additionalModels: [{ id: "secondary", label: "Secondary" }],
+    };
+    const parsed = PersistedConfigSchema.parse({
+      agents: {
+        providers: {
+          [provider]: { ...overrides, extends: "acp", description: "Old description", command },
+        },
       },
-    },
-  });
-  expect(parsed.agents?.providers?.[provider]).toEqual({
-    ...overrides,
-    ...(binary === provider ? {} : { command }),
-  });
+    });
+    expect(parsed.agents?.providers?.[provider]).toEqual({
+      ...overrides,
+      ...(isDefaultCommand ? {} : { command }),
+    });
+  },
+);
+
+test("loadPersistedConfig normalizes legacy mistral-vibe ACP entry in memory without rewriting config.json on disk", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "paseo-config-vibe-migration-"));
+  try {
+    const originalRaw =
+      JSON.stringify(
+        {
+          agents: {
+            providers: {
+              "mistral-vibe": {
+                extends: "acp",
+                label: "Mistral Vibe",
+                description: "Mistral's open-source coding assistant",
+                command: ["vibe-acp"],
+                env: { VIBE_HOME: "/custom/vibe" },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n";
+    writeFileSync(path.join(home, "config.json"), originalRaw, { mode: 0o600 });
+
+    const loaded = loadPersistedConfig(home);
+    expect(loaded.agents?.providers?.["mistral-vibe"]).toEqual({
+      label: "Mistral Vibe",
+      env: { VIBE_HOME: "/custom/vibe" },
+    });
+    // Disk file remains untouched so rolling back to an older daemon preserves extends: "acp".
+    expect(readFileSync(path.join(home, "config.json"), "utf8")).toBe(originalRaw);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadPersistedConfig migrates legacy provider paseoTools.workerBrowser into disabledTools", () => {
+  const home = createTempHome();
+  try {
+    const browserTools = Object.entries(BUILTIN_TOOL_METADATA)
+      .filter(([, meta]) => meta.group === "browser")
+      .map(([name]) => name);
+    expect(browserTools.length).toBeGreaterThan(0);
+
+    writeFileSync(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        agents: {
+          providers: {
+            codex: {
+              paseoTools: {
+                enabled: true,
+                disabledTools: ["list_hosts", browserTools[0]],
+                workerBrowser: false,
+              },
+            },
+            omp: {
+              paseoTools: {
+                workerBrowser: true,
+              },
+            },
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const loaded = loadPersistedConfig(home);
+    const providers = loaded.agents?.providers as
+      | Record<string, { paseoTools?: Record<string, unknown> }>
+      | undefined;
+
+    expect(providers?.codex?.paseoTools).toEqual({
+      enabled: true,
+      disabledTools: ["list_hosts", ...browserTools],
+    });
+    expect(providers?.codex?.paseoTools).not.toHaveProperty("workerBrowser");
+
+    expect(providers?.omp?.paseoTools).toEqual({});
+    expect(providers?.omp?.paseoTools).not.toHaveProperty("workerBrowser");
+    expect(providers?.omp?.paseoTools?.disabledTools).toBeUndefined();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

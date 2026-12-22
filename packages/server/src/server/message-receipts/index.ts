@@ -10,6 +10,8 @@ const ReceiptSchema = z.object({
   agentId: z.string(),
 });
 const ConversationBinding = z.object({ fingerprint: z.string(), runId: z.string().nullable() });
+
+export type MessageReceiptState = "none" | "pending" | "completed" | "conflict";
 interface SendMessageInput {
   agentId: string;
   messageId: string;
@@ -17,11 +19,29 @@ interface SendMessageInput {
   /**
    * Delivers the message. It awaits `beforeDispatch` immediately before the provider can receive
    * the message; a failure before that call proves nothing was submitted and leaves no receipt.
+   * Returning `"queued"` hands delivery ownership to the queue, so no completed receipt is written
+   * until `complete` is called on dispatch.
    */
-  send: (beforeDispatch: () => Promise<void>) => Promise<void>;
+  send: (beforeDispatch: () => Promise<void>) => Promise<"queued" | void>;
 }
 
-export const fingerprintMessageRequest = digest;
+interface AcceptMessageInput {
+  agentId: string;
+  messageId: string;
+  request: unknown;
+  /** Saves the message with its new owner. */
+  admit: () => Promise<void>;
+  /** When true, persist a v0.18.2-compatible durable `pending` receipt upon admission. */
+  persistPending?: boolean;
+}
+
+/** The identity `send` and `accept` compare a retried request against. */
+export function fingerprintRequest(request: unknown): string {
+  return digest(request);
+}
+
+/** Alias matching v0.18.2 worker message receipt fingerprinting. */
+export const fingerprintMessageRequest = fingerprintRequest;
 
 /** Owns message delivery receipts; creation is owned by CreationService. */
 export class MessageReceipts {
@@ -29,94 +49,140 @@ export class MessageReceipts {
   constructor(private readonly directory: string) {}
 
   send(input: SendMessageInput): Promise<void> {
-    // Preserve the existing on-disk identity and shape across daemon upgrades.
-    const key = digest(["send", input.agentId, input.messageId]);
-    const previous = this.pending.get(key);
-    const result = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() =>
-      this.sendOnce(key, input),
+    const key = receiptKey(input);
+    return this.exclusive(key, () => this.sendOnce(key, input));
+  }
+
+  /**
+   * Hands a message to an owner that delivers it later. A delivered message is not handed over
+   * again, and no receipt is written until that owner calls `complete`.
+   */
+  accept(input: AcceptMessageInput): Promise<void> {
+    const key = receiptKey(input);
+    return this.exclusive(key, async () => {
+      const fingerprint = digest(input.request);
+      if (await this.isDelivered(key, fingerprint)) return;
+      await input.admit();
+      if (input.persistPending) {
+        await writeJsonFileAtomic(this.file(key), {
+          fingerprint,
+          agentId: input.agentId,
+          state: "pending",
+        });
+      }
+    });
+  }
+
+  /** Records the delivery of an accepted message, so a client's retry reads as done. */
+  complete(input: { agentId: string; messageId: string; fingerprint: string }): Promise<void> {
+    const { agentId, fingerprint } = input;
+    const key = receiptKey(input);
+    return this.exclusive(key, () =>
+      writeJsonFileAtomic(this.file(key), { fingerprint, agentId, state: "completed" }),
     );
-    this.pending.set(key, result);
-    void result
-      .finally(() => {
-        if (this.pending.get(key) === result) this.pending.delete(key);
-      })
-      .catch(() => undefined);
-    return result;
   }
 
-  /** Queue admission and dispatch are separate lifetimes on a Central Worker. */
-  async beginQueued(
-    agentId: string,
-    messageId: string,
-    fingerprint: string,
-    reserve: () => void | Promise<void>,
-  ): Promise<boolean> {
-    const file = this.sendFile(agentId, messageId);
-    if (await this.completed(file, fingerprint)) return false;
-    await reserve();
-    await writeJsonFileAtomic(file, { fingerprint, agentId, state: "pending" });
-    return true;
+  /**
+   * Records a durable `pending` receipt for an attempted delivery without downgrading an already
+   * completed receipt. Keeps the exact v0.18.2 JSON shape for rollback compatibility.
+   */
+  markPending(agentId: string, messageId: string, fingerprint: string): Promise<void> {
+    const key = receiptKey({ agentId, messageId });
+    return this.exclusive(key, async () => {
+      const existing = await readReceipt(this.file(key));
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+        if (existing.state === "completed") return;
+      }
+      await writeJsonFileAtomic(this.file(key), { fingerprint, agentId, state: "pending" });
+    });
   }
 
-  completeQueued(agentId: string, messageId: string, fingerprint: string): Promise<void> {
-    return writeJsonFileAtomic(this.sendFile(agentId, messageId), {
-      fingerprint,
-      agentId,
-      state: "completed",
+  /** Inspects the persisted receipt state for `(agentId, messageId)` against `fingerprint`. */
+  getState(agentId: string, messageId: string, fingerprint: string): Promise<MessageReceiptState> {
+    const key = receiptKey({ agentId, messageId });
+    return this.exclusive(key, async () => {
+      const existing = await readReceipt(this.file(key));
+      if (!existing) return "none";
+      if (existing.fingerprint !== fingerprint) return "conflict";
+      return existing.state;
     });
   }
 
   /** Called inside the Host send lane for this request identity. AP owns the operation receipt. */
-  async bindConversationRun(input: {
+  bindConversationRun(input: {
     agentId: string;
     messageId: string;
     operation: "send" | "stop";
     text?: string;
     capture: () => Promise<string | null>;
   }): Promise<string | null> {
-    const file = path.join(
-      this.directory,
-      `${digest(["ap-conversation", input.operation, input.agentId, input.messageId])}.json`,
-    );
-    const fingerprint = digest(input.text ?? null);
-    const saved = await readFile(file, "utf8").catch((error: unknown) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
-      throw error;
+    const key = digest(["ap-conversation", input.operation, input.agentId, input.messageId]);
+    return this.exclusive(key, async () => {
+      const file = this.file(key);
+      const fingerprint = digest(input.text ?? null);
+      const saved = await readFile(file, "utf8").catch((error: unknown) => {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (saved !== null) {
+        const binding = ConversationBinding.parse(JSON.parse(saved));
+        if (binding.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+        return binding.runId;
+      }
+      const runId = await input.capture();
+      await writeJsonFileAtomic(file, { fingerprint, runId });
+      return runId;
     });
-    if (saved !== null) {
-      const binding = ConversationBinding.parse(JSON.parse(saved));
-      if (binding.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
-      return binding.runId;
-    }
-    const runId = await input.capture();
-    await writeJsonFileAtomic(file, { fingerprint, runId });
-    return runId;
   }
 
-  private sendFile(agentId: string, messageId: string): string {
-    return path.join(this.directory, `${digest(["send", agentId, messageId])}.json`);
+  /** One operation per message at a time. */
+  private exclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.pending.get(key);
+    const result = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(action);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pending.set(key, tail);
+    void tail.finally(() => {
+      if (this.pending.get(key) === tail) this.pending.delete(key);
+    });
+    return result;
   }
 
-  private async completed(file: string, fingerprint: string): Promise<boolean> {
-    const existing = await readReceipt(file);
+  private file(key: string): string {
+    return path.join(this.directory, `${key}.json`);
+  }
+
+  private async isDelivered(key: string, fingerprint: string): Promise<boolean> {
+    const existing = await readReceipt(this.file(key));
     if (!existing) return false;
     if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
     if (existing.state === "completed") return true;
+    // A provider may have accepted the message before its receipt was committed.
     throw new Error("agent_request_outcome_unknown");
   }
 
   private async sendOnce(key: string, input: SendMessageInput): Promise<void> {
-    const file = path.join(this.directory, `${key}.json`);
+    const file = this.file(key);
     const fingerprint = digest(input.request);
-    if (await this.completed(file, fingerprint)) return;
+    if (await this.isDelivered(key, fingerprint)) return;
     const receipt = { fingerprint, agentId: input.agentId };
     let pending: Promise<void> | null = null;
-    await input.send(() => {
+    const outcome = await input.send(() => {
       pending ??= writeJsonFileAtomic(file, { ...receipt, state: "pending" });
       return pending;
     });
-    await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
+    if (outcome !== "queued") {
+      await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
+    }
   }
+}
+
+// Preserve the existing on-disk identity and shape across daemon upgrades.
+function receiptKey(input: { agentId: string; messageId: string }): string {
+  return digest(["send", input.agentId, input.messageId]);
 }
 
 async function readReceipt(file: string): Promise<z.infer<typeof ReceiptSchema> | null> {

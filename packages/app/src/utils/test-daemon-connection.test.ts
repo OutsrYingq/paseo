@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
-import { DaemonAuthenticationError } from "@getpaseo/client/internal/daemon-client";
+import {
+  DaemonAuthenticationError,
+  DaemonHelloRejectedError,
+} from "@getpaseo/client/internal/daemon-client";
 import type { DaemonConnectionDependencies, DaemonProbeClient } from "./test-daemon-connection";
 import { createHostLogger } from "@/runtime/host-logger";
 
@@ -335,6 +338,37 @@ describe("test-daemon-connection connectToDaemon", () => {
     ).rejects.toMatchObject({
       message: "Incorrect password",
       authFailureReason: "incorrect_password",
+      helloRejection: { reason: "incorrect_password", accepts: ["password"] },
+    });
+  });
+
+  it("propagates non-password hello.rejected refusals via getConnectionHelloRejection", async () => {
+    const { connectToDaemon, getConnectionAuthFailureReason, getConnectionHelloRejection } =
+      await import("./test-daemon-connection");
+    probe.failNextConnection(
+      new DaemonHelloRejectedError({
+        reason: "pairing_required",
+        accepts: ["invite"],
+        message: "Pair again",
+      }),
+      "Connection refused (pairing_required)",
+    );
+
+    const error = await connectToDaemon(
+      {
+        id: "direct:lan:6767",
+        type: "directTcp",
+        endpoint: "lan:6767",
+      },
+      {},
+      probe.deps,
+    ).catch((caught: unknown) => caught);
+
+    expect(getConnectionAuthFailureReason(error)).toBeNull();
+    expect(getConnectionHelloRejection(error)).toEqual({
+      reason: "pairing_required",
+      accepts: ["invite"],
+      message: "Pair again",
     });
   });
 
@@ -355,5 +389,57 @@ describe("test-daemon-connection connectToDaemon", () => {
     ).rejects.toMatchObject({
       message: "Transport error",
     });
+  });
+
+  it("uses resolved app client identity instead of hardcoding mobile on probe-adopted connections", async () => {
+    const { buildClientConfig } = await import("./test-daemon-connection");
+    const { resolveDesktopClientIdentity } = await import("@/devices/client-info-parsers");
+    const config = await buildClientConfig(
+      {
+        id: "relay:test",
+        type: "relay",
+        relayEndpoint: "relay.paseo.sh:443",
+        daemonPublicKeyB64: "pubkey",
+      },
+      "srv_probe_test",
+      {},
+      {
+        ...probe.deps,
+        resolveClientIdentity: () =>
+          resolveDesktopClientIdentity({
+            platform: "darwin",
+            deviceName: "Mo-MacBook-Pro",
+            osVersion: "15.3.1",
+            browserHostLabel: "Mo-MacBook-Pro · Window 1 (A1B2C3)",
+          }),
+      },
+    );
+    expect(config.clientType).toBe("browser");
+    expect(config.clientInfo).toMatchObject({
+      appKind: "desktop",
+      platform: "macos",
+      name: "Mo-MacBook-Pro",
+      osName: "macOS",
+      osVersion: "15.3.1",
+    });
+  });
+
+  it("dials routeId in relay websocket URL when present on RelayHostConnection", async () => {
+    const { buildClientConfig } = await import("./test-daemon-connection");
+    const routeId = "rt-2nrmx77olntinarpfhkhs7win5pheswrd3tjcup6foc3uqkiz4dq";
+    const config = await buildClientConfig(
+      {
+        id: "relay:wss:relay.paseo.sh:443",
+        type: "relay",
+        relayEndpoint: "relay.paseo.sh:443",
+        useTls: true,
+        daemonPublicKeyB64: "pubkey",
+        routeId,
+      },
+      "srv_probe_test",
+      {},
+      probe.deps,
+    );
+    expect(new URL(config.url).searchParams.get("serverId")).toBe(routeId);
   });
 });

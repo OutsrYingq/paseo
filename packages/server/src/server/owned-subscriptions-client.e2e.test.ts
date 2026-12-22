@@ -1,26 +1,28 @@
+import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { get } from "node:https";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import pino from "pino";
 import { WebSocket } from "ws";
 import {
   DaemonClient as PublicDaemonClient,
   type WebSocketLike,
 } from "@getpaseo/client/internal/daemon-client";
+import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { expect, test, vi } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
-import { DaemonClient } from "./test-utils/daemon-client.js";
-import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { get } from "node:https";
-import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import pino from "pino";
-import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
+import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
+import { AgentManager, type ManagedAgent } from "./agent/agent-manager.js";
 import { parseStoredAgentRecord } from "./agent/agent-storage.js";
-import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
-import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
-import { PaseoAdmissionClient } from "./paseo-admission.js";
 import { ApConversations } from "./ap-conversations.js";
+import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
+import { fingerprintRequest, MessageReceipts } from "./message-receipts/index.js";
+import { PaseoAdmissionClient } from "./paseo-admission.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import { Session } from "./session.js";
+import { DaemonClient } from "./test-utils/daemon-client.js";
+import { createPaseoAdmissionFixture } from "./test-utils/paseo-admission-fixture.js";
+import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -41,7 +43,7 @@ test("two SDK facades own combined agent lists and disposal preserves the other 
     await client.connect();
     const agent = await admin.createAgent({
       provider: "codex",
-      cwd: daemon.staticDir,
+      cwd: daemon.workDir,
       title: "Before",
       labels: { role: "orchestrator" },
     });
@@ -151,7 +153,7 @@ test("a restored public SDK timeline leaves missed history to the consumer", asy
     await observer.connect();
     const agent = await actor.createAgent({
       provider: "codex",
-      cwd: daemon.staticDir,
+      cwd: daemon.workDir,
       title: "Reconnect review",
     });
     const handle = api.agents.ref(agent.id);
@@ -192,7 +194,7 @@ test("a restored public SDK timeline leaves missed history to the consumer", asy
 });
 
 test("a missing accepted Run receipt is uncertain while an HTTP conflict stays a rejection", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-ap-receipt-"));
+  const root = await createTempDir("paseo-ap-receipt-", { cleanup: "manual" });
   const cp = await createPaseoAdmissionFixture(root);
   try {
     let status = 202;
@@ -216,12 +218,12 @@ test("a missing accepted Run receipt is uncertain while an HTTP conflict stays a
     await expect(send()).rejects.toThrow("conflicts with its current state");
   } finally {
     await cp.close();
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 });
 
 test("an unattached Worker generation retires after its last accepted operation settles", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-worker-drain-"));
+  const root = await createTempDir("paseo-worker-drain-", { cleanup: "manual" });
   const cp = await createPaseoAdmissionFixture(root);
   const hosts = new CentralWorkerHosts(
     await PaseoAdmissionClient.create(cp.config),
@@ -258,12 +260,12 @@ test("an unattached Worker generation retires after its last accepted operation 
     work.resolve();
     await hosts.close();
     await cp.close();
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 });
 
 test("the Worker state stream retires released hosts and reclaims only permanently purged state", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-worker-purge-"));
+  const root = await createTempDir("paseo-worker-purge-", { cleanup: "manual" });
   const cp = await createPaseoAdmissionFixture(root);
   const client = await PaseoAdmissionClient.create(cp.config);
   const hosts = new CentralWorkerHosts(client, root, pino({ level: "silent" }));
@@ -277,34 +279,59 @@ test("the Worker state stream retires released hosts and reclaims only permanent
   };
   const other = { ...worker, workerId: "ctr-00000000000b", serverId: "srv_00000000000b" };
   const binding = {
+    podUid: "a",
     workspaceId: "work",
     cwd: "/workspace/work",
-    workspaceCreatedAt: "1",
-    agentCreatedAt: "1",
+    workspaceCreatedAt: "2026-01-01T00:00:00.000Z",
+    agentCreatedAt: "2026-01-01T00:00:00.000Z",
   };
+  const heldRow = (id: string, text: string) => ({
+    recipientId: "agent",
+    id,
+    enqueuedAt: "2026-01-01T00:00:00.000Z",
+    text,
+    attachments: [],
+    source: null,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: true,
+    workerBinding: binding,
+  });
   try {
     cp.workers.set("a.test", worker);
     cp.workers.set("b.test", other);
     const first = await hosts.admit("a.test", worker.password, signal);
     const second = await hosts.admit("b.test", other.password, signal);
-    const queue = first.host.workerSends;
-    const key = first.host.workerSendKey("agent");
-    const otherKey = second.host.workerSendKey("agent");
-    for (let i = 0; i < 1023; i++) {
-      queue.reserve(key, binding, {
-        recipientId: "agent",
-        messageId: `${i}`,
-        prompt: "held",
-      }).state = "held";
+    for (const admitted of [first, second]) {
+      await admitted.host.workspaces.upsert(
+        createPersistedWorkspaceRecord({
+          workspaceId: binding.workspaceId,
+          projectId: "prj_work",
+          cwd: binding.cwd,
+          kind: "directory",
+          displayName: "Work",
+          title: "Work",
+          createdAt: binding.workspaceCreatedAt,
+          updatedAt: binding.workspaceCreatedAt,
+        }),
+      );
+      await admitted.host.agents.upsert(
+        parseStoredAgentRecord({
+          id: "agent",
+          workspaceId: binding.workspaceId,
+          cwd: binding.cwd,
+          provider: "codex",
+          title: "Agent",
+          createdAt: binding.agentCreatedAt,
+          updatedAt: binding.agentCreatedAt,
+          lastStatus: "idle",
+        }),
+      );
     }
-    const otherEntry = queue.reserve(otherKey, binding, {
-      recipientId: "agent",
-      messageId: "0",
-      prompt: "unrelated",
-    });
-    otherEntry.state = "held";
-    const canReserve = () =>
-      queue.reserve(otherKey, binding, { recipientId: "agent", messageId: "next", prompt: "next" });
+    await first.host.agentMessageQueueStore.enqueue(heldRow("held-a", "held on a"));
+    await second.host.agentMessageQueueStore.enqueue(heldRow("held-b", "held on b"));
+
     const savedHome = join(root, "logical-hosts", `host-${worker.workerId}`);
     const savedFile = join(savedHome, "marker");
     await mkdir(savedHome, { recursive: true });
@@ -315,23 +342,34 @@ test("the Worker state stream retires released hosts and reclaims only permanent
     expect(await readFile(savedFile, "utf8")).toBe("preserved");
     expect(second.host.signal.aborted).toBe(false);
     first.release();
-    expect(canReserve).toThrow("queue is full");
+
+    // Waking the released Worker preserves its per-host SQLite held queue.
     cp.workers.set("a.test", { ...worker, target: { ...worker.target, podUid: "a-woken" } });
     const woken = await hosts.admit("a.test", worker.password, signal);
-    expect(woken.host.workerSends.get(key)?.size).toBe(1023);
+    const wokenRows = await woken.host.agentMessageQueueStore.listByRecipient("agent");
+    expect(wokenRows.map((row) => row.id)).toEqual(["held-a"]);
     woken.release();
 
+    // Permanently deleting Host A purges its directory (including paseo.db) while leaving Host B intact.
     cp.disconnectWorkerStateStreams();
     cp.workers.delete("a.test");
-    await expect.poll(() => queue.get(key), { timeout: 5_000 }).toBeUndefined();
-    await expect(readFile(savedFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-    expect(queue.get(otherKey)?.get("0")).toBe(otherEntry);
-    expect(canReserve().state).toBe("live");
+    await expect
+      .poll(
+        () =>
+          readFile(savedFile, "utf8").then(
+            () => "exists",
+            (err: NodeJS.ErrnoException) => err.code,
+          ),
+        { timeout: 5_000 },
+      )
+      .toBe("ENOENT");
+    const otherRows = await second.host.agentMessageQueueStore.listByRecipient("agent");
+    expect(otherRows.map((row) => row.id)).toEqual(["held-b"]);
     second.release();
   } finally {
     await hosts.close();
     await cp.close();
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 });
 
@@ -354,7 +392,7 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
       password: passwordB,
     },
   ] as const;
-  const root = await mkdtemp(join(tmpdir(), "paseo-logical-hosts-"));
+  const root = await createTempDir("paseo-logical-hosts-", { cleanup: "manual" });
   const cp = await createPaseoAdmissionFixture(root);
   const listenerTLSDirectory = join(root, "central-listener-tls");
   await cp.workerCertificate(listenerTLSDirectory, "workerops");
@@ -374,7 +412,7 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
   const options = {
     paseoAdmission: { ...cp.config, listenerTLSDirectory },
     paseoHomeRoot: root,
-    staticDir: root,
+    workDir: root,
     cleanup: false,
   };
   const workspaceId = "wks_shared";
@@ -393,7 +431,7 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
     const client = new PublicDaemonClient({
       url: `wss://127.0.0.1:${port}/ws`,
       clientId,
-      appVersion: "0.18.2",
+      appVersion: "0.22.2",
       password,
       reconnect: { enabled: false },
       webSocketFactory: (url, socketOptions) => {
@@ -426,54 +464,58 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
         },
       });
       const scope = new LogicalHost(entry, join(root, ".paseo"), pino({ level: "silent" }));
-      const cwd = "/workspace";
-      await scope.projects.upsert(
-        createPersistedProjectRecord({
-          projectId,
-          kind: "non_git",
-          rootPath: cwd,
-          displayName: entry.hostname,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        }),
-      );
-      await scope.workspaces.upsert(
-        createPersistedWorkspaceRecord({
-          workspaceId,
-          projectId,
-          cwd,
-          kind: "directory",
-          displayName: entry.hostname,
-          title: entry.hostname,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        }),
-      );
-      await scope.agents.upsert(
-        parseStoredAgentRecord({
-          id: agentId,
-          workspaceId,
-          cwd,
-          provider: "codex",
-          title: entry.hostname,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-          lastStatus: "idle",
-        }),
-      );
-      await scope.agents.upsert(
-        parseStoredAgentRecord({
-          id: archivedAgentId,
-          workspaceId,
-          cwd,
-          provider: "codex",
-          title: "Earlier conversation",
-          createdAt: timestamp,
-          updatedAt: timestamp,
-          archivedAt: timestamp,
-          lastStatus: "closed",
-        }),
-      );
+      try {
+        const cwd = "/workspace";
+        await scope.projects.upsert(
+          createPersistedProjectRecord({
+            projectId,
+            kind: "non_git",
+            rootPath: cwd,
+            displayName: entry.hostname,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          }),
+        );
+        await scope.workspaces.upsert(
+          createPersistedWorkspaceRecord({
+            workspaceId,
+            projectId,
+            cwd,
+            kind: "directory",
+            displayName: entry.hostname,
+            title: entry.hostname,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          }),
+        );
+        await scope.agents.upsert(
+          parseStoredAgentRecord({
+            id: agentId,
+            workspaceId,
+            cwd,
+            provider: "codex",
+            title: entry.hostname,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            lastStatus: "idle",
+          }),
+        );
+        await scope.agents.upsert(
+          parseStoredAgentRecord({
+            id: archivedAgentId,
+            workspaceId,
+            cwd,
+            provider: "codex",
+            title: "Earlier conversation",
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            archivedAt: timestamp,
+            lastStatus: "closed",
+          }),
+        );
+      } finally {
+        await scope.close();
+      }
     }
     const aSockets: WebSocket[] = [];
     const a = makeClient(daemon.port, "a.test", passwordA, "same-client", aSockets);
@@ -500,9 +542,15 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
     expect(a.getLastServerInfoMessage()?.sourceId).not.toBe(b.getLastServerInfoMessage()?.sourceId);
     const workerFeatures = a.getLastServerInfoMessage()!.features!;
     expect(workerFeatures.agentConfigApply).toBe(true);
+    expect(workerFeatures.agentMessageQueue).toBe(true);
+    expect(workerFeatures.daemonToolsConfig).toBeUndefined();
     expect(workerFeatures.skillManagement).toBeUndefined();
     await expect(a.getDaemonConfig()).resolves.toMatchObject({
       config: {
+        tools: {
+          enabled: true,
+          groups: { orchestration: true, schedules: false, changeRequests: false, browser: false },
+        },
         mcp: { enabled: false, injectIntoAgents: true },
         browserTools: { enabled: false },
         appendSystemPrompt: "",
@@ -794,13 +842,13 @@ test("CP admission scopes records and subscriptions across reconnect and Pod rep
       await daemon?.daemon.stop();
     } finally {
       await cp.close();
-      await rm(root, { recursive: true, force: true });
+      await removeTempDir(root);
     }
   }
 }, 30_000);
 
 test("AP directory evidence is socket-local and a sent frame can precede rendering", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-ap-socket-"));
+  const root = await createTempDir("paseo-ap-socket-", { cleanup: "manual" });
   const cp = await createPaseoAdmissionFixture(root);
   const listenerTLSDirectory = join(root, "listener");
   const delivered = vi.spyOn(Session.prototype, "recordDeliveredAgentState");
@@ -866,14 +914,14 @@ test("AP directory evidence is socket-local and a sent frame can precede renderi
     daemon = await createTestPaseoDaemon({
       paseoAdmission: { ...cp.config, listenerTLSDirectory },
       paseoHomeRoot: root,
-      staticDir: root,
+      workDir: root,
       cleanup: false,
     });
     for (let i = 0; i < 2; i++) {
       const client = new PublicDaemonClient({
         url: `wss://127.0.0.1:${daemon.port}/ws`,
         clientId: "two-sockets",
-        appVersion: "0.19.2",
+        appVersion: "0.22.2",
         password,
         reconnect: { enabled: false },
         webSocketFactory: (url, options) => {
@@ -939,6 +987,287 @@ test("AP directory evidence is socket-local and a sent frame can precede renderi
     await Promise.allSettled(clients.map((client) => client.close()));
     await daemon?.close();
     await cp.close();
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 }, 30_000);
+
+test("AP ops-runtime refresh_active_agent and refresh_scoped_active_agent wire protocol round-trip", async () => {
+  const root = await createTempDir("paseo-ops-refresh-", { cleanup: "manual" });
+  const cp = await createPaseoAdmissionFixture(root);
+  const scopeId = "ctr-00000000000a";
+  const serverId = "srv_00000000000a";
+  const password = randomUUID();
+  const workspaceId = "wks_ops";
+  const agentId = "agt_ops_codex";
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  let daemon: TestPaseoDaemon | undefined;
+  let ws: WebSocket | undefined;
+  const refreshSpy = vi.spyOn(AgentManager.prototype, "refreshWorkerAgentSession");
+  const timelineSpy = vi.spyOn(AgentManager.prototype, "getTimeline");
+  try {
+    cp.workers.set("ops.test", {
+      workerId: scopeId,
+      serverId,
+      password,
+      workerProviders: ["codex"],
+      target: {
+        url: "wss://worker.test:4601/v1/process",
+        podUid: "pod-ops",
+        tlsServerName: "worker.test",
+      },
+    });
+    const host = new LogicalHost(
+      { scope: scopeId, serverId, hostname: "ops.test" },
+      join(root, ".paseo"),
+      pino({ level: "silent" }),
+    );
+    try {
+      await host.projects.upsert(
+        createPersistedProjectRecord({
+          projectId: "prj_ops",
+          kind: "non_git",
+          rootPath: "/workspace",
+          displayName: "Ops",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
+      await host.workspaces.upsert(
+        createPersistedWorkspaceRecord({
+          workspaceId,
+          projectId: "prj_ops",
+          cwd: "/workspace",
+          kind: "directory",
+          displayName: "Ops",
+          title: "Ops",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
+      await host.agents.upsert(
+        parseStoredAgentRecord({
+          id: agentId,
+          workspaceId,
+          cwd: "/workspace",
+          provider: "codex",
+          title: "Ops Codex",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          lastStatus: "idle",
+          persistence: {
+            provider: "codex",
+            sessionId: "thread-ops-1",
+            metadata: {},
+          },
+        }),
+      );
+    } finally {
+      await host.close();
+    }
+
+    daemon = await createTestPaseoDaemon({
+      paseoAdmission: cp.config,
+      paseoHomeRoot: root,
+      workDir: root,
+      cleanup: false,
+    });
+
+    ws = new WebSocket(`ws://127.0.0.1:${daemon.port}/ws`, {
+      headers: { Host: "ops.test" },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws!.once("open", () => resolve());
+      ws!.once("error", reject);
+    });
+
+    const frames: Array<{
+      type?: string;
+      message?: { type?: string; payload?: Record<string, unknown> };
+    }> = [];
+    ws.on("message", (raw) => {
+      frames.push(JSON.parse(String(raw)));
+    });
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: 1,
+        clientId: "ops-runtime-0.17.4",
+        clientType: "cli",
+        appVersion: "0.17.4",
+        auth: { kind: "password", password },
+      }),
+    );
+    await expect
+      .poll(() =>
+        frames.some(
+          (frame) =>
+            frame.type === "session" &&
+            frame.message?.type === "status" &&
+            frame.message.payload?.status === "server_info",
+        ),
+      )
+      .toBe(true);
+
+    const request = async (message: Record<string, unknown>) => {
+      const requestId = String(message.requestId);
+      ws!.send(JSON.stringify({ type: "session", message }));
+      let reply: { type?: string; payload?: Record<string, unknown> } | undefined;
+      await expect
+        .poll(() => {
+          reply = frames.find(
+            (frame) =>
+              frame.type === "session" &&
+              (frame.message?.type === "status" || frame.message?.type === "rpc_error") &&
+              frame.message.payload?.requestId === requestId,
+          )?.message;
+          return reply;
+        })
+        .toBeDefined();
+      return reply!;
+    };
+
+    // 1. Missing/ineligible agent -> agent_refresh_rejected
+    const rejected = await request({
+      type: "refresh_active_agent_request",
+      agentId: "agt_missing",
+      requestId: "req-rejected",
+    });
+    expect(rejected).toMatchObject({
+      type: "rpc_error",
+      payload: {
+        requestId: "req-rejected",
+        requestType: "refresh_active_agent_request",
+        code: "agent_refresh_rejected",
+      },
+    });
+
+    // 2. Persisted stopped Codex agent (unscoped) -> agent_refresh_next_start
+    const nextStart = await request({
+      type: "refresh_active_agent_request",
+      agentId,
+      requestId: "req-next-start",
+    });
+    expect(nextStart).toMatchObject({
+      type: "rpc_error",
+      payload: {
+        requestId: "req-next-start",
+        requestType: "refresh_active_agent_request",
+        code: "agent_refresh_next_start",
+      },
+    });
+
+    // 3. Scoped refresh with mismatched expected scope -> agent_refresh_scope_changed
+    const scopeChanged = await request({
+      type: "refresh_scoped_active_agent_request",
+      agentId,
+      requestId: "req-scope-changed",
+      expected: {
+        provider: "codex",
+        workspaceId,
+        cwd: "/workspace/other",
+      },
+    });
+    expect(scopeChanged).toMatchObject({
+      type: "rpc_error",
+      payload: {
+        requestId: "req-scope-changed",
+        requestType: "refresh_scoped_active_agent_request",
+        code: "agent_refresh_scope_changed",
+      },
+    });
+
+    // 4. Scoped refresh on a live idle runtime -> status: agent_refreshed
+    refreshSpy.mockResolvedValueOnce({ id: agentId } as ManagedAgent);
+    timelineSpy.mockResolvedValueOnce([]);
+    const refreshed = await request({
+      type: "refresh_scoped_active_agent_request",
+      agentId,
+      requestId: "req-refreshed",
+      expected: {
+        provider: "codex",
+        workspaceId,
+        cwd: "/workspace",
+      },
+    });
+    expect(refreshed).toMatchObject({
+      type: "status",
+      payload: {
+        status: "agent_refreshed",
+        agentId,
+        requestId: "req-refreshed",
+        timelineSize: 0,
+      },
+    });
+  } finally {
+    refreshSpy.mockRestore();
+    timelineSpy.mockRestore();
+    ws?.terminate();
+    await daemon?.close();
+    await cp.close();
+    await removeTempDir(root);
+  }
+}, 30_000);
+
+test("Central writes v0.18.2-compatible completed message receipts that prevent duplicate execution on rollback", async () => {
+  const root = await createTempDir("paseo-rollback-receipt-", { cleanup: "manual" });
+  const receiptsDir = join(root, "logical-hosts", "host-ctr-00000000000a", "agent-requests");
+  try {
+    const agentId = "agt_rollback";
+    const messageId = "msg-rollback-1";
+    // Exact v0.18.2 request fingerprint input constructed by sendWorkerMessage().
+    const v0182Request = {
+      prompt: "deploy release",
+      uploadedImages: ["img-upload-1"],
+      sessionMode: "auto",
+      activeTurnBehavior: "queue",
+    };
+    const expectedFingerprint = fingerprintRequest(v0182Request);
+
+    // Central v0.22.2 writes completed receipt on delivery.
+    const centralReceipts = new MessageReceipts(receiptsDir);
+    await centralReceipts.markPending(agentId, messageId, expectedFingerprint);
+    await centralReceipts.complete({
+      agentId,
+      messageId,
+      fingerprint: expectedFingerprint,
+    });
+
+    // Verify exact v0.18.2 JSON file format on disk.
+    const files = (await readdir(receiptsDir)).filter((name) => name.endsWith(".json"));
+    expect(files).toHaveLength(1);
+    const persisted = JSON.parse(await readFile(join(receiptsDir, files[0]!), "utf8"));
+    expect(persisted).toEqual({
+      fingerprint: expectedFingerprint,
+      agentId,
+      state: "completed",
+    });
+
+    // Rollback: a fresh MessageReceipts instance reading the same directory sees `completed`
+    // and refuses duplicate execution for the same messageId + request.
+    const rolledBackReceipts = new MessageReceipts(receiptsDir);
+    expect(await rolledBackReceipts.getState(agentId, messageId, expectedFingerprint)).toBe(
+      "completed",
+    );
+    const execute = vi.fn(async () => undefined);
+    await rolledBackReceipts.send({
+      agentId,
+      messageId,
+      request: v0182Request,
+      send: execute,
+    });
+    expect(execute).not.toHaveBeenCalled();
+
+    // A conflicting payload under the same messageId still fails closed.
+    await expect(
+      rolledBackReceipts.send({
+        agentId,
+        messageId,
+        request: { ...v0182Request, prompt: "different prompt" },
+        send: execute,
+      }),
+    ).rejects.toThrow("agent_request_key_conflict");
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    await removeTempDir(root);
+  }
+});

@@ -6,8 +6,8 @@ import type { WorkerBridgeProcess } from "../../worker-bridge-process.js";
 import {
   terminateNativeRpc,
   writeNativeRpc,
-  type NativeRpcProcess,
   type NativeExitSignal,
+  type NativeRpcProcess,
 } from "./native-rpc-process.js";
 import { JsonlFrameDecoder, ProviderStreamLimitError } from "./jsonl-frame-decoder.js";
 export { supportsJsonlRpcProtocolV2 } from "./jsonl-frame-decoder.js";
@@ -19,6 +19,12 @@ export const JSONL_RPC_DEFAULT_TIMEOUT_MS = 30_000;
  * Use for long-running blocking RPCs (e.g. LLM-backed compact).
  */
 export const JSONL_RPC_NO_TIMEOUT = null;
+
+// Pi clears its queue before aborting. Both requests and process teardown must fit
+// inside the manager's 15-second interruption budget.
+const STOP_WORK_TIMEOUT_MS = 5_000;
+
+class JsonlRpcRequestTimeout extends Error {}
 
 const STDERR_BUFFER_LIMIT = 8192;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
@@ -52,6 +58,7 @@ export interface JsonlRpcExit {
   code: number | null;
   signal: NativeExitSignal;
   error: Error;
+  stopTimedOut: boolean;
   intentional?: boolean;
 }
 
@@ -60,6 +67,11 @@ export type JsonlRpcProcessOptions = {
   diagnosticName?: string;
   defaultRequestTimeoutMs?: number;
   requireConfirmedExit?: boolean;
+  /**
+   * Scope of the graceful stop signal. Defaults to the whole tree; set
+   * `"process"` when the child may share descendants with other owners.
+   */
+  gracefulSignalScope?: "tree" | "process";
 } & (
   | { launch: JsonlRpcLaunch; spawn?: (launch: JsonlRpcLaunch) => ChildProcessWithoutNullStreams }
   | { worker: WorkerBridgeProcess }
@@ -92,9 +104,10 @@ export class JsonlRpcProcess {
   private readonly exitSubscribers = new Set<(exit: JsonlRpcExit) => void>();
   private stderrBuffer = "";
   private nextRequestId = 1;
-  private disposed = false;
+  private readonly closeController = new AbortController();
   private streamFailure: ProviderStreamLimitError | null = null;
   private exited = false;
+  private stopTimedOut = false;
   private closing: Promise<void> | null = null;
   private readonly frameDecoder: JsonlFrameDecoder;
 
@@ -134,8 +147,17 @@ export class JsonlRpcProcess {
       void this.handleStdinError(error);
     });
     this.child.on("error", (error) => {
-      if ("worker" in options) this.reportEnd({ code: null, signal: null, error });
-      else this.failAll(error);
+      const err = error instanceof Error ? error : new Error(String(error));
+      if ("worker" in options) {
+        this.reportEnd({
+          code: null,
+          signal: null,
+          error: err,
+          stopTimedOut: this.stopTimedOut,
+        });
+      } else {
+        this.failAll(err);
+      }
     });
     this.child.on("exit", (code, signal) => {
       this.exited = true;
@@ -148,9 +170,15 @@ export class JsonlRpcProcess {
         code,
         signal,
         error,
+        stopTimedOut: this.stopTimedOut,
         intentional: "worker" in options && options.worker.intentionallyTerminated,
       });
     });
+  }
+
+  /** Aborts with the error that made the transport unusable, even before child exit. */
+  get closed(): AbortSignal {
+    return this.closeController.signal;
   }
 
   onMessage(callback: (message: Record<string, unknown>) => void): () => void {
@@ -171,7 +199,7 @@ export class JsonlRpcProcess {
     command: { type: string; [key: string]: unknown },
     timeoutMs?: number | null,
   ): { id: string; promise: Promise<unknown> } {
-    if (this.disposed || this.closing) {
+    if (this.closed.aborted || this.closing) {
       return {
         id: "",
         promise: Promise.reject(new Error(`${this.diagnosticName} process is closed`)),
@@ -188,7 +216,7 @@ export class JsonlRpcProcess {
       const timer = createRequestTimeout(requestTimeoutMs, () => {
         this.pending.delete(id);
         reject(
-          new Error(
+          new JsonlRpcRequestTimeout(
             `${this.diagnosticName} request timed out phase=${command.type} elapsedMs=${Date.now() - startedAt} timeoutMs=${requestTimeoutMs}\n${this.stderrBuffer}`.trim(),
           ),
         );
@@ -218,14 +246,28 @@ export class JsonlRpcProcess {
    */
   async requestStopWork(
     command: { type: string; [key: string]: unknown },
-    timeoutMs?: number | null,
+    {
+      canRetire,
+      timeoutMs = canRetire ? STOP_WORK_TIMEOUT_MS : undefined,
+    }: {
+      canRetire?: () => boolean;
+      timeoutMs?: number;
+    } = {},
   ): Promise<void> {
     if (this.exited) {
+      return;
+    }
+    if (this.stopTimedOut) {
+      await this.retireAfterStopTimeout();
       return;
     }
     try {
       await this.request(command, timeoutMs);
     } catch (error) {
+      if (error instanceof JsonlRpcRequestTimeout && !this.exited && canRetire?.()) {
+        await this.retireAfterStopTimeout();
+        return;
+      }
       // A dying child breaks its stdin pipe a fraction before it emits `exit`, which
       // fails this request and starts a termination. Wait for that termination to reach
       // an answer rather than refusing a stop the runtime went on to honor.
@@ -236,8 +278,21 @@ export class JsonlRpcProcess {
     }
   }
 
+  private async retireAfterStopTimeout(): Promise<void> {
+    this.stopTimedOut = true;
+    // Keep pending requests alive until exit so the session observes the intentional
+    // retirement before a pending prompt reports an unrelated transport failure.
+    this.closing ??= this.terminate().finally(() => {
+      this.closing = null;
+    });
+    await this.closing;
+    if (!this.exited) {
+      throw new Error(`${this.diagnosticName} process did not exit after Stop timed out`);
+    }
+  }
+
   send(message: Record<string, unknown>): void {
-    if (this.disposed || this.closing) {
+    if (this.closed.aborted || this.closing) {
       return;
     }
     if (this.child.stdin.destroyed || !this.child.stdin.writable) {
@@ -256,7 +311,7 @@ export class JsonlRpcProcess {
     if ("worker" in this.options) {
       this.closing = this.closeWorker(error);
     } else {
-      if (this.exited || (this.disposed && !this.options.requireConfirmedExit)) return;
+      if (this.exited || (this.closed.aborted && !this.options.requireConfirmedExit)) return;
       this.failAll(error);
       this.closing = this.terminate();
     }
@@ -274,18 +329,29 @@ export class JsonlRpcProcess {
   }
 
   private async terminate(): Promise<void> {
-    try {
-      this.child.stdin.end();
-    } catch {
-      // Ignore cleanup races.
+    if (!this.stopTimedOut) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // Ignore cleanup races.
+      }
     }
     const result = await terminateNativeRpc(this.child, {
+      // A soft signal or EOF can let the launcher exit before its tool processes.
+      // Force the timed-out tree while those processes are still discoverable.
+      gracefulSignal: this.stopTimedOut ? "SIGKILL" : "SIGTERM",
       gracefulTimeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
       forceTimeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS,
+      // Timed-out Stop already escalated to SIGKILL, and its tree walk has to clean up
+      // the tool processes the hung turn left behind; process scope only covers the
+      // cooperative SIGTERM close.
+      ...(this.options.gracefulSignalScope && !this.stopTimedOut
+        ? { gracefulSignalScope: this.options.gracefulSignalScope }
+        : {}),
       onForceSignal: () => {
         this.options.logger.warn(
           { timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS },
-          `${this.diagnosticName} process did not exit after SIGTERM; sending SIGKILL`,
+          `${this.diagnosticName} process did not exit after the first signal; sending SIGKILL`,
         );
       },
     });
@@ -346,7 +412,7 @@ export class JsonlRpcProcess {
   }
 
   private async handleStdinError(error: unknown): Promise<void> {
-    if (this.disposed) {
+    if (this.closed.aborted) {
       return;
     }
     const err = error instanceof Error ? error : new Error(String(error));
@@ -359,10 +425,10 @@ export class JsonlRpcProcess {
   }
 
   private failAll(error: Error): void {
-    if (this.disposed) {
+    if (this.closed.aborted) {
       return;
     }
-    this.disposed = true;
+    this.closeController.abort(error);
     for (const pending of this.pending.values()) {
       if (pending.timer) {
         clearTimeout(pending.timer);

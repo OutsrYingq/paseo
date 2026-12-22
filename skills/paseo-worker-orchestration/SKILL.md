@@ -1,4 +1,4 @@
----
+﻿---
 name: paseo-worker-orchestration
 description: Delegate one independent task in the current Paseo Worker workspace and retrieve the direct child's result using native Worker tools.
 ---

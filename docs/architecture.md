@@ -53,7 +53,7 @@ The heart of Paseo. A Node.js process that:
 - Streams agent output in real time via a timeline model
 - Provides agent-to-agent tools through a transport-neutral tool catalog, with MCP as one adapter
 - Optionally connects outbound to a relay for remote access
-- Optionally serves the browser web client from the same HTTP server (self-hosting guide: [public-docs/web-ui.md](../public-docs/web-ui.md))
+- Optionally serves the browser web client from the same HTTP server (self-hosting guide: [public-docs/server/web-ui.md](../public-docs/server/web-ui.md))
 
 All paths are under `packages/server/src/`.
 
@@ -86,21 +86,23 @@ workspace for a directory clears it. The store lives in memory and resets on dae
 
 **Key modules:**
 
-| Module                          | Responsibility                                                                 |
-| ------------------------------- | ------------------------------------------------------------------------------ |
-| `server/bootstrap.ts`           | Daemon initialization: HTTP server, WS server, agent manager, storage, relay   |
-| `server/websocket-server.ts`    | WebSocket connection management, hello handshake, binary frame routing         |
-| `server/session.ts`             | Per-client session state, timeline subscriptions, terminal operations          |
-| `server/directory-sync/`        | Daemon-global latest-state sequences for projects, workspaces, and agents      |
-| `server/workspace-labels/`      | Host-local label catalog, assignment mutations, and explicit subscriptions     |
-| `server/agent/agent-manager.ts` | Agent lifecycle state machine, timeline tracking, subscriber management        |
-| `server/agent/agent-storage.ts` | File-backed JSON persistence at `$PASEO_HOME/agents/`                          |
-| `server/agent/tools/`           | Transport-neutral catalog for workspaces, agents, permissions, and automation  |
-| `server/agent/mcp-server.ts`    | Thin MCP adapter that registers the Paseo tool catalog with the MCP SDK        |
-| `server/agent/providers/`       | Provider adapters (see "Agent providers" below)                                |
-| `server/orchestration-skills/`  | Bundled catalog, host selection, convergence, and skill-directory transactions |
-| `server/relay-transport.ts`     | Outbound relay connection with E2E encryption                                  |
-| `server/schedule/`              | Cron-based scheduled agents                                                    |
+| Module                          | Responsibility                                                                                     |
+| ------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `server/bootstrap.ts`           | Daemon initialization: HTTP server, WS server, agent manager, storage, relay                       |
+| `server/websocket-server.ts`    | WebSocket connection management, hello handshake, binary frame routing                             |
+| `server/session.ts`             | Per-client session state, timeline subscriptions, terminal operations                              |
+| `server/directory-sync/`        | Daemon-global latest-state sequences for projects, workspaces, and agents                          |
+| `server/workspace-labels/`      | Host-local label catalog, assignment mutations, and explicit subscriptions                         |
+| `server/agent/agent-manager.ts` | Agent lifecycle state machine, timeline tracking, subscriber management                            |
+| `server/agent/timeline/`        | Owned agent history, provider children, rewind retirements, behind a backend                       |
+| `server/agent/agent-storage.ts` | File-backed JSON persistence at `$PASEO_HOME/agents/`                                              |
+| `server/agent/tools/`           | Transport-neutral catalog for workspaces, agents, permissions, and automation                      |
+| `server/agent/mcp-server.ts`    | Thin MCP adapter that registers the Paseo tool catalog with the MCP SDK                            |
+| `server/mcp-server/`            | MCP Server for outside clients: `/mcp`, ephemeral tunnel isolation, tokens ([docs](mcp-server.md)) |
+| `server/agent/providers/`       | Provider adapters (see "Agent providers" below)                                                    |
+| `server/orchestration-skills/`  | Bundled catalog, host selection, convergence, and skill-directory transactions                     |
+| `server/relay-transport.ts`     | Outbound relay connection with E2E encryption                                                      |
+| `server/schedule/`              | Cron-based scheduled agents                                                                        |
 
 ### `packages/protocol` — Wire schemas and shared protocol types
 
@@ -185,7 +187,7 @@ Communicates with the daemon via the same WebSocket protocol as the app.
 
 Enables remote access when the daemon is behind a firewall.
 
-- Updated peers negotiate a Noise `NK` session with per-record counters; peers on either side that predate it fall back to the legacy NaCl `box` construction. [docs/relay-endpoint-security.md](relay-endpoint-security.md) owns the mapping, negotiation, and the `daemon.relay.requireProtectedSecurity` flag
+- Updated peers negotiate a Noise `NK` session with per-record counters; by default the daemon refuses legacy NaCl `box` handshakes unless `daemon.relay.requireProtectedSecurity` is explicitly set to `false`. [docs/relay-endpoint-security.md](relay-endpoint-security.md) owns the mapping, negotiation, and the flag
 - The relay is zero-knowledge — it routes encrypted bytes and cannot read content
 - Client and daemon channels with identical API (`openClientSecureChannel`, `openDaemonSecureChannel`)
 - Pairing via QR code transfers the daemon's public key to the client
@@ -218,9 +220,16 @@ file after the daemon confirms persistence.
 
 > **Window-state v1 limitation:** only the _first_ window of a session restores and persists saved geometry (size/position/maximized). Windows opened via ⌘⇧N / second-instance / "Open in new window" open at the default size, OS-cascaded, and do not persist — this avoids every window stacking on the same restored bounds and fighting over the single window-state store. Lifting this needs per-window state keys.
 >
-> **In-app browser profile.** Every browser guest uses one stable persistent Electron session, so cookies, authentication, cache, and site storage are shared across tabs, workspaces, and desktop windows and survive tab or app closure. Browser identity is independent of that storage partition: after every `did-attach`, the renderer explicitly registers its browser id, workspace id, and current guest `WebContents` id, and main accepts the registration only when that guest belongs to the calling renderer and the shared profile. Registration is intentionally repeated because reparenting a retained `<webview>` can replace its guest without replacing the DOM element. Settings > General > Clear browser data is the sole profile-deletion path; it clears the shared session and reloads live guests without deleting saved tabs or URLs.
+> **In-app browser profiles.** A browser tab's Electron partition is the pair (route, profile). The route is local, or a host's browser proxy. The profile is **Default** or a named profile. Electron sets the proxy per session (`session.setProxy`), not per `<webview>`, so the route is part of the partition name. Partition names are the identity, and `packages/desktop/src/features/browser-partition.ts` owns them:
 >
-> **In-app browser window opens.** Ordinary link opens, including Shift-clicked links, become Paseo workspace tabs. Script-created opens with popup features or a named window target and POST-backed opens remain secured Electron child windows in the shared browser profile, preserving `window.opener`, `postMessage`, named-window reuse, request bodies, and `window.close()` for OAuth, payment, and similar popup protocols. Unsupported URL schemes are denied before either path.
+> | Route | Default                              | Named profile                                       |
+> | ----- | ------------------------------------ | --------------------------------------------------- |
+> | Local | `persist:paseo-browser`              | `persist:paseo-profile-<slug>`                      |
+> | Host  | `persist:paseo-browser-host-<16hex>` | `persist:paseo-browser-host-<16hex>-profile-<slug>` |
+>
+> `persist:paseo-browser` keeps cookies from before profiles, and the host Default name predates profiles; do not rename either. A host runs one loopback SOCKS5 server and one tunnel. Every profile session on that host points `setProxy` at the same port, so a new profile never opens a second tunnel. Main binds a host profile's session when the renderer calls `ensureHostProxy` with its slug, and verifies it with `resolveProxy`. The status snapshot lists bound sessions in `profilePartitions`, and the tab mounts only after its profile appears there. A tab can switch profile and route at any time: the `<webview>` is replaced under the new partition and reloads the current URL. Display names and colors live in the main-owned catalog `<userData>/browser-profiles.json`, so editing a name or color keeps sign-ins intact and updates open tabs live. At `will-attach-webview`, main admits local partitions and only those host partitions whose session it bound. The tab's chosen profile slug lives in its `workspace-browser-store` record. After every `did-attach`, the renderer registers its browser id, workspace id, partition, and current guest `WebContents` id. Main accepts it only when that guest belongs to the calling renderer and its session matches the partition, and for a host partition, only when the session is bound to the proxy. Registration is repeated on purpose, because reparenting a retained `<webview>` can replace its guest without replacing the DOM element. Settings > Chat & panes manages profiles on every route: clearing a profile clears its storage and cache on the local route and on each host, then reloads its open tabs. Removing a named profile closes its open tabs, removes it from the catalog, clears its sessions, and deletes each of its `Partitions/` directories. Startup deletes the directories of profiles that are no longer in the catalog. Default cannot be removed.
+>
+> **In-app browser window opens.** Ordinary link opens, including Shift-clicked links, become Paseo workspace tabs and inherit the opener tab's browser profile. Script-created opens with popup features or a named window target and POST-backed opens remain secured Electron child windows in the opener’s browser profile, preserving `window.opener`, `postMessage`, named-window reuse, request bodies, and `window.close()` for OAuth, payment, and similar popup protocols. Unsupported URL schemes are denied before either path.
 >
 > **In-app browser ownership.** Each registered guest records its owning host window. The active browser is keyed by `(host window, workspace)`, and application-menu Reload / Force Reload resolve only within the window Electron supplies to the menu callback. A non-null active update must name a browser owned by that host; a null update clears only that host/workspace. Browser automation continues to target explicit browser ids returned by `browser_new_tab` or `browser_list_tabs`.
 >
@@ -402,7 +411,7 @@ initializing → idle ⇄ running
   client-side dedup; the default fetch page is 200 items.
 - Timeline row `timestamp` values are canonical daemon-owned timestamps. Providers may supply original replay timestamps, but clients must not guess timestamp trust or hide time UI based on local clock heuristics.
 - Events stream to connected clients in real time; correctness is backed by authoritative timeline fetches and paged-to-completion catch-up.
-- Agent state persists to `$PASEO_HOME/agents/{cwd-with-dashes}/{agent-id}.json`. Timeline rows are runtime memory; provider history is the durable transcript authority and resumed agents rebuild from it. That storage path is derived from `cwd`, not from workspace id.
+- Agent state persists to `$PASEO_HOME/agents/{cwd-with-dashes}/{agent-id}.json`. That storage path is derived from `cwd`, not from workspace id. Timeline rows persist in the daemon database, `$PASEO_HOME/paseo.db`. They are the transcript authority after the first import of provider history. See [owned history](timeline-sync.md#owned-history).
 
 ## Right-sidebar boundary: directory-backed vs workspace-owned
 
@@ -459,7 +468,7 @@ All providers:
 - Map tool calls to a normalized `ToolCallDetail` type
 - Expose provider-specific modes (plan, default, full-access)
 
-Providers that can accept native tool definitions should set `supportsNativePaseoTools` and read `launchContext.paseoTools`. The daemon then passes the shared Paseo tool catalog directly and removes the internal Paseo MCP server from that provider launch config. Providers that only support MCP continue to receive the same tools through the MCP fallback at `/mcp/agents`.
+Providers that can accept native tool definitions should set `supportsNativePaseoTools` and read `launchContext.paseoTools`. The daemon then passes the shared Paseo tool catalog directly and removes the internal Paseo MCP server from that provider launch config. Providers that only support MCP continue to receive the same tools through the MCP fallback at `/_internal/mcp/agents`.
 
 ## Data flow: running an agent
 
@@ -478,8 +487,9 @@ Providers that can accept native tool definitions should set `supportsNativePase
 ```
 $PASEO_HOME/
 ├── agents/{cwd-with-dashes}/{agent-id}.json   # Agent record
+├── paseo.db                                    # Daemon database (SQLite): agent timelines, message queues, MCP Server tokens
 ├── projects/projects.json                      # Project registry
-├── projects/workspaces.json                    # Workspace registry
+├── projects/workspaces.v2.json                 # Workspace registry (see data-model.md)
 ├── projects/icons/                             # Custom project icon images
 ├── schedules/                                  # Scheduled-agent definitions and runs
 ├── config.json                                 # Daemon config (mutable)
@@ -491,7 +501,7 @@ $PASEO_HOME/
 
 The supervisor alone publishes its ready worker's endpoint in `paseo.pid`, clears it before respawn, and fails if any worker exits before first readiness. CLI home selection trusts only that live record; config expresses desired state, never an endpoint fallback. POSIX home stop signals the captured supervisor without TCP. Windows graceful stop and ordinary RPCs trust the published endpoint. This metadata is not cryptographic listener ownership: edited endpoints, copied identities, PID reuse, and address takeover races remain outside that guarantee. A stale heartbeat never permits reclaiming a live lock.
 
-Worker restart retains supervisor arguments/environment and rereads the configuration file. Updating a package and observing its new worker version do not refresh the running supervisor code; the launcher owns full-process replacement. See [CLI lifecycle contracts](../public-docs/cli.md#daemon-management).
+Worker restart retains supervisor arguments/environment and rereads the configuration file. Updating a package and observing its new worker version do not refresh the running supervisor code; the launcher owns full-process replacement. See [CLI lifecycle contracts](../public-docs/reference/cli.md#paseo-daemon).
 
 ## Outbound networking
 
@@ -508,25 +518,3 @@ Agent and terminal environments are unchanged. System proxy settings and SOCKS-o
 1. **Local daemon** (default): `paseo daemon start` on `127.0.0.1:6767`
 2. **Managed desktop**: Electron uses the server package’s local-instance lifecycle capability for sanitized launch, published readiness, and captured-PID stop. Only Desktop's own launch writes `desktopManaged: true` to `paseo.pid`. The CLI launch path removes the flag. While Desktop manages the built-in daemon, an app update or a version mismatch replaces any `desktopManaged` daemon, including one that an earlier Desktop session left running. Bundled CLIs before v0.9.0 exported the flag, so a daemon that one of them started also carries it and is replaced. Quit, Settings, and host removal stop only a daemon that the current session launched, matched by `{pid, startedAt}`. A daemon that the user started through the CLI is attach-only. Explicit attached Stop requires a confirmation naming the captured home/PID. Ordinary Restart uses the worker RPC on every app platform.
 3. **Remote + relay**: Daemon behind firewall, relay bridges with E2E encryption
-
-### Central logical Hosts
-
-Set `PASEO_CP_URL` to the private AP Control Plane HTTPS origin to enable Central mode. Mount the Central client certificate, key, and CP CA at `/etc/paseo-admission/{tls.crt,tls.key,ca.crt}` and the Worker bridge identity at `/etc/paseo-central/bridge/{worker-ca.pem,client.pem,client.key}`. Central uses the same private control-plane listener for admission and the Worker status stream. Restart Central after rotating its admission TLS files.
-
-Ingress and WorkerOps verify the Central server certificate and forward the Worker Host and stock WebSocket credential. CP validates each new connection and returns the current Pod UID-bound target. Central closes existing sockets after AP reports Release, execution target loss, or Pod replacement. The Desktop handles the close through its ordinary offline and reconnect flow. Central resumes the status stream with a fresh snapshot after a control-plane outage. Existing admitted connections can continue while the stream reconnects. Confirmed permanent deletion removes the Central Host directory and held queue after outstanding writes settle.
-
-Central stores each Worker's config, Workspace/Agent records, and request receipts under `$PASEO_HOME/logical-hosts/host-<workerId>/`, using the AP `ctr-…` ID. `serverId` and owned subscriptions retain the Worker's logical identity, not the Pod identity. During standalone migration, stop the old writer and materialize the reviewed state directly into that directory; keep native sessions on their original Worker mounts. There is no secondary scope lookup or projected target file.
-
-Central exposes `/ws` and process-only `/api/health`. On a Worker Host, provider discovery can use the `/workspace` root before registration; Agent and file requests still require the owning registered Workspace. Network Tunnel, relay, routed Hosts, plugins, and native Schedule RPCs are not available in Central mode. With `PASEO_CP_URL` unset and no legacy static configuration, the ordinary single-Host daemon applies.
-
-Desktop defaults a manual browser tab to its local profile when the connected Worker explicitly advertises that Network Tunnel is unavailable. Explicit Local or Host choices take precedence.
-
-#### Worker Browser tools
-
-On the Worker Host in Desktop, enable **Browser tools** under **Settings → Host → Tools & prompts**. Open a Browser tab in the Agent's workspace and choose **Browse locally** when prompted. Start the Agent turn from that Desktop connection and use `browser_list_tabs` to find the tab ID. Use the ID with `browser_snapshot` or the other supported interactions.
-
-Only the Desktop connection that starts the turn receives browser commands for that workspace. Browser tools can use the signed-in state of those tabs. Disabling the Host setting prevents subsequent commands. The Worker tool catalog supports existing tabs, and browser networking follows the local Desktop.
-
-**Release qualification:** The unmodified Windows Desktop installer has reported `No browser automation host is connected.` on a Worker Host. Source-level Desktop tests do not establish compatibility with that installer. Before claiming support, record the installer version and paired Central/Worker digests, then use that installer to open a local browser tab, list it and read a snapshot from a turn started on the same connection.
-
-Worker browser registrations are bound to the connection. Multiple connections from the same Desktop instance can register independently. When the turn's connection has no browser handler, tools return `browser_no_host`.

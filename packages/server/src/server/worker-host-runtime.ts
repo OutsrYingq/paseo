@@ -1,32 +1,36 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
-import { ApConversationProvider } from "./agent/ap-conversation-provider.js";
-import { ApConversationDirectory } from "./ap-conversation-directory.js";
-import {
-  AP_CONVERSATION_PROVIDER,
-  ApConversations,
-  ApConversationError,
-  type ApConversationTransport,
-} from "./ap-conversations.js";
+import { loadAgentHistory } from "./agent/agent-loading.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
+import { workerMessageHeld } from "./agent/agent-messages/delivery.js";
+import type { AgentClient } from "./agent/agent-sdk-types.js";
+import { ApConversationProvider } from "./agent/ap-conversation-provider.js";
 import { attachMutableProviderConfigOwner } from "./agent/mutable-provider-config-owner.js";
+import { resolvePaseoToolPolicy } from "./agent/paseo-tool-policy.js";
+import type { ProviderDefinition } from "./agent/provider-registry.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
 import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
+import { ApConversationDirectory } from "./ap-conversation-directory.js";
+import {
+  AP_CONVERSATION_PROVIDER,
+  ApConversationError,
+  ApConversations,
+  type ApConversationTransport,
+} from "./ap-conversations.js";
 import { WorkerBrowserGrants } from "./browser-tools/worker-grants.js";
 import { CreationService } from "./creation/index.js";
 import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import type { LogicalHost } from "./logical-hosts.js";
-import type { ModelUsageRegistry } from "./model-usage/registry.js";
 import { MessageReceipts } from "./message-receipts/index.js";
-import { workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
+import type { ModelUsageRegistry } from "./model-usage/registry.js";
+import { WorkerAuthority, workerAdmission, type PaseoAdmission } from "./paseo-admission.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
+import { resolveDaemonToolsFromMutableConfig } from "./tools-config.js";
 import { WorkerBridgeProcess, type WorkerLaunch } from "./worker-bridge-process.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
-import type { AgentClient } from "./agent/agent-sdk-types.js";
-import type { ProviderDefinition } from "./agent/provider-registry.js";
 
 export type WorkerHostRuntime = ReturnType<typeof createWorkerHostRuntime>;
 
@@ -58,6 +62,13 @@ export function createWorkerHostRuntime(
     authority.assertAllowed();
     return authority;
   };
+  // Scoped strictly to this admitted Host generation (aborts on host.signal) for background
+  // delivery of messages restored from SQLite where no live client socket context exists.
+  const defaultWorkerAuthority = new WorkerAuthority(host, [
+    "daemon.read",
+    "workspace.read",
+    "workspace.write",
+  ]);
   const launch = (input: WorkerLaunch) => {
     const process = new WorkerBridgeProcess(target, input, requireAuthority());
     processes.add(process);
@@ -99,6 +110,10 @@ export function createWorkerHostRuntime(
   const agentManager = new AgentManager({
     ...providerSnapshotManager.getAgentManagerProviderState(),
     registry: host.agents,
+    timeline: host.timeline,
+    paseoToolsEnabled: resolveDaemonToolsFromMutableConfig(host.configStore.get()).enabled,
+    resolvePaseoToolPolicy: (provider) =>
+      resolvePaseoToolPolicy(provider, host.configStore.get().providers),
     appendSystemPrompt: host.configStore.get().appendSystemPrompt,
     resolveWorkerWorkspaceCwd: async (workspaceId, purpose) =>
       requireWorkerWorkspacePath(
@@ -107,7 +122,179 @@ export function createWorkerHostRuntime(
       ),
     logger,
   });
-  const agentMessages = createManagedAgentMessageDelivery(agentManager, host.agents, logger, true);
+  const receipts = join(host.home, "agent-requests");
+  const messageReceipts = new MessageReceipts(receipts);
+
+  const validateWorkerRecipientBinding = (recipientId: string) => {
+    requireAuthority();
+    const current = host.agents.getCached(recipientId);
+    if (!current?.workspaceId) throw new Error("Worker agent requires a registered workspace");
+    const currentWorkspace = host.workspaces.getCached(current.workspaceId);
+    if (
+      !currentWorkspace ||
+      requireWorkerWorkspacePath(currentWorkspace, "history") !== current.cwd
+    ) {
+      throw new Error("Worker agent workspace binding changed");
+    }
+    if (
+      currentWorkspace.archivedAt ||
+      host.workspaces.isPublicationDeferred(current.workspaceId) ||
+      current.archivedAt
+    ) {
+      throw workerMessageHeld;
+    }
+  };
+
+  const agentMessages = createManagedAgentMessageDelivery({
+    agentManager,
+    agentStorage: host.agents,
+    store: host.agentMessageQueueStore,
+    paseoHome: host.home,
+    separateImagePrompts: true,
+    reconcileUnknownPolicy: "fail_unknown",
+    deferMarkDispatching: true,
+    refreshWorkerBinding: (binding) => ({ ...binding, podUid: target.podUid }),
+    onActiveDelivery: (dispatched) => {
+      const hostAborted = new Promise<void>((resolve) => {
+        if (host.signal.aborted) resolve();
+        else host.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      host.track(
+        Promise.race([
+          dispatched.then(
+            () => undefined,
+            () => undefined,
+          ),
+          hostAborted,
+        ]),
+      );
+    },
+    defaultWorkerAuthority,
+    awaitStartSignal: host.signal,
+    recipientStatus: async (agentId) => {
+      const record = await host.agents.get(agentId);
+      if (!record) return { status: "deleted" };
+      return {
+        status: record.archivedAt ? "archived" : "active",
+        ...(record.archivedQueueIds?.length ? { clearedMessageIds: record.archivedQueueIds } : {}),
+      };
+    },
+    onClearedMessageIdsPurged: (agentId, purgedIds) =>
+      agentManager.removeArchivedQueueIds(agentId, purgedIds),
+    checkPersistedReceipt: async (recipientId, message) => {
+      if (!message.fingerprint) return "unknown";
+      const state = await messageReceipts.getState(recipientId, message.id, message.fingerprint);
+      if (state === "completed") return "completed";
+      if (state === "conflict") return "conflict";
+      return "unknown";
+    },
+    onIndeterminateRecovery: async (recipientId, records) => {
+      for (const record of records) {
+        if (record.fingerprint) {
+          await messageReceipts.markPending(recipientId, record.id, record.fingerprint);
+        }
+      }
+    },
+    classifyRestoredRecord: async (recipientId, record) => {
+      const binding = record.workerBinding;
+      if (!binding) return "drop";
+      const agent = await host.agents.get(recipientId);
+      if (
+        !agent ||
+        agent.createdAt !== binding.agentCreatedAt ||
+        agent.workspaceId !== binding.workspaceId ||
+        agent.cwd !== binding.cwd
+      ) {
+        return "drop";
+      }
+      const workspace = await host.workspaces.get(binding.workspaceId);
+      if (!workspace || workspace.createdAt !== binding.workspaceCreatedAt) {
+        return "drop";
+      }
+      let normalizedCwd: string;
+      try {
+        normalizedCwd = requireWorkerWorkspacePath(workspace, "history");
+      } catch {
+        return "drop";
+      }
+      if (normalizedCwd !== binding.cwd) return "drop";
+      if (record.held) {
+        return "restore_held";
+      }
+      if (
+        binding.podUid !== target.podUid ||
+        workspace.archivedAt ||
+        agent.archivedAt ||
+        host.workspaces.isPublicationDeferred(binding.workspaceId)
+      ) {
+        return "drop";
+      }
+      return "restore_live";
+    },
+    readHistory: async (agentId) => {
+      await loadAgentHistory(agentId, {
+        agentManager,
+        agentStorage: host.agents,
+        logger,
+        purpose: "history",
+      });
+      return (await agentManager.getTimelineRows(agentId))
+        .filter((row) => !row.rejected)
+        .map((row) => row.item);
+    },
+    onDelivered: async ({ recipientId, id, fingerprint }) => {
+      if (fingerprint) {
+        await messageReceipts.complete({
+          agentId: recipientId,
+          messageId: id,
+          fingerprint,
+        });
+      }
+    },
+    validateDispatch: validateWorkerRecipientBinding,
+    beforeDispatchBatch: async (recipientId, messageIds) => {
+      // Ensure registries are loaded for restored messages before checking cached bindings.
+      const agent = await host.agents.get(recipientId);
+      if (agent?.workspaceId) await host.workspaces.get(agent.workspaceId);
+      validateWorkerRecipientBinding(recipientId);
+      const rows = await host.agentMessageQueueStore.listByRecipient(recipientId);
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      for (const id of messageIds) {
+        const row = byId.get(id);
+        if (!row) continue;
+        if (row.workerBinding) {
+          const current = host.agents.getCached(recipientId);
+          const currentWorkspace = host.workspaces.getCached(row.workerBinding.workspaceId);
+          if (
+            !current ||
+            current.createdAt !== row.workerBinding.agentCreatedAt ||
+            current.workspaceId !== row.workerBinding.workspaceId ||
+            current.cwd !== row.workerBinding.cwd ||
+            !currentWorkspace ||
+            currentWorkspace.createdAt !== row.workerBinding.workspaceCreatedAt ||
+            requireWorkerWorkspacePath(currentWorkspace, "history") !== row.workerBinding.cwd
+          ) {
+            throw new Error("Worker agent workspace binding changed");
+          }
+        }
+        if (row.fingerprint) {
+          await messageReceipts.markPending(recipientId, row.id, row.fingerprint);
+        }
+      }
+    },
+    logger,
+  });
+
+  agentManager.setQueuedFollowUpHook({
+    hasReadyFollowUp: (agentId) => agentMessages.hasReadyFollowUp(agentId),
+    onForegroundTurnFinalized: (agentId) => agentMessages.notifyTurnEnded(agentId),
+  });
+  agentManager.setAgentRemovedCallback(async (agentId) => {
+    await agentMessages
+      .clearRecipient(agentId, "deleted")
+      .catch((err) => logger.warn({ err, agentId }, "Could not clear deleted Worker agent queue"));
+  });
+
   agentManager.setPaseoToolCatalogFactory(({ callerAgentId, paseoToolPolicy }) =>
     createWorkerPaseoToolCatalog({
       agentManager,
@@ -124,12 +311,14 @@ export function createWorkerHostRuntime(
   const detachHostPrompt = host.configStore.onFieldChange("appendSystemPrompt", (value) => {
     agentManager.setAppendSystemPrompt(typeof value === "string" ? value : "");
   });
+  const detachToolsConfig = host.configStore.onChange((config) => {
+    agentManager.setPaseoToolsEnabled(resolveDaemonToolsFromMutableConfig(config).enabled);
+  });
   const detachProviderConfig = attachMutableProviderConfigOwner({
     store: host.configStore,
     providerSnapshotManager,
     updateProviderRegistry: (state) => agentManager.updateProviderRegistry(state),
   });
-  const receipts = join(host.home, "agent-requests");
   const creationService = new CreationService(
     join(host.home, "creations"),
     logger,
@@ -147,7 +336,11 @@ export function createWorkerHostRuntime(
     },
     receipts,
   );
+
+  let startPromise: Promise<void> | undefined;
+
   return {
+    podUid: target.podUid,
     agentManager,
     browserGrants,
     agentMessages,
@@ -171,8 +364,12 @@ export function createWorkerHostRuntime(
       prepared.commit();
     },
     creationService,
-    messageReceipts: new MessageReceipts(receipts),
+    messageReceipts,
     providerSnapshotManager,
+    start(): Promise<void> {
+      startPromise ??= agentMessages.start();
+      return startPromise;
+    },
     async warmUpNativeProviderCatalogs(): Promise<void> {
       const nativeProviders = (["omp", "codex"] as const).filter((provider) =>
         installedProviders.includes(provider),
@@ -192,9 +389,11 @@ export function createWorkerHostRuntime(
     async close(): Promise<void> {
       agentManager.prepareForShutdown();
       detachProviderConfig();
+      detachToolsConfig();
       detachHostPrompt();
       const results = await Promise.allSettled([
-        agentMessages.close(new Error("Worker Host generation retired")),
+        startPromise ?? Promise.resolve(),
+        agentMessages.close(),
         providerSnapshotManager.shutdown(),
         ...[...processes].map((process) => process.terminate()),
       ]);

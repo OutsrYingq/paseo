@@ -7,16 +7,30 @@ import {
   type WorkerAgentMessageDelivery,
 } from "./agent/agent-messages/delivery.js";
 import type { AgentMessageBehavior } from "./agent/agent-messages/guidance.js";
+import type { WorkerQueueBinding } from "./agent/agent-messages/store.js";
 import {
   sendPromptToAgent,
   unarchiveAgentState,
   waitForAgentRunStartWithTimeout,
 } from "./agent/agent-prompt.js";
 import type { ResolvedAgentPrompt } from "./agent/prompt-attachments.js";
-import type { LogicalHost, WorkerQueuedSend, WorkerSendBinding } from "./logical-hosts.js";
+import type { LogicalHost } from "./logical-hosts.js";
 import { fingerprintMessageRequest, type MessageReceipts } from "./message-receipts/index.js";
 import { workerAdmission } from "./paseo-admission.js";
 import { requireWorkerWorkspacePath } from "./workspace-automation-gate.js";
+
+function matchesNonPodBinding(
+  saved: WorkerQueueBinding | undefined,
+  current: WorkerQueueBinding,
+): boolean {
+  return (
+    saved !== undefined &&
+    saved.workspaceId === current.workspaceId &&
+    saved.cwd === current.cwd &&
+    saved.workspaceCreatedAt === current.workspaceCreatedAt &&
+    saved.agentCreatedAt === current.agentCreatedAt
+  );
+}
 
 export async function sendWorkerMessage(input: {
   host: LogicalHost;
@@ -27,7 +41,7 @@ export async function sendWorkerMessage(input: {
   agentMessages: WorkerAgentMessageDelivery;
   messageReceipts: MessageReceipts;
   prepare(): Promise<void>;
-  track(sent: Promise<void>): void;
+  track?(sent: Promise<void>): void;
   logger: Logger;
 }): Promise<{
   status: "queued";
@@ -39,11 +53,14 @@ export async function sendWorkerMessage(input: {
   const authority = workerAdmission.getStore();
   if (authority?.host !== host) throw new Error("Worker send requires a current admission");
   authority.assertAllowed();
+  const runtime = host.getWorkerRuntime();
+  if (!runtime) throw new Error("Worker send requires an active Worker runtime");
   const record = await host.agents.get(agentId);
   if (!record?.workspaceId) throw new Error("Worker agent requires a registered workspace");
   const workspace = await host.workspaces.get(record.workspaceId);
   if (!workspace) throw new Error("Worker workspace not found");
-  const binding: WorkerSendBinding = {
+  const binding: WorkerQueueBinding = {
+    podUid: runtime.podUid,
     workspaceId: record.workspaceId,
     cwd: requireWorkerWorkspacePath(workspace),
     workspaceCreatedAt: workspace.createdAt,
@@ -76,74 +93,18 @@ export async function sendWorkerMessage(input: {
 
   const requested = msg.activeTurnBehavior ?? "interrupt";
   const messageId = msg.messageId;
+  // Preserve exact v0.18.2 request shape (un-preprocessed inline images + client-uploaded images
+  // only, excluding random inline-image upload IDs) so retries and rollback compute identical SHA-256.
   const request = {
-    prompt: prompt.prompt,
-    ...(prompt.uploadedImages.length ? { uploadedImages: prompt.uploadedImages } : {}),
+    prompt: prompt.fingerprintPrompt,
+    ...(prompt.fingerprintUploadedImages.length
+      ? { uploadedImages: prompt.fingerprintUploadedImages }
+      : {}),
     sessionMode: msg.sessionMode,
     activeTurnBehavior: requested,
   };
   const fingerprint = messageId ? fingerprintMessageRequest(request) : undefined;
-  const queue = host.workerSends;
-  const key = host.workerSendKey(agentId);
-  const entries = queue.get(key);
-  const matchesBinding = (other: WorkerSendBinding) =>
-    other.workspaceId === binding.workspaceId &&
-    other.cwd === binding.cwd &&
-    other.workspaceCreatedAt === binding.workspaceCreatedAt &&
-    other.agentCreatedAt === binding.agentCreatedAt;
-  const findReplay = () => {
-    for (const entry of entries?.values() ?? []) {
-      if (entry.state === "held" && !matchesBinding(entry.binding)) queue.remove(key, entry);
-    }
-    const existing = messageId ? entries?.get(messageId) : undefined;
-    if (!existing) return undefined;
-    if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
-    if (!matchesBinding(existing.binding)) throw new Error("agent_request_outcome_unknown");
-    // An attempted send must go through the durable pending/completed check.
-    return existing.state === "attempted" ? undefined : existing;
-  };
-  const existing = findReplay();
 
-  const attach = (entry: WorkerQueuedSend, held: boolean) => {
-    const receipt = agentMessages.enqueue(
-      {
-        ...entry.prompt,
-        activeTurnBehavior: "queue",
-        clearPendingPermissions: false,
-        retainOnStop: () => {
-          entry.state = "held";
-        },
-        validateDispatch: assertBinding,
-        onAttempt: () => {
-          entry.state = "attempted";
-        },
-      },
-      held,
-    );
-    entry.state = "live";
-    const sent = receipt.dispatched.then(() =>
-      entry.fingerprint
-        ? messageReceipts.completeQueued(agentId, entry.prompt.messageId, entry.fingerprint)
-        : undefined,
-    );
-    host.track(sent);
-    input.track(sent);
-    void sent.then(
-      () => queue.remove(key, entry),
-      (error) => {
-        if (error === workerMessageHeld) return;
-        queue.remove(key, entry);
-        logger.error({ err: error, agentId }, "Failed to dispatch queued Worker message");
-      },
-    );
-    return receipt;
-  };
-  const restore = () => {
-    assertBinding();
-    for (const entry of queue.get(key)?.values() ?? []) {
-      if (entry.state === "held" && matchesBinding(entry.binding)) attach(entry, true);
-    }
-  };
   const prepare = async () => {
     assertBinding(true);
     if (host.agents.getCached(agentId)?.archivedAt) {
@@ -154,81 +115,133 @@ export async function sendWorkerMessage(input: {
     assertBinding();
   };
 
-  if (existing) {
-    if (existing.state === "held") {
-      await prepare();
-      restore();
-      agentMessages.releaseHeld(agentId);
+  const trackDispatched = (dispatched: Promise<unknown>) => {
+    const hostAborted = new Promise<void>((resolve) => {
+      if (host.signal.aborted) resolve();
+      else host.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    const tracked = Promise.race([
+      dispatched.then(
+        () => undefined,
+        () => undefined,
+      ),
+      hostAborted,
+    ]);
+    host.track(tracked);
+    input.track?.(tracked);
+  };
+
+  if (requested === "queue") {
+    if (messageId) {
+      const { held: queueHeld, items } = await agentMessages.list(agentId);
+      const existing = items.find((item) => item.id === messageId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+        if (!matchesNonPodBinding(existing.workerBinding, binding)) {
+          throw new Error("agent_request_outcome_unknown");
+        }
+        if (existing.state === "queued" && (existing.held || queueHeld)) {
+          await prepare();
+          await agentMessages.releaseHeld(agentId);
+        }
+        return {
+          status: "queued" as const,
+          activeTurnBehavior: "queue" as const,
+          guidance: "The message is queued for delivery.",
+        };
+      }
     }
-    return {
-      status: "queued" as const,
-      activeTurnBehavior: "queue" as const,
-      guidance: "The message is queued for delivery.",
+
+    let queuedReceipt:
+      | {
+          status: "queued";
+          activeTurnBehavior: AgentMessageBehavior;
+          guidance: string;
+        }
+      | undefined;
+
+    const admit = async () => {
+      await prepare();
+      const effectiveMessageId = messageId ?? randomUUID();
+      const receipt = await agentMessages.enqueue({
+        recipientId: agentId,
+        messageId: effectiveMessageId,
+        text: msg.text,
+        attachments: prompt.attachments,
+        sessionMode: msg.sessionMode,
+        activeTurnBehavior: "queue",
+        clearPendingPermissions: false,
+        fingerprint,
+        workerBinding: binding,
+        beforeDispatch: async () => {
+          assertBinding();
+          if (fingerprint) {
+            await messageReceipts.markPending(agentId, effectiveMessageId, fingerprint);
+          }
+        },
+      });
+      trackDispatched(receipt.dispatched);
+      queuedReceipt = {
+        status: "queued",
+        activeTurnBehavior: receipt.activeTurnBehavior,
+        guidance: receipt.guidance,
+      };
     };
+
+    if (messageId) {
+      await messageReceipts.accept({ agentId, messageId, request, persistPending: true, admit });
+    } else {
+      await admit();
+    }
+    return queuedReceipt;
   }
 
-  const enqueue = async () => {
-    let entry: WorkerQueuedSend | undefined;
-    const reserve = async () => {
-      await prepare();
-      entry = queue.reserve(
-        key,
-        binding,
-        {
-          recipientId: agentId,
-          messageId: messageId ?? randomUUID(),
-          prompt: request.prompt,
-          uploadedImages: request.uploadedImages,
-          sessionMode: request.sessionMode,
-        },
-        fingerprint,
-      );
-    };
-    try {
-      if (messageId && fingerprint) {
-        if (!(await messageReceipts.beginQueued(agentId, messageId, fingerprint, reserve))) return;
-      } else {
-        await reserve();
+  let queuedReceipt:
+    | {
+        status: "queued";
+        activeTurnBehavior: AgentMessageBehavior;
+        guidance: string;
       }
-      restore();
-      return attach(entry!, false);
-    } catch (error) {
-      if (entry) queue.remove(key, entry);
-      agentMessages.detachHeld(agentId);
-      throw error;
-    }
-  };
-  if (requested === "queue") return enqueue();
+    | undefined;
 
   const send = async (beforeDispatch: () => Promise<void>) => {
     await prepare();
-    restore();
-    try {
-      const result = await sendPromptToAgent({
-        agentMessages,
-        agentManager,
-        agentStorage: host.agents,
-        agentId,
-        ...prompt,
-        messageId,
-        activeTurnBehavior: requested,
-        sessionMode: msg.sessionMode,
-        clearPendingPermissions: true,
-        validate: assertBinding,
-        admit: () => {
-          assertBinding();
-          return true;
-        },
-        beforeDispatch,
-        logger,
-      });
-      if (result.disposition === "turn_started") {
-        await waitForAgentRunStartWithTimeout(agentManager, agentId, result.started, host.signal);
-      }
-    } finally {
-      agentMessages.detachHeld(agentId);
+    const result = await sendPromptToAgent({
+      agentMessages,
+      agentManager,
+      agentStorage: host.agents,
+      agentId,
+      prompt: prompt.prompt,
+      text: msg.text,
+      attachments: prompt.attachments,
+      uploadedImages: prompt.uploadedImages,
+      messageId,
+      fingerprint,
+      activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
+      sessionMode: msg.sessionMode,
+      clearPendingPermissions: true,
+      validate: assertBinding,
+      admit: () => {
+        assertBinding();
+        return true;
+      },
+      beforeDispatch,
+      logger,
+    });
+    if (result.disposition === "queued") {
+      trackDispatched(result.receipt.dispatched);
+      queuedReceipt = {
+        status: "queued",
+        activeTurnBehavior: result.receipt.activeTurnBehavior,
+        guidance: result.receipt.guidance,
+      };
+      return "queued" as const;
+    }
+    if (result.disposition === "turn_started") {
+      await waitForAgentRunStartWithTimeout(agentManager, agentId, result.started, host.signal);
     }
   };
   if (messageId) await messageReceipts.send({ agentId, messageId, request, send });
   else await send(async () => {});
+  return queuedReceipt;
 }

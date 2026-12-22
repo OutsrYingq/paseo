@@ -94,7 +94,7 @@ function parseExtra(address: string) {
   return target;
 }
 
-export function createExtraListeners(http: HttpServer, retryMs = 2_000) {
+export function createExtraListeners(http: HttpServer | HttpsServer, retryMs = 2_000) {
   const active = new Map<string, ReturnType<typeof open>>();
   function open(address: string) {
     const { port, host } = parseExtra(address);
@@ -297,8 +297,21 @@ export function createDaemonListeners(options: {
     };
   }
 
+  function isTailscaleEndpoint(localEndpoint?: string): boolean {
+    if (!localEndpoint) return false;
+    try {
+      const target = parseListenString(localEndpoint);
+      if (target.type !== "tcp") return false;
+      const network = getTailscaleNetwork();
+      return !network.otherAddresses.has(target.host) && network.addresses.includes(target.host);
+    } catch {
+      return false;
+    }
+  }
+
   return {
     status,
+    isTailscaleEndpoint,
     async refreshStatus(localEndpoint?: string) {
       if (!stopped) await extras.retryWaiting();
       return status(localEndpoint);

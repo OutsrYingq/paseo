@@ -1,127 +1,63 @@
 import { setMaxListeners } from "node:events";
+import { mkdirSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
+import { ProviderPaseoToolsPolicySchema } from "@getpaseo/protocol/provider-config";
 import {
   createApTerminalManager,
   type ApTerminalManager,
 } from "../terminal/ap-terminal-manager.js";
+import {
+  agentMessageQueueSchema,
+  createSqliteAgentMessageQueueStore,
+  type AgentMessageQueueStore,
+} from "./agent/agent-messages/index.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
-import type { ApConversationTransport } from "./ap-conversations.js";
-import { AP_CONVERSATION_PROVIDER } from "./ap-conversations.js";
-import type { AgentMessageDelivery } from "./agent/agent-messages/delivery.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
+import {
+  createStoredAgentTimeline,
+  timelineSchema,
+  type AgentTimeline,
+} from "./agent/timeline/index.js";
+import { AP_CONVERSATION_PROVIDER, type ApConversationTransport } from "./ap-conversations.js";
 import { DaemonConfigStore } from "./daemon-config-store.js";
+import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
 import type { ModelUsageRegistry } from "./model-usage/registry.js";
-import { loadPersistedConfig } from "./persisted-config.js";
 import {
   comparePaseoObservations,
   sameWorkerTarget,
   workerAdmission,
-  type PaseoAdmissionClient,
   type PaseoAdmission,
+  type PaseoAdmissionClient,
   type PaseoObservationVersion,
   type PaseoWorkerSnapshot,
 } from "./paseo-admission.js";
-import { applyRecordPatch } from "./record-patch.js";
+import { loadPersistedConfig } from "./persisted-config.js";
 import { resolveStoredAgentUpdatedAt } from "./persistence-hooks.js";
-import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { applyRecordPatch } from "./record-patch.js";
 import { bindWorkerBridgeTarget } from "./worker-bridge-tls.js";
 import { createWorkerHostRuntime, type WorkerHostRuntime } from "./worker-host-runtime.js";
 import { WorkerWorkspaceOrganization } from "./worker-workspace-organization.js";
+import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { WorkerWorkspaceGit } from "./workspace-worker-git.js";
 
 const LogicalProviderSchema = ProviderOverrideSchema.omit({ command: true, env: true });
-
-type QueuedPrompt = Pick<
-  Parameters<AgentMessageDelivery["enqueue"]>[0],
-  "recipientId" | "prompt" | "uploadedImages" | "sessionMode"
-> & { messageId: string };
-
-export interface WorkerSendBinding {
-  workspaceId: string;
-  cwd: string;
-  workspaceCreatedAt: string;
-  agentCreatedAt: string;
-}
-
-export interface WorkerQueuedSend {
-  binding: WorkerSendBinding;
-  prompt: QueuedPrompt;
-  fingerprint?: string;
-  bytes: number;
-  state: "live" | "held" | "attempted";
-}
-
-// Reserve capacity before acknowledging a queue entry, since any live entry may be held by Stop.
-// This store contains data only and outlives individual Host generations.
-class WorkerSendQueue {
-  private readonly queues = new Map<string, Map<string, WorkerQueuedSend>>();
-  private count = 0;
-  private bytes = 0;
-
-  get(key: string): ReadonlyMap<string, WorkerQueuedSend> | undefined {
-    return this.queues.get(key);
-  }
-
-  reserve(
-    key: string,
-    binding: WorkerSendBinding,
-    prompt: QueuedPrompt,
-    fingerprint?: string,
-  ): WorkerQueuedSend {
-    const bytes = Buffer.byteLength(JSON.stringify({ key, binding, prompt, fingerprint }));
-    if (this.count >= 1024 || this.bytes + bytes > 32 * 1024 * 1024) {
-      throw new Error("Central Worker message queue is full");
-    }
-    let queue = this.queues.get(key);
-    if (!queue) this.queues.set(key, (queue = new Map()));
-    const entry: WorkerQueuedSend = { binding, prompt, fingerprint, bytes, state: "live" };
-    queue.set(prompt.messageId, entry);
-    this.count++;
-    this.bytes += bytes;
-    return entry;
-  }
-
-  remove(key: string, entry: WorkerQueuedSend): void {
-    const queue = this.queues.get(key);
-    if (queue?.get(entry.prompt.messageId) !== entry) return;
-    queue.delete(entry.prompt.messageId);
-    if (!queue.size) this.queues.delete(key);
-    this.count--;
-    this.bytes -= entry.bytes;
-  }
-
-  heldWorkerIds(): Set<string> {
-    const ids = new Set<string>();
-    for (const [key, queue] of this.queues) {
-      for (const entry of queue.values()) {
-        if (entry.state !== "held") continue;
-        ids.add(key.slice(0, key.indexOf("/")));
-        break;
-      }
-    }
-    return ids;
-  }
-
-  purgeHeld(workerIds: ReadonlySet<string>): void {
-    for (const [key, queue] of this.queues) {
-      if (!workerIds.has(key.slice(0, key.indexOf("/")))) continue;
-      for (const entry of queue.values()) {
-        if (entry.state === "held") this.remove(key, entry);
-      }
-    }
-  }
-}
+const StrictLogicalProviderSchema = LogicalProviderSchema.extend({
+  paseoTools: ProviderPaseoToolsPolicySchema.strict().optional(),
+}).strict();
 
 export class LogicalHost {
   readonly home: string;
+  readonly database: DaemonDatabase;
+  readonly timeline: AgentTimeline;
+  readonly agentMessageQueueStore: AgentMessageQueueStore;
   readonly configStore: DaemonConfigStore;
   readonly agents: AgentStorage;
   readonly projects: FileBackedProjectRegistry;
@@ -158,92 +94,129 @@ export class LogicalHost {
       modelUsage?: ModelUsageRegistry;
     },
     private readonly onIdle?: () => void,
-    readonly workerSends = new WorkerSendQueue(),
   ) {
     this.home = join(home, "logical-hosts", `host-${identity.scope}`);
-    const persisted = loadPersistedConfig(this.home, logger);
-    const daemon = persisted.daemon ?? {};
-    this.hasCodexActivitySelection = daemon.enableTerminalAgentHooks !== undefined;
-    const providers = Object.fromEntries(
-      Object.entries(persisted.agents?.providers ?? {}).map(([id, provider]) => [
-        id,
-        LogicalProviderSchema.parse(provider),
-      ]),
-    );
-    this.configStore = new DaemonConfigStore(
-      this.home,
-      {
-        relay: { enabled: false },
-        mcp: {
-          enabled: false,
-          injectIntoAgents: worker ? (daemon.mcp?.injectIntoAgents ?? true) : false,
-        },
-        usage: { enabled: false },
-        browserTools: { enabled: !!worker && daemon.browserTools?.enabled === true },
-        metadataGeneration: { providers: [] },
-        autoArchiveAfterMerge: false,
-        enableTerminalAgentHooks:
-          worker?.providers.includes("codex") === true && daemon.enableTerminalAgentHooks === true,
-        terminalProfiles: daemon.terminalProfiles,
-        appendSystemPrompt: worker ? (daemon.appendSystemPrompt ?? "") : "",
-        providers,
-        agentProfiles: daemon.agentProfiles ?? [],
-        skills: persisted.agents?.skills,
-      },
-      logger,
-      {
-        startupPersisted: persisted,
-        relayEnabledMutable: false,
-        installedWorkerProviders: worker?.providers,
-      },
-    );
-    this.agents = new AgentStorage(join(this.home, "agents"), logger);
-    this.projects = new FileBackedProjectRegistry(
-      join(this.home, "projects", "projects.json"),
-      logger,
-    );
-    this.workspaces = new FileBackedWorkspaceRegistry(
-      join(this.home, "projects", "workspaces.json"),
-      logger,
-    );
-    if (worker) {
-      setMaxListeners(0, this.signal);
-      this.terminalAvailable = worker.terminalUrl !== undefined;
-      this.skillsAvailable = worker.workerSkillsVersion === "1";
-      const target = bindWorkerBridgeTarget(worker.target, this.signal);
-      this.terminals = createApTerminalManager({
-        url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
-        workerId: identity.scope,
-        target,
-        signal: this.signal,
-        codexActivitySelection: async () => {
-          await this.codexActivityOperation;
-          return this.configStore.get().enableTerminalAgentHooks;
-        },
-      });
-      this.workerRuntime = createWorkerHostRuntime(
-        this,
-        target,
-        worker.providers,
-        this.logger,
-        worker.conversations,
-        worker.conversationsAvailable,
-        worker.modelUsage,
+    mkdirSync(this.home, { recursive: true });
+    this.database = openDaemonDatabase({
+      path: join(this.home, "paseo.db"),
+      modules: [timelineSchema, agentMessageQueueSchema],
+      logger: logger.child({ module: "database" }),
+    });
+    try {
+      this.timeline = createStoredAgentTimeline(this.database);
+      this.agentMessageQueueStore = createSqliteAgentMessageQueueStore(this.database);
+      const persisted = loadPersistedConfig(this.home, logger);
+      const daemon = persisted.daemon ?? {};
+      this.hasCodexActivitySelection = daemon.enableTerminalAgentHooks !== undefined;
+      const providers = Object.fromEntries(
+        Object.entries(persisted.agents?.providers ?? {}).map(([id, provider]) => [
+          id,
+          LogicalProviderSchema.parse(provider),
+        ]),
       );
-      this.workspaceGit = new WorkerWorkspaceGit(this);
-      this.workspaceOrganization = new WorkerWorkspaceOrganization({
-        projects: this.projects,
-        workspaces: this.workspaces,
-        agentStorage: this.agents,
-        agentManager: this.workerRuntime.agentManager,
-        sessionLogger: this.logger,
-      });
-      this.restoreCodexActivity();
+      const tools = worker
+        ? {
+            enabled: daemon.tools?.enabled ?? daemon.mcp?.injectIntoAgents ?? true,
+            groups: {
+              orchestration: daemon.tools?.groups?.orchestration ?? true,
+              schedules: false,
+              changeRequests: false,
+              browser: daemon.tools?.groups?.browser ?? daemon.browserTools?.enabled ?? false,
+            },
+          }
+        : {
+            enabled: false,
+            groups: {
+              orchestration: false,
+              schedules: false,
+              changeRequests: false,
+              browser: false,
+            },
+          };
+      this.configStore = new DaemonConfigStore(
+        this.home,
+        {
+          relay: { enabled: false },
+          tools,
+          mcp: {
+            enabled: false,
+            injectIntoAgents: tools.enabled,
+          },
+          usage: { enabled: false },
+          browserTools: { enabled: tools.groups.browser },
+          metadataGeneration: { providers: [] },
+          autoArchiveAfterMerge: false,
+          enableTerminalAgentHooks:
+            worker?.providers.includes("codex") === true &&
+            daemon.enableTerminalAgentHooks === true,
+          terminalProfiles: daemon.terminalProfiles,
+          appendSystemPrompt: worker ? (daemon.appendSystemPrompt ?? "") : "",
+          providers,
+          agentProfiles: daemon.agentProfiles ?? [],
+          skills: persisted.agents?.skills,
+        },
+        logger,
+        {
+          startupPersisted: persisted,
+          relayEnabledMutable: false,
+          installedWorkerProviders: worker?.providers,
+        },
+      );
+      this.agents = new AgentStorage(join(this.home, "agents"), logger);
+      this.projects = new FileBackedProjectRegistry(
+        join(this.home, "projects", "projects.json"),
+        logger,
+      );
+      this.workspaces = new FileBackedWorkspaceRegistry(
+        join(this.home, "projects", "workspaces.json"),
+        logger,
+      );
+      if (worker) {
+        setMaxListeners(0, this.signal);
+        this.terminalAvailable = worker.terminalUrl !== undefined;
+        this.skillsAvailable = worker.workerSkillsVersion === "1";
+        const target = bindWorkerBridgeTarget(worker.target, this.signal);
+        this.terminals = createApTerminalManager({
+          url: `https://${worker.target.tlsServerName}:4602/v1/terminal`,
+          workerId: identity.scope,
+          target,
+          signal: this.signal,
+          codexActivitySelection: async () => {
+            await this.codexActivityOperation;
+            return this.configStore.get().enableTerminalAgentHooks;
+          },
+        });
+        this.workerRuntime = createWorkerHostRuntime(
+          this,
+          target,
+          worker.providers,
+          this.logger,
+          worker.conversations,
+          worker.conversationsAvailable,
+          worker.modelUsage,
+        );
+        this.workspaceGit = new WorkerWorkspaceGit(this);
+        this.workspaceOrganization = new WorkerWorkspaceOrganization({
+          projects: this.projects,
+          workspaces: this.workspaces,
+          agentStorage: this.agents,
+          agentManager: this.workerRuntime.agentManager,
+          sessionLogger: this.logger,
+        });
+        this.restoreCodexActivity();
+      }
+    } catch (error) {
+      this.database.close();
+      throw error;
     }
   }
 
   getWorkerRuntime(): WorkerHostRuntime | undefined {
     return this.workerRuntime;
+  }
+
+  async start(): Promise<void> {
+    await this.workerRuntime?.start();
   }
 
   stopAccepting(reason?: string): void {
@@ -272,10 +245,6 @@ export class LogicalHost {
     };
     void operation.then(release, release);
     return operation;
-  }
-
-  workerSendKey(agentId: string): string {
-    return `${this.identity.scope}/${JSON.stringify([this.identity.serverId, agentId])}`;
   }
 
   admitSend<T>(agentId: string, admit: () => Promise<T>): Promise<T> {
@@ -314,6 +283,7 @@ export class LogicalHost {
   }
 
   async close(): Promise<void> {
+    this.stopAccepting("LogicalHost closing");
     await this.terminals?.closeTerminals().catch((err: unknown) => {
       this.logger.warn({ err }, "Could not close retired Worker terminals");
     });
@@ -321,6 +291,11 @@ export class LogicalHost {
     // A response may have detached while its native or durable work was still settling.
     while (this.operations.size) await Promise.allSettled(this.operations);
     await this.agents.flush();
+    try {
+      await this.timeline.close();
+    } finally {
+      this.database.close();
+    }
   }
 
   private serializeCodexActivity<T>(run: () => Promise<T>): Promise<T> {
@@ -356,6 +331,7 @@ export class LogicalHost {
       agentProfiles,
       providers,
       removeProviders,
+      tools,
       mcp,
       browserTools,
       appendSystemPrompt,
@@ -363,10 +339,27 @@ export class LogicalHost {
       enableTerminalAgentHooks,
       ...unsupported
     } = patch;
+    const hasUnsupportedTools =
+      tools !== undefined &&
+      (Object.keys(tools).some((key) => key !== "enabled" && key !== "groups") ||
+        (tools.groups !== undefined &&
+          (tools.groups.schedules === true ||
+            tools.groups.changeRequests === true ||
+            Object.keys(tools.groups).some(
+              (key) =>
+                key !== "orchestration" &&
+                key !== "browser" &&
+                key !== "schedules" &&
+                key !== "changeRequests",
+            ))));
     if (
       Object.keys(unsupported).length > 0 ||
+      hasUnsupportedTools ||
       (!this.worker &&
-        (mcp !== undefined || browserTools !== undefined || appendSystemPrompt !== undefined)) ||
+        (tools !== undefined ||
+          mcp !== undefined ||
+          browserTools !== undefined ||
+          appendSystemPrompt !== undefined)) ||
       (terminalProfiles !== undefined && !this.terminalAvailable) ||
       (mcp && Object.keys(mcp).some((key) => key !== "injectIntoAgents")) ||
       (browserTools && Object.keys(browserTools).some((key) => key !== "enabled"))
@@ -378,6 +371,7 @@ export class LogicalHost {
         (profile) => profile.provider !== AP_CONVERSATION_PROVIDER,
       ),
       removeProviders,
+      tools,
       mcp,
       browserTools,
       appendSystemPrompt,
@@ -389,7 +383,7 @@ export class LogicalHost {
             if (this.worker && !this.worker.providers.some((installed) => installed === id)) {
               throw new Error(`Provider '${id}' is not installed on this Worker`);
             }
-            return [id, LogicalProviderSchema.strict().parse(provider)];
+            return [id, StrictLogicalProviderSchema.parse(provider)];
           }),
         ),
     };
@@ -478,7 +472,6 @@ interface WorkerGeneration {
 
 export class CentralWorkerHosts {
   private readonly active = new Map<string, WorkerGeneration>();
-  private readonly workerSends = new WorkerSendQueue();
   private readonly shutdown = new AbortController();
   private snapshot?: PaseoWorkerSnapshot;
   private observedEpoch = 0;
@@ -497,7 +490,8 @@ export class CentralWorkerHosts {
     private readonly client: Pick<
       PaseoAdmissionClient,
       "admit" | "bridgeTarget" | "purgedWorkers" | "watchWorkerStates" | "requestAgentConversations"
-    > & Partial<Pick<PaseoAdmissionClient, "close">>,
+    > &
+      Partial<Pick<PaseoAdmissionClient, "close">>,
     private readonly home: string,
     private readonly logger: Logger,
     private readonly modelUsage?: ModelUsageRegistry,
@@ -612,8 +606,8 @@ export class CentralWorkerHosts {
         },
       );
       inspected = this.snapshot;
-      const known = this.workerSends.heldWorkerIds();
-      for (const id of this.latestAdmissions.keys()) known.add(id);
+      const known = new Set<string>(this.latestAdmissions.keys());
+      for (const id of this.active.keys()) known.add(id);
       for (const entry of entries) {
         if (entry.isDirectory() && /^host-ctr-[a-f0-9]{12}$/.test(entry.name)) {
           known.add(entry.name.slice("host-".length));
@@ -653,7 +647,6 @@ export class CentralWorkerHosts {
       const generation = this.active.get(id);
       if (generation) await this.retire(id, generation, "Worker was permanently deleted.");
       await rm(join(directory, `host-${id}`), { recursive: true, force: true });
-      this.workerSends.purgeHeld(new Set([id]));
       this.latestAdmissions.delete(id);
       fence.cleaned = true;
       const snapshot = this.snapshot;
@@ -744,11 +737,20 @@ export class CentralWorkerHosts {
             .getWorkerRuntime()
             ?.setConversationsAvailable(admission.agentConversationsVersion === "1");
         }
+        const release = prior.host.retainSession();
+        try {
+          await prior.host.start();
+          signal.throwIfAborted();
+          this.assertCurrentAdmission(admission);
+        } catch (error) {
+          release();
+          throw error;
+        }
         prior.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
         return {
           host: prior.host,
           permissions: admission.permissions,
-          release: prior.host.retainSession(),
+          release,
         };
       }
       // Keep the scope tied to the AP Worker ID, never to its Pod or the supplied authority.
@@ -778,15 +780,23 @@ export class CentralWorkerHosts {
             conversationsAvailable: admission.agentConversationsVersion === "1",
           },
           () => this.retire(scope, generation),
-          this.workerSends,
         ),
       };
       this.active.set(scope, generation);
+      const release = generation.host.retainSession();
+      try {
+        await generation.host.start();
+        signal.throwIfAborted();
+        this.assertCurrentAdmission(admission);
+      } catch (error) {
+        release();
+        throw error;
+      }
       generation.host.getWorkerRuntime()?.conversationDirectory?.reconcile();
       return {
         host: generation.host,
         permissions: admission.permissions,
-        release: generation.host.retainSession(),
+        release,
       };
     }
   }

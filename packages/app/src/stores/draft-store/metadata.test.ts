@@ -1,12 +1,18 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
-import { getDraftDelivery, useDraftStore } from "./index";
+import { applyPersistedDraftStorageUpdate, useDraftStore } from "./index";
+import { DRAFT_STORE_VERSION } from "./state";
 
 const draftKey = "draft:metadata";
 
 describe("a draft's plugin metadata", () => {
   beforeEach(() => {
-    useDraftStore.setState({ drafts: {}, metadataByDraftKey: {} });
+    useDraftStore.setState({
+      drafts: {},
+      createModalDraft: null,
+      metadataByDraftKey: {},
+      textReplacementRequestByDraftKey: {},
+    });
   });
 
   it("is there when the draft's composer mounts again", () => {
@@ -35,36 +41,131 @@ describe("a draft's plugin metadata", () => {
   });
 });
 
-describe("a running agent's draft delivery", () => {
-  it("keeps an uncertain send on remount but clears it on explicit edits and new sends", () => {
-    const key = buildDraftStoreKey({ serverId: "host", agentId: "agent" });
-    const otherHost = buildDraftStoreKey({ serverId: "other-host", agentId: "agent" });
-    const otherAgent = buildDraftStoreKey({ serverId: "host", agentId: "other-agent" });
-    const attachment = {
-      kind: "workspace_file" as const,
-      path: "a.ts",
-      selection: { kind: "whole_file" as const },
-    };
-    const options = {
-      messageId: "uncertain",
-      activeTurnBehavior: "steer" as const,
-      attachments: [],
-    };
+describe("cross-window draft storage sync", () => {
+  beforeEach(() => {
+    useDraftStore.setState({
+      drafts: {},
+      createModalDraft: null,
+      metadataByDraftKey: {},
+      textReplacementRequestByDraftKey: {},
+    });
+  });
+
+  it("skips setState on no-op storage updates and notifies mounted editors when peer text changes", () => {
+    useDraftStore.setState({
+      drafts: {
+        agentA: {
+          input: { text: "old text", attachments: [] },
+          lifecycle: "active",
+          updatedAt: 100,
+          version: 1,
+        },
+      },
+    });
+
+    const listener = vi.fn();
+    const unsubscribe = useDraftStore.subscribe(listener);
+    try {
+      const sameEnvelope = JSON.stringify({
+        version: DRAFT_STORE_VERSION,
+        state: {
+          drafts: {
+            agentA: {
+              input: { text: "old text", attachments: [] },
+              lifecycle: "active",
+              updatedAt: 100,
+              version: 1,
+            },
+          },
+          createModalDraft: null,
+        },
+      });
+      expect(applyPersistedDraftStorageUpdate(sameEnvelope)).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+
+      const updatedEnvelope = JSON.stringify({
+        version: DRAFT_STORE_VERSION,
+        state: {
+          drafts: {
+            agentA: {
+              input: { text: "from peer window", attachments: [] },
+              lifecycle: "active",
+              updatedAt: 200,
+              version: 2,
+            },
+          },
+          createModalDraft: null,
+        },
+      });
+      expect(applyPersistedDraftStorageUpdate(updatedEnvelope)).toBe(true);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(useDraftStore.getState().getDraftInput("agentA")?.text).toBe("from peer window");
+      expect(useDraftStore.getState().textReplacementRequestByDraftKey.agentA).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("writes abandoned tombstones when discarding orphaned workspace drafts so peers do not resurrect them", () => {
+    const orphanKey = buildDraftStoreKey({
+      serverId: "srv-1",
+      agentId: "",
+      draftId: "orphan-1",
+    });
+    useDraftStore.setState({
+      drafts: {
+        [orphanKey]: {
+          input: { text: "stale tab draft", attachments: [] },
+          lifecycle: "active",
+          updatedAt: 100,
+          version: 1,
+        },
+      },
+    });
+
+    expect(useDraftStore.getState().discardOrphanedWorkspaceDrafts(new Set())).toBe(true);
+    expect(useDraftStore.getState().drafts[orphanKey]).toMatchObject({
+      lifecycle: "abandoned",
+      input: { text: "", attachments: [] },
+    });
+    // Subsequent sweeps treat the tombstone as already discarded.
+    expect(useDraftStore.getState().discardOrphanedWorkspaceDrafts(new Set())).toBe(false);
+  });
+
+  it("flushes locally staged typing before merging a delayed peer storage update", () => {
     const store = useDraftStore.getState();
-    store.saveDraftInput({ draftKey: key, draft: { text: "review", attachments: [attachment] } });
-    getDraftDelivery(key).remember(options, "review", [attachment]);
+    useDraftStore.setState({
+      drafts: {
+        agentA: {
+          input: { text: "hel", attachments: [] },
+          lifecycle: "active",
+          updatedAt: 100,
+          version: 1,
+        },
+      },
+    });
 
-    expect(getDraftDelivery(otherHost).take("review", [attachment])).toBeUndefined();
-    expect(getDraftDelivery(otherAgent).take("review", [attachment])).toBeUndefined();
-    expect(getDraftDelivery(key).take("review", [{ ...attachment }])).toEqual(options);
+    // User types before the next paint commits the staged edit.
+    store.stageDraftText({ draftKey: "agentA", text: "hello" });
 
-    getDraftDelivery(key).remember(options, "review", [attachment]);
-    store.replaceDraftText({ draftKey: key, text: "edited" });
-    store.replaceDraftText({ draftKey: key, text: "review" });
-    expect(getDraftDelivery(key).take("review", [attachment])).toBeUndefined();
+    // A delayed peer update with an older timestamp arrives before paint.
+    const delayedPeerUpdate = JSON.stringify({
+      version: DRAFT_STORE_VERSION,
+      state: {
+        drafts: {
+          agentA: {
+            input: { text: "from peer earlier", attachments: [] },
+            lifecycle: "active",
+            updatedAt: Date.now() - 10_000,
+            version: 2,
+          },
+        },
+        createModalDraft: null,
+      },
+    });
 
-    getDraftDelivery(key).remember(options, "review", [attachment]);
-    store.clearDraftInput({ draftKey: key, lifecycle: "sent" });
-    expect(getDraftDelivery(key).take("review", [attachment])).toBeUndefined();
+    expect(applyPersistedDraftStorageUpdate(delayedPeerUpdate)).toBe(false);
+    expect(useDraftStore.getState().getDraftInput("agentA")?.text).toBe("hello");
+    expect(useDraftStore.getState().textReplacementRequestByDraftKey.agentA).toBeUndefined();
   });
 });

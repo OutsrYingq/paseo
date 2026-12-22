@@ -39,7 +39,13 @@ export class WorkerWorkspaceOrganization {
       const workspace = await this.deps.workspaces.get(workspaceId);
       if (!workspace) throw new Error(`Worker workspace not found: ${workspaceId}`);
       if (workspace.archivedAt) {
-        return { archivedAgentIds: [], archivedWorkspaceIds: [], removedDirectory: false };
+        return {
+          status: "archived",
+          archivedAt: workspace.archivedAt,
+          archivedAgentIds: [],
+          archivedWorkspaceIds: [],
+          removedDirectory: false,
+        };
       }
       checkpoint();
       const archived = await archiveWorkspaceContents(
@@ -51,6 +57,8 @@ export class WorkerWorkspaceOrganization {
       checkpoint();
       await this.deps.workspaces.archive(workspaceId, archivedAt);
       return {
+        status: "archived",
+        archivedAt,
         archivedAgentIds: [...archived],
         archivedWorkspaceIds: [workspaceId],
         removedDirectory: false,
@@ -72,6 +80,7 @@ export class WorkerWorkspaceOrganization {
       if (workspace.projectId !== projectId) continue;
       const outcome = await this.archive(workspace.workspaceId, killTerminalsForWorkspace);
       if (outcome.kind === "canceled") throw new Error("Workspace archive was undone");
+      if (outcome.kind === "blocked") throw new Error("Workspace archive was blocked");
       removedWorkspaceIds.push(...outcome.result.archivedWorkspaceIds);
     }
     await this.withProjectRecords(async () => {
@@ -88,7 +97,7 @@ export class WorkerWorkspaceOrganization {
     archivedAt = workspace.archivedAt,
   ): Promise<void> {
     const { projects, workspaces, agentManager, agentStorage, sessionLogger } = this.deps;
-    const project = await projects.get(workspace.projectId);
+    const project = workspace.projectId ? await projects.get(workspace.projectId) : null;
     if (!project || project.archivedAt) {
       throw new Error(`Active project not found: ${workspace.projectId}`);
     }

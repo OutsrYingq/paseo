@@ -1,14 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AgentActiveTurnBehaviorSchema } from "@getpaseo/protocol/messages";
-import { WORKER_BROWSER_COMMANDS } from "@getpaseo/protocol/browser-automation/rpc-schemas";
-import { registerBrowserTools } from "../../browser-tools/tools.js";
-import type { WorkerBrowserGrants } from "../../browser-tools/worker-grants.js";
 import { getParentAgentIdFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import type { Logger } from "pino";
 import { z } from "zod";
+import { registerBrowserTools } from "../../browser-tools/tools.js";
+import {
+  WORKER_BROWSER_COMMANDS,
+  type WorkerBrowserGrants,
+} from "../../browser-tools/worker-grants.js";
 import type { LogicalHost } from "../../logical-hosts.js";
 import { workerAdmission } from "../../paseo-admission.js";
+import { resolveDaemonToolsFromMutableConfig } from "../../tools-config.js";
 import { summarizeAgentActivity } from "../activity-curator.js";
 import type { AgentMessageDelivery } from "../agent-messages/delivery.js";
 import type { AgentManager } from "../agent-manager.js";
@@ -16,6 +19,7 @@ import { startCreatedAgentInitialPrompt } from "../agent-prompt.js";
 import { isPaseoToolEnabled, resolvePaseoToolPolicy } from "../paseo-tool-policy.js";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
 import { WorkerAgentPrincipal } from "../worker-agent-principal.js";
+import { BUILTIN_TOOL_METADATA, type BuiltInToolName } from "./tool-metadata.js";
 import type { PaseoToolCatalog, PaseoToolDefinition, PaseoToolExecutionContext } from "./types.js";
 
 const createInput = z.strictObject({
@@ -52,17 +56,24 @@ export function createWorkerPaseoToolCatalog(options: {
   logger: Logger;
 }): PaseoToolCatalog {
   const { agentManager, host, callerAgentId, paseoToolPolicy, logger } = options;
-  const tools = new Map<string, PaseoToolDefinition>();
-  const workspaceTools = new Map<string, PaseoToolDefinition>();
+  const allTools = new Map<string, PaseoToolDefinition>();
+  const orchestrationTools = new Map<string, PaseoToolDefinition>();
+  const browserTools = new Map<string, PaseoToolDefinition>();
   const emptyTools: ReadonlyMap<string, PaseoToolDefinition> = new Map();
   let creating = false;
 
   function assertHostToolEnabled(name: string) {
     const config = host.configStore.get();
-    if (!config.mcp.injectIntoAgents)
+    const toolsConfig = resolveDaemonToolsFromMutableConfig(config);
+    if (!toolsConfig.enabled) {
       throw new Error("Paseo tools are disabled on this Worker Host");
-    if (browserToolNames.has(name) && !config.browserTools.enabled) {
-      throw new Error("Browser tools are disabled on this Worker Host");
+    }
+    if (browserToolNames.has(name)) {
+      if (!toolsConfig.groups.browser) {
+        throw new Error("Browser tools are disabled on this Worker Host");
+      }
+    } else if (!toolsConfig.groups.orchestration) {
+      throw new Error("Orchestration tools are disabled on this Worker Host");
     }
     return config;
   }
@@ -93,8 +104,13 @@ export function createWorkerPaseoToolCatalog(options: {
     }
   }
 
+  function registerOrchestrationTool(tool: PaseoToolDefinition) {
+    allTools.set(tool.name, tool);
+    orchestrationTools.set(tool.name, tool);
+  }
+
   function registerScoped<T>(
-    name: string,
+    name: BuiltInToolName,
     description: string,
     inputSchema: z.ZodType<T>,
     handler: (
@@ -104,7 +120,8 @@ export function createWorkerPaseoToolCatalog(options: {
     ) => unknown,
   ) {
     if (!isPaseoToolEnabled(paseoToolPolicy, name)) return;
-    tools.set(name, {
+    registerOrchestrationTool({
+      ...BUILTIN_TOOL_METADATA[name],
       name,
       description,
       inputSchema,
@@ -130,7 +147,8 @@ export function createWorkerPaseoToolCatalog(options: {
   }
 
   if (isPaseoToolEnabled(paseoToolPolicy, createName)) {
-    tools.set(createName, {
+    registerOrchestrationTool({
+      ...BUILTIN_TOOL_METADATA[createName],
       name: createName,
       description:
         "Start one child in this workspace using your current provider, model, and permission mode. Returns the child ID after dispatch.",
@@ -229,7 +247,10 @@ export function createWorkerPaseoToolCatalog(options: {
   }
 
   if (isPaseoToolEnabled(paseoToolPolicy, resultName)) {
-    tools.set(resultName, {
+    registerOrchestrationTool({
+      group: "orchestration",
+      scope: "agent",
+      permission: "workspace.read",
       name: resultName,
       description:
         "Read a direct child's current status and latest assistant result from this workspace.",
@@ -299,7 +320,7 @@ export function createWorkerPaseoToolCatalog(options: {
       if (!child) throw new Error("Use get_agent_result for a closed Worker child");
       return {
         agentId,
-        ...summarizeAgentActivity(agentManager.getTimeline(agentId), limit),
+        ...summarizeAgentActivity(await agentManager.getTimeline(agentId), limit),
         currentModeId: child.currentModeId ?? null,
       };
     },
@@ -327,13 +348,12 @@ export function createWorkerPaseoToolCatalog(options: {
       };
       context.signal?.throwIfAborted();
       validateDispatch();
-      const receipt = options.agentMessages.enqueue({
+      const receipt = await options.agentMessages.enqueue({
         recipientId: agentId,
-        prompt,
+        text: prompt,
         activeTurnBehavior,
         source: { kind: "agent-message", agentId: source.id },
         beforeDispatch: validateDispatch,
-        validateDispatch,
       });
       return {
         success: true,
@@ -394,9 +414,8 @@ export function createWorkerPaseoToolCatalog(options: {
     },
   );
 
-  for (const [name, tool] of tools) workspaceTools.set(name, tool);
   const browserGrants = options.browserGrants;
-  if (browserGrants && paseoToolPolicy?.workerBrowser !== false)
+  if (browserGrants)
     registerBrowserTools({
       callerAgentId,
       resolveCallerAgent: () =>
@@ -415,7 +434,8 @@ export function createWorkerPaseoToolCatalog(options: {
           config.inputSchema instanceof z.ZodType
             ? config.inputSchema
             : z.strictObject(config.inputSchema ?? {});
-        tools.set(name, {
+        const tool: PaseoToolDefinition = {
+          ...BUILTIN_TOOL_METADATA[name],
           ...config,
           name,
           description:
@@ -447,7 +467,7 @@ export function createWorkerPaseoToolCatalog(options: {
                 provider,
                 assertHostToolEnabled(name).providers,
               );
-              if (policy?.workerBrowser === false || !isPaseoToolEnabled(policy, name)) {
+              if (!isPaseoToolEnabled(policy, name)) {
                 throw new Error("Browser tools are disabled for this Worker provider");
               }
             };
@@ -456,13 +476,19 @@ export function createWorkerPaseoToolCatalog(options: {
               handler(schema.parse(input), context),
             );
           },
-        });
+        };
+        allTools.set(name, tool);
+        browserTools.set(name, tool);
       },
     });
-  function enabledDefinitions() {
-    const config = host.configStore.get();
-    if (!config.mcp.injectIntoAgents) return emptyTools;
-    return config.browserTools.enabled ? tools : workspaceTools;
+
+  function enabledDefinitions(): ReadonlyMap<string, PaseoToolDefinition> {
+    const toolsConfig = resolveDaemonToolsFromMutableConfig(host.configStore.get());
+    if (!toolsConfig.enabled) return emptyTools;
+    if (toolsConfig.groups.orchestration && toolsConfig.groups.browser) return allTools;
+    if (toolsConfig.groups.orchestration) return orchestrationTools;
+    if (toolsConfig.groups.browser) return browserTools;
+    return emptyTools;
   }
 
   return {
@@ -471,7 +497,7 @@ export function createWorkerPaseoToolCatalog(options: {
     },
     getTool: (name) => enabledDefinitions().get(name),
     async executeTool(name, input, context = {}) {
-      const tool = tools.get(name);
+      const tool = allTools.get(name);
       if (!tool) throw new Error(`Unknown Worker tool: ${name}`);
       assertHostToolEnabled(name);
       return tool.handler(input, context);

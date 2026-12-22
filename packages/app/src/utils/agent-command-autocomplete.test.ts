@@ -115,21 +115,6 @@ describe("findActiveSlashCommand", () => {
     });
   });
 
-  it("still detects a native skill typed in prose", () => {
-    const text = "use /skill:brief";
-    expect(findActiveSlashCommand({ text, cursorIndex: text.length })?.position).toBe("inline");
-  });
-
-  it("does not treat an AP skill typed in prose as a command", () => {
-    expect(
-      findActiveSlashCommand({
-        text: "please use /skill:brief",
-        cursorIndex: "please use /skill:brief".length,
-        leadingOnly: true,
-      }),
-    ).toBeNull();
-  });
-
   it("returns null when the cursor is outside the slash token", () => {
     expect(
       findActiveSlashCommand({
@@ -172,23 +157,6 @@ describe("applySlashCommandReplacement", () => {
         commandName: "taste",
       }),
     ).toBe("use /taste ");
-  });
-
-  it("preserves AP's native /skill:name syntax and the prompt arguments", () => {
-    const apDraft = "  /skill:b summarize the patch";
-    const command = findActiveSlashCommand({
-      text: apDraft,
-      cursorIndex: "  /skill:b".length,
-      leadingOnly: true,
-    });
-    expect(command).toEqual({ start: 2, end: 10, query: "skill:b", position: "start" });
-    expect(
-      applySlashCommandReplacement({
-        text: apDraft,
-        command: command!,
-        commandName: "skill:brief",
-      }),
-    ).toBe("  /skill:brief summarize the patch");
   });
 
   it("commits a start slash token at the prompt tail", () => {

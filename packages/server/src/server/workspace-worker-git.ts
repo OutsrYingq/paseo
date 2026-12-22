@@ -23,8 +23,10 @@ import {
 import type {
   WorkspaceGitBranchSuggestionsOptions,
   WorkspaceGitBranchValidationResult,
+  WorkspaceGitLocalSnapshotOptions,
   WorkspaceGitRuntimeSnapshot,
   WorkspaceGitService,
+  WorkspaceGitSnapshotOptions,
 } from "./workspace-git-service.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 
@@ -116,7 +118,7 @@ type Placement = Pick<
 /** Central resolves scope from this Host's registries; Bridge rechecks it in the Pod. */
 export class WorkerWorkspaceGit implements Pick<
   WorkspaceGitService,
-  "getSnapshot" | "suggestBranchesForCwd" | "validateBranchRef"
+  "getSnapshot" | "getGitSnapshot" | "suggestBranchesForCwd" | "validateBranchRef"
 > {
   existingWorktreesAvailable = false;
   private existingWorktreesProbe?: Promise<void>;
@@ -246,8 +248,9 @@ export class WorkerWorkspaceGit implements Pick<
   }
 
   async isRegisteredCheckoutPresent(workspace: PersistedWorkspaceRecord): Promise<boolean> {
+    const projectId = workspace.projectId ?? undefined;
     if (workspace.isPaseoOwnedWorktree) {
-      const project = await this.resolveProject({ projectId: workspace.projectId });
+      const project = await this.resolveProject({ projectId });
       const snapshot = await this.readSnapshot(project, workspace.cwd, workspace);
       return (
         snapshot.git.isGit &&
@@ -255,7 +258,7 @@ export class WorkerWorkspaceGit implements Pick<
         snapshot.git.mainRepoRoot === workspace.mainRepoRoot
       );
     }
-    const checkout = await this.resolveDirectoryAttachment(workspace.cwd, workspace.projectId);
+    const checkout = await this.resolveDirectoryAttachment(workspace.cwd, projectId);
     return (
       checkout?.worktreeRoot === workspace.worktreeRoot &&
       checkout?.mainRepoRoot === workspace.mainRepoRoot
@@ -288,7 +291,7 @@ export class WorkerWorkspaceGit implements Pick<
       throw new Error("Worker checkout placement is ambiguous");
     }
     const project = await this.resolveProject(
-      workspace ? { projectId: workspace.projectId } : { cwd },
+      workspace ? { projectId: workspace.projectId ?? undefined } : { cwd },
     );
     return { cwd, project, workspace };
   }
@@ -394,7 +397,7 @@ export class WorkerWorkspaceGit implements Pick<
       workspace.branch !== expectedBranch
     )
       return null;
-    const project = await this.resolveProject({ projectId: workspace.projectId });
+    const project = await this.resolveProject({ projectId: workspace.projectId ?? undefined });
     const result = await this.call(project, {
       operation: "rename-first-agent",
       cwd: workspace.cwd,
@@ -415,7 +418,7 @@ export class WorkerWorkspaceGit implements Pick<
       if (!workspace?.isPaseoOwnedWorktree || workspace.archivedAt || !workspace.worktreeRoot) {
         throw new Error("Workspace is not an active Paseo worktree");
       }
-      const project = await this.resolveProject({ projectId: workspace.projectId });
+      const project = await this.resolveProject({ projectId: workspace.projectId ?? undefined });
       const result = await this.call(project, {
         operation: "validate-branch",
         cwd: workspace.cwd,
@@ -462,12 +465,17 @@ export class WorkerWorkspaceGit implements Pick<
       workspaceId: placement?.workspaceId,
       base: placement?.baseBranch ?? undefined,
     });
+    const worktreeRelativeCwd =
+      result.isGit && result.worktreeRoot && within(result.worktreeRoot, cwd)
+        ? posix.relative(result.worktreeRoot, cwd)
+        : null;
     return {
       cwd,
       git: {
         isGit: result.isGit,
         repoRoot: result.worktreeRoot,
         mainRepoRoot: result.repoRoot === result.worktreeRoot ? null : result.repoRoot,
+        worktreeRelativeCwd,
         currentBranch: result.branch ?? null,
         headSha: result.head,
         isPaseoOwnedWorktree: Boolean(result.isGit && workspace?.isPaseoOwnedWorktree),
@@ -475,6 +483,8 @@ export class WorkerWorkspaceGit implements Pick<
         baseRef: result.base?.replace(/^refs\/(heads|remotes)\//, "") ?? null,
         baseRefExact: result.base ?? null,
         comparisonBaseRef: result.base ?? null,
+        defaultBaseRef: null,
+        baseRefBranch: null,
         aheadBehind: result.base ? { ahead: result.ahead, behind: result.behind } : null,
         upstreamRef: result.upstream ?? null,
         aheadOfOrigin: result.aheadOfUpstream ?? null,
@@ -496,9 +506,19 @@ export class WorkerWorkspaceGit implements Pick<
     } satisfies WorkspaceGitRuntimeSnapshot;
   }
 
-  async getSnapshot(cwd: string): Promise<WorkspaceGitRuntimeSnapshot> {
+  async getSnapshot(
+    cwd: string,
+    _options?: WorkspaceGitSnapshotOptions,
+  ): Promise<WorkspaceGitRuntimeSnapshot> {
     const location = await this.readLocation(cwd);
     return this.readSnapshot(location.project, location.cwd, location.workspace);
+  }
+
+  getGitSnapshot(
+    cwd: string,
+    _options?: WorkspaceGitLocalSnapshotOptions,
+  ): Promise<WorkspaceGitRuntimeSnapshot> {
+    return this.getSnapshot(cwd);
   }
 
   async classifyProject(project: PersistedProjectRecord): Promise<PersistedProjectRecord> {
@@ -555,7 +575,7 @@ export class WorkerWorkspaceGit implements Pick<
   async getFreshSnapshot(workspaceId: string): Promise<WorkspaceGitRuntimeSnapshot | null> {
     const workspace = await this.host.workspaces.get(workspaceId);
     if (!workspace || workspace.archivedAt) return null;
-    const project = await this.resolveProject({ projectId: workspace.projectId });
+    const project = await this.resolveProject({ projectId: workspace.projectId ?? undefined });
     return this.readSnapshot(project, workspace.cwd, workspace);
   }
 

@@ -1,14 +1,15 @@
-import { ipcMain, nativeImage } from "electron";
-import {
-  BrowserAutomationExecuteRequestSchema,
-  WORKER_BROWSER_COMMANDS,
-  type BrowserAutomationCommandName,
-} from "@getpaseo/protocol/browser-automation/rpc-schemas";
+import { nativeImage } from "electron";
+import { BrowserAutomationExecuteRequestSchema } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import type {
   BrowserAutomationConsoleLogEntry,
   BrowserAutomationDialogEvent,
 } from "@getpaseo/protocol/browser-automation/rpc-schemas";
-import type { TabContents, BrowserRegistry, TabImage } from "./service.js";
+import type {
+  AutomationExecutionContext,
+  BrowserRegistry,
+  TabContents,
+  TabImage,
+} from "./service.js";
 import type { IsolatedKeyboardInputEvent } from "./trusted-input.js";
 import { CdpSessionQueue } from "./cdp-session-queue.js";
 import {
@@ -27,32 +28,18 @@ import {
 } from "./focus-guard.js";
 import { BrowserSnapshotEngine } from "./snapshot-engine.js";
 import {
-  listRegisteredPaseoBrowserIds,
   listRegisteredPaseoBrowserIdsForWorkspace,
   getPaseoBrowserWebContentsForHostWindow,
   getWorkspaceActivePaseoBrowserIdForHostWindow,
-  getPaseoBrowserWorkspaceId,
+  getPaseoBrowserScope,
+  type BrowserWorkspaceScope,
 } from "../browser-webviews/index.js";
-import {
-  approveWorkerFixture,
-  isAllowedWorkerFixtureGuest,
-  isWorkerFixtureSession,
-  revokeWorkerFixture,
-  workerFixtureForToken,
-  type WorkerFixture,
-} from "./worker-fixture.js";
-
-const workerCommands = new Set<BrowserAutomationCommandName>(WORKER_BROWSER_COMMANDS);
 
 const MAX_CONSOLE_MESSAGES_PER_TAB = 200;
 const consoleMessagesByContentsId = new Map<number, BrowserAutomationConsoleLogEntry[]>();
 const cdpQueuesByContentsId = new Map<number, CdpSessionQueue>();
 const dialogMonitorsByContentsId = new Map<number, DialogMonitor>();
 const observedContentsIds = new Set<number>();
-
-interface IpcHandlerRegistry {
-  handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
-}
 
 interface SnapshotHostWebContents {
   readonly id: number;
@@ -460,24 +447,13 @@ function normalizeConsoleMessage(input: {
   };
 }
 
-function createRegistry(
-  hostContents: FocusGuardHostWebContents,
-  fixture?: WorkerFixture,
-): BrowserRegistry {
+function createRegistry(hostContents: FocusGuardHostWebContents): BrowserRegistry {
   const hostWebContentsId = hostContents.id;
   return {
-    listRegisteredBrowserIds: fixture ? () => [fixture.browserId] : listRegisteredPaseoBrowserIds,
-    listRegisteredBrowserIdsForWorkspace: fixture
-      ? (workspaceId) => (workspaceId === fixture.workspaceId ? [fixture.browserId] : [])
-      : listRegisteredPaseoBrowserIdsForWorkspace,
+    listRegisteredBrowserIdsForWorkspace: listRegisteredPaseoBrowserIdsForWorkspace,
     getTabContents(browserId: string): TabContents | null {
       const contents = getPaseoBrowserWebContentsForHostWindow(browserId, hostWebContentsId);
-      if (
-        !contents ||
-        (fixture
-          ? browserId !== fixture.browserId || !isAllowedWorkerFixtureGuest(fixture, contents)
-          : isWorkerFixtureSession(contents.session))
-      ) {
+      if (!contents) {
         return null;
       }
       return adaptWebContents(contents, {
@@ -488,94 +464,82 @@ function createRegistry(
           }),
       });
     },
-    getBrowserWorkspaceId: getPaseoBrowserWorkspaceId,
-    getWorkspaceActiveBrowserId(workspaceId: string): string | null {
-      return getWorkspaceActivePaseoBrowserIdForHostWindow(workspaceId, hostWebContentsId);
+    getBrowserScope: getPaseoBrowserScope,
+    getWorkspaceActiveBrowserId(scope: BrowserWorkspaceScope): string | null {
+      return getWorkspaceActivePaseoBrowserIdForHostWindow(scope, hostWebContentsId);
     },
   };
 }
 
-export function registerBrowserAutomationIpc(options?: { ipc?: IpcHandlerRegistry }): void {
-  const ipc = options?.ipc ?? ipcMain;
-  ipc.handle("paseo:browser:approve-worker-fixture", (event, input) =>
-    approveWorkerFixture((event as Electron.IpcMainInvokeEvent).sender, input),
-  );
-  ipc.handle("paseo:browser:revoke-worker-fixture", (event, token) =>
-    revokeWorkerFixture((event as Electron.IpcMainInvokeEvent).sender, token),
-  );
+function parseAutomationExecutionContext(rawContext: unknown): AutomationExecutionContext | null {
+  if (typeof rawContext !== "object" || rawContext === null || Array.isArray(rawContext)) {
+    return null;
+  }
+  const record = rawContext as Record<string, unknown>;
+  if (typeof record.serverId !== "string" || record.serverId.trim().length === 0) {
+    return null;
+  }
+  if (
+    record.uploadRoot !== null &&
+    (typeof record.uploadRoot !== "string" || record.uploadRoot.trim().length === 0)
+  ) {
+    return null;
+  }
+  return {
+    serverId: record.serverId.trim(),
+    uploadRoot: typeof record.uploadRoot === "string" ? record.uploadRoot.trim() : null,
+  };
+}
 
-  ipc.handle(
-    "paseo:browser:execute-automation-command",
-    async (event, rawRequest: unknown, fixtureToken?: unknown) => {
-      const hostContents = (event as { sender?: FocusGuardHostWebContents }).sender;
-      const hostWebContentsId = hostContents?.id;
-      if (!hostContents || typeof hostWebContentsId !== "number") {
-        return {
-          requestId: readRequestId(rawRequest),
-          ok: false as const,
-          error: {
-            code: "browser_unsupported" as const,
-            message: "Browser automation requires a host window.",
-          },
-        };
-      }
-      const parsed = BrowserAutomationExecuteRequestSchema.safeParse(rawRequest);
-      if (!parsed.success) {
-        return {
-          requestId: readRequestId(rawRequest),
-          ok: false as const,
-          error: {
-            code: "browser_unsupported" as const,
-            message: `Invalid automation request: ${parsed.error.message}`,
-            retryable: false,
-          },
-        };
-      }
-      const fixture = workerFixtureForToken(hostWebContentsId, fixtureToken);
-      if (fixtureToken !== undefined) {
-        const { command, workspaceId, requestId } = parsed.data;
-        if (
-          !fixture ||
-          workspaceId !== fixture.workspaceId ||
-          !workerCommands.has(command.command) ||
-          ("browserId" in command.args && command.args.browserId !== fixture.browserId) ||
-          (command.command === "keypress" &&
-            !/^(?:Enter|Escape|Tab|Backspace|Delete|Space|Arrow(?:Up|Down|Left|Right))$/.test(
-              command.args.key,
-            ))
-        ) {
-          return {
-            requestId,
-            ok: false as const,
-            error: {
-              code: "browser_unsupported" as const,
-              message: "The command is outside the approved Worker fixture tab.",
-              retryable: false,
-            },
-          };
-        }
-      }
-      const result = await executeAutomationCommand(
-        parsed.data,
-        createRegistry(hostContents, fixture),
-        {
-          snapshotEngine: hostSnapshotEngines.get(hostContents),
-        },
-      );
-      if (fixture && !workerFixtureForToken(hostWebContentsId, fixtureToken)) {
-        return {
-          requestId: parsed.data.requestId,
-          ok: false as const,
-          error: {
-            code: "browser_unsupported" as const,
-            message: "The Worker fixture grant ended before the command completed.",
-            retryable: false,
-          },
-        };
-      }
-      return result;
-    },
-  );
+export async function handleBrowserAutomationCommand({
+  event,
+  rawRequest,
+  rawContext,
+}: {
+  event: unknown;
+  rawRequest: unknown;
+  rawContext: unknown;
+}) {
+  const hostContents = (event as { sender?: FocusGuardHostWebContents }).sender;
+  const hostWebContentsId = hostContents?.id;
+  if (!hostContents || typeof hostWebContentsId !== "number") {
+    return {
+      requestId: readRequestId(rawRequest),
+      ok: false as const,
+      error: {
+        code: "browser_unsupported" as const,
+        message: "Browser automation requires a host window.",
+      },
+    };
+  }
+  const parsedContext = parseAutomationExecutionContext(rawContext);
+  if (!parsedContext) {
+    return {
+      requestId: readRequestId(rawRequest),
+      ok: false as const,
+      error: {
+        code: "browser_unsupported" as const,
+        message: "Invalid automation execution context.",
+        retryable: false,
+      },
+    };
+  }
+  const registry = createRegistry(hostContents);
+  const parsed = BrowserAutomationExecuteRequestSchema.safeParse(rawRequest);
+  if (!parsed.success) {
+    return {
+      requestId: readRequestId(rawRequest),
+      ok: false as const,
+      error: {
+        code: "browser_unsupported" as const,
+        message: `Invalid automation request: ${parsed.error.message}`,
+        retryable: false,
+      },
+    };
+  }
+  return executeAutomationCommand(parsed.data, registry, parsedContext, {
+    snapshotEngine: hostSnapshotEngines.get(hostContents),
+  });
 }
 
 function readRequestId(rawRequest: unknown): string {

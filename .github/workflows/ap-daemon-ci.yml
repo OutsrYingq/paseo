@@ -30,8 +30,6 @@ jobs:
       verify: ${{ steps.route.outputs.verify }}
       daemon: ${{ steps.route.outputs.daemon }}
       shared: ${{ steps.route.outputs.shared }}
-      app: ${{ steps.route.outputs.app }}
-      desktop: ${{ steps.route.outputs.desktop }}
       image: ${{ steps.route.outputs.image }}
       unit: ${{ steps.route.outputs.unit }}
       tests: ${{ steps.paths.outputs.unit_files }}
@@ -60,7 +58,7 @@ jobs:
               - 'package-lock.json'
               - 'patches/**'
               - 'scripts/postinstall-patches.mjs'
-              - 'scripts/build-daemon-web-ui.mjs'
+              - 'scripts/trace-daemon.mjs'
               - 'plugins/package.json'
               - 'packages/*/package.json'
               - 'packages/react-native-enriched-markdown/postinstall.mjs'
@@ -80,7 +78,7 @@ jobs:
               - '!packages/server/src/**/*.test.ts'
               - 'plugins/**'
               - 'skills/**'
-              - 'scripts/{daemon-launch-contract.test,clean-package-dist,is-main-module,trace-daemon,build-daemon-web-ui}.mjs'
+              - 'scripts/{daemon-launch-contract.test,clean-package-dist,is-main-module,trace-daemon}.mjs'
               - 'packages/website/public/schemas/paseo.config.v1.json'
             shared:
               - '.github/workflows/ap-daemon-ci.yml'
@@ -93,18 +91,6 @@ jobs:
               - 'tsconfig*.json'
               - 'vitest.config.ts'
               - 'packages/{client,protocol,plugin}/**'
-            app:
-              - 'packages/app/{package.json,*config.ts,vitest.setup.ts}'
-              - 'packages/app/src/agent-commands/**'
-              - 'packages/app/src/{agent-skills,data,desktop,hooks,provider-settings,runtime}/**'
-              - 'packages/app/src/screens/settings/paseo-tools-card*'
-              - 'packages/app/src/screens/workspace/terminals/**'
-              - 'packages/app/src/utils/agent-command-autocomplete*'
-              - 'packages/{expo-two-way-audio,highlight,react-native-enriched-markdown}/**'
-            desktop:
-              - 'packages/desktop/{package.json,tsconfig.json}'
-              - 'packages/desktop/src/{main,preload}.ts'
-              - 'packages/desktop/src/{daemon,features/browser-automation}/**'
       - name: Validate AP workflows
         if: github.event_name == 'workflow_dispatch' || steps.paths.outputs.workflows == 'true'
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes= .github/workflows/{ap-daemon-ci,central-candidate,central-worker-pair}.yml
@@ -130,26 +116,22 @@ jobs:
           UNIT: ${{ steps.paths.outputs.unit }}
           IMAGE: ${{ steps.paths.outputs.image }}
           PAIR: ${{ steps.paths.outputs.pair }}
-          APP: ${{ steps.paths.outputs.app }}
-          DESKTOP: ${{ steps.paths.outputs.desktop }}
         run: |
           if [[ $FULL == true ]]; then
             SHARED=true IMAGE=true UNIT=false
           else
-            for flag in "$SHARED" "$DAEMON" "$REMOVED" "$E2E" "$UNIT" "$IMAGE" "$PAIR" "$APP" "$DESKTOP"; do
+            for flag in "$SHARED" "$DAEMON" "$REMOVED" "$E2E" "$UNIT" "$IMAGE" "$PAIR"; do
               [[ $flag == true || $flag == false ]] || exit 1
             done
           fi
-          if [[ $SHARED == true ]]; then DAEMON=true APP=true DESKTOP=true; fi
+          if [[ $SHARED == true ]]; then DAEMON=true; fi
           if [[ $REMOVED == true || $E2E == true ]]; then DAEMON=true; fi
           verify=false
-          if [[ "$DAEMON $UNIT $APP $DESKTOP" == *true* ]]; then verify=true; fi
+          if [[ "$DAEMON $UNIT" == *true* ]]; then verify=true; fi
           {
             echo "verify=$verify"
             echo "daemon=$DAEMON"
             echo "shared=$SHARED"
-            echo "app=$APP"
-            echo "desktop=$DESKTOP"
             echo "image=$IMAGE"
             echo "unit=$UNIT"
           } >> "$GITHUB_OUTPUT"
@@ -193,25 +175,14 @@ jobs:
           mapfile -d '' files < <(jq -jr '.[] | ltrimstr("packages/server/") + "\u0000"' <<< "$TESTS")
           (( ${#files[@]} > 0 ))
           npm run test:unit --workspace=@getpaseo/server -- "${files[@]}"
-      # The two slowest POSIX plugin suites and the terminal manager currently land on shard 2.
-      # Keep one-off contracts on shard 1, which is also the only shard on app-only changes.
       - name: Daemon launch and subscription contracts
         if: matrix.shard == 1 && needs.changes.outputs.daemon == 'true'
         run: |
           node --test scripts/daemon-launch-contract.test.mjs
           npm exec --workspace=@getpaseo/server -- vitest run src/server/owned-subscriptions-client.e2e.test.ts
-      - name: Test shared browser protocol
+      - name: Test shared protocol contracts
         if: matrix.shard == 1 && needs.changes.outputs.shared == 'true'
         run: npm exec --workspace=@getpaseo/protocol -- vitest run
-      - name: Test Desktop connection, browser routing and settings
-        if: matrix.shard == 1 && needs.changes.outputs.app == 'true'
-        run: |
-          npx playwright install chromium
-          npm run build --workspace=@getpaseo/expo-two-way-audio
-          npm run test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts src/desktop/browser/proxy/internal/use-host-browser-proxy.test.ts src/desktop/browser/store/state.test.ts src/screens/settings/paseo-tools-card.browser.test.tsx src/utils/agent-command-autocomplete.test.ts
-      - name: Test Electron browser bridge and daemon paths
-        if: matrix.shard == 1 && needs.changes.outputs.desktop == 'true'
-        run: npm exec --workspace=@getpaseo/desktop -- vitest run src/features/browser-automation src/daemon/runtime-paths.test.ts
 
   central:
     needs: changes

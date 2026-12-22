@@ -1,22 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  type AgentCommandsClient,
-  type DraftCommandConfig,
-  fetchAgentCommands,
-  selectAgentCommandContext,
-} from "./use-query";
-
-it("uses the detail-only AP provider and checkout for command autocomplete and insertion", () => {
-  expect(
-    selectAgentCommandContext(
-      {
-        agents: new Map(),
-        agentDetails: new Map([["hidden", { provider: "ap-custom", cwd: "/workspace/hidden" }]]),
-      },
-      "hidden",
-    ),
-  ).toEqual({ provider: "ap-custom", cwd: "/workspace/hidden" });
-});
+import { type AgentCommandsClient, type DraftCommandConfig, fetchAgentCommands } from "./use-query";
 
 type ListCommands = AgentCommandsClient["listCommands"];
 type ListCommandsResult = Awaited<ReturnType<ListCommands>>;

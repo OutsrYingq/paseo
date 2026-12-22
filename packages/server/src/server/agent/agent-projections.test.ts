@@ -97,7 +97,6 @@ function createManagedAgent(overrides: ManagedAgentOverrides = {}): ManagedAgent
     persistence: { ...basePersistence },
     lastUsage: undefined,
     lastError: lastErrorValue,
-    historyPrimed: true,
     lastUserMessageAt: now,
     attention: { requiresAttention: false },
   };
@@ -339,6 +338,7 @@ describe("toAgentPayload", () => {
         metadata: {
           restored: new Date("2025-03-01T00:00:00.000Z"),
           paseoInstructionReceipt: { threadId: "persist-99", digest: "internal-digest" },
+          claudePromptSnapshot: { sessionId: "persist-99", detached: true },
           empty: {},
           mcpServers: {
             hub: {

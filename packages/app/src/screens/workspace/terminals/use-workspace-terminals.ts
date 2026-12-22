@@ -15,7 +15,6 @@ import {
   collectScriptTerminalIds,
   collectStandaloneTerminalIds,
   reconcilePendingScriptTerminals,
-  removeTerminalFromPayload,
   type ListTerminalsPayload,
   upsertCreatedTerminalPayload,
 } from "@/screens/workspace/terminals/state";
@@ -68,15 +67,9 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
   const [pendingCreateInput, setPendingCreateInput] = useState<PendingTerminalCreateInput | null>(
     null,
   );
-  const terminalUnavailable =
-    isConnected &&
-    client !== null &&
-    client.getLastServerInfoMessage()?.features?.workspaceTerminals !== true;
   const canCreateNow = useMemo(
-    () =>
-      !terminalUnavailable &&
-      canCreateWorkspaceTerminal({ isRouteFocused, client, isConnected, workspaceDirectory }),
-    [terminalUnavailable, isRouteFocused, client, isConnected, workspaceDirectory],
+    () => canCreateWorkspaceTerminal({ isRouteFocused, client, isConnected, workspaceDirectory }),
+    [isRouteFocused, client, isConnected, workspaceDirectory],
   );
   const queryKey = useMemo(
     () =>
@@ -185,34 +178,18 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       onTerminalCreateFailed(error instanceof Error ? error.message : String(error));
     },
   });
-  const killMutation = useMutation({
-    mutationFn: async (terminalId: string) => {
-      if (!client) {
-        throw new Error(t("workspace.terminal.hostDisconnected"));
-      }
-      const payload = await client.killTerminal(terminalId);
-      if (!payload.success) {
-        throw new Error("Unable to close terminal");
-      }
-      return payload;
-    },
-  });
-
+  // useMutation returns a new object on every render; depend on its stable
+  // mutate and its pending flag so createTerminal keeps its identity.
+  const { mutate: mutateCreate, isPending: isCreatePending } = createMutation;
   useEffect(() => {
     if (!pendingCreateInput) {
       return;
     }
 
-    if (terminalUnavailable) {
-      setPendingCreateInput(null);
-      onTerminalCreateFailed(t("workspace.terminal.workspaceTerminalsUnavailable"));
-      return;
-    }
-
-    if (canCreateNow && !createMutation.isPending) {
+    if (canCreateNow && !isCreatePending) {
       const pendingInput = pendingCreateInput;
       setPendingCreateInput(null);
-      createMutation.mutate(pendingInput);
+      mutateCreate(pendingInput);
       return;
     }
 
@@ -222,29 +199,22 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     }
   }, [
     canCreateNow,
-    createMutation,
     hasHydratedWorkspaces,
+    isCreatePending,
     isMissingWorkspaceDirectory,
-    onTerminalCreateFailed,
+    mutateCreate,
     onWorkspacePathUnavailable,
     pendingCreateInput,
-    t,
-    terminalUnavailable,
   ]);
 
   const createTerminal = useCallback(
     (createInput: PendingTerminalCreateInput) => {
-      if (createMutation.isPending || pendingCreateInput) {
-        return;
-      }
-
-      if (terminalUnavailable) {
-        onTerminalCreateFailed(t("workspace.terminal.workspaceTerminalsUnavailable"));
+      if (isCreatePending || pendingCreateInput) {
         return;
       }
 
       if (canCreateNow) {
-        createMutation.mutate(createInput);
+        mutateCreate(createInput);
         return;
       }
 
@@ -258,15 +228,13 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     },
     [
       canCreateNow,
-      createMutation,
       hasHydratedWorkspaces,
+      isCreatePending,
       isMissingWorkspaceDirectory,
-      onTerminalCreateFailed,
+      mutateCreate,
       onTerminalCreateQueued,
       onWorkspacePathUnavailable,
       pendingCreateInput,
-      t,
-      terminalUnavailable,
     ],
   );
 
@@ -293,34 +261,18 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     [onScriptTerminalSelected],
   );
 
-  const removeTerminalFromCache = useCallback(
-    (terminalId: string) => {
-      queryClient.setQueryData<ListTerminalsPayload>(
-        queryKey,
-        removeTerminalFromPayload(terminalId),
-      );
-    },
-    [queryClient, queryKey],
-  );
-
-  const invalidateTerminals = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey });
-  }, [queryClient, queryKey]);
-
   return {
     canCreateNow,
     createMutation,
     createTerminal,
     handleScriptTerminalStarted,
     handleViewScriptTerminal,
-    invalidateTerminals,
-    killMutation,
+    hasSettled: query.isSuccess || query.isError,
     knownTerminalIds,
     liveTerminalIds,
     pendingCreateInput,
     query,
     queryKey,
-    removeTerminalFromCache,
     standaloneTerminalIds,
     terminals,
   };

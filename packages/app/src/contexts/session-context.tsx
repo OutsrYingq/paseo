@@ -293,6 +293,16 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
         console.warn("[Session] timeline replacement refresh failed", { serverId, error });
       });
     };
+    const onRewind = (message: SessionOutboundMessage) => {
+      if (message.type !== "agent.timeline.rewind") return;
+      const { agentId, epoch, seq, retireFromSeq } = message.payload;
+      sync.applyStreamEvent(agentId, {
+        event: { type: "rewind", retireFromSeq },
+        seq,
+        epoch,
+        timestamp: new Date(),
+      });
+    };
     const sync = getHostRuntimeStore().createViewedTimelineOwner(serverId, {
       canCheckFreshness: () =>
         client.getLastServerInfoMessage()?.features?.timelineFreshnessCheck === true,
@@ -303,6 +313,7 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
           update: (message) => {
             if (message.type === "agent_stream") onStream(message);
             else if (message.type === "agent.timeline.replacement") onReplacement(message);
+            else if (message.type === "agent.timeline.rewind") onRewind(message);
           },
         });
         return observation;
@@ -316,7 +327,7 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
           ? { epoch: timeline.range.epoch, endSeq: timeline.range.endSeq }
           : undefined;
       },
-      fetchPage: async (agentId, request) => {
+      fetchPage: async (agentId, request, options) => {
         const session = useSessionStore.getState().sessions[serverId];
         const initKey = getInitKey(serverId, agentId);
         const shouldInitialize = selectAgentTimelineState(session, agentId).status !== "synced";
@@ -333,11 +344,16 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
           setAgentInitializing(agentId, true);
         }
         try {
-          const page = await getHostRuntimeStore().fetchAgentTimeline(serverId, agentId, request);
+          const { page, outcome } = await getHostRuntimeStore().fetchAgentTimelinePage(
+            serverId,
+            agentId,
+            request,
+            options,
+          );
           if (shouldInitialize && getInitDeferred(initKey)) {
             refreshAgentInitializationTimeout({ key: initKey, agentId, setAgentInitializing });
           }
-          return page;
+          return { hasNewer: page.hasNewer, endCursor: page.endCursor, outcome };
         } catch (error) {
           if (shouldInitialize) {
             setAgentInitializing(agentId, false);
@@ -346,8 +362,9 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
           throw error;
         }
       },
-      fetchLatestTail: (agentId) =>
-        getHostRuntimeStore().fetchAgentTimeline(serverId, agentId, planTimelineTailFetch()),
+      fetchLatestTail: async (agentId) => {
+        await getHostRuntimeStore().fetchAgentTimeline(serverId, agentId, planTimelineTailFetch());
+      },
       reportError: (error) => {
         console.warn("[Session] viewed timeline synchronization failed", { serverId, error });
       },
@@ -355,6 +372,8 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
     viewedTimelineSyncRef.current = sync;
     setViewedTimelineSync(serverId, sync);
     sync.setActive(getIsAppVisible(appStateRef.current));
+    // An online client replacement leaves isConnected unchanged, so seed each new owner.
+    sync.setConnected(client.getConnectionState().status === "connected");
     const stopObservingOpenChats = observeOpenWorkspaceAgentIds(serverId, (agentIds) =>
       sync.replaceOpenTabAgentIds(agentIds),
     );

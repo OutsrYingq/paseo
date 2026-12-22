@@ -34,7 +34,7 @@ afterEach(async () => {
 
 describe("checkout discard", () => {
   test.each([".", "apps/web"])(
-    "discards selected Changes from the %s workspace without changing siblings",
+    "discards selected Changes from the %s workspace even when Git hides untracked files",
     async (workspacePath) => {
       const cwd = tmpCwd();
       function git(args: string[]): string {
@@ -45,6 +45,7 @@ describe("checkout discard", () => {
         git(["config", "user.name", "Paseo Test"]);
         git(["config", "user.email", "test@getpaseo.local"]);
         git(["config", "core.autocrlf", "false"]);
+        git(["config", "status.showUntrackedFiles", "no"]);
         const nested = path.join(cwd, "apps", "web");
         mkdirSync(nested, { recursive: true });
         writeFileSync(path.join(nested, "target[ab].txt"), "target base\n");
@@ -95,7 +96,9 @@ describe("checkout discard", () => {
           expect(new TextDecoder().decode(sibling.bytes)).toBe("sibling edited\n");
           await expect(ctx.client.readFile(cwd, "apps/web/staged.txt")).rejects.toThrow(/ENOENT/);
           await expect(ctx.client.readFile(cwd, "apps/web/scratch.txt")).rejects.toThrow(/ENOENT/);
-          expect(git(["status", "--porcelain=v1", "-z"])).toBe(" M apps/web/targeta.txt\0");
+          expect(git(["status", "--porcelain=v1", "-z", "-uall"])).toBe(
+            " M apps/web/targeta.txt\0",
+          );
         } finally {
           await subscription.release();
         }
@@ -401,6 +404,29 @@ describe("file explorer", () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "keeps whitespace in existing file names distinct",
+    async () => {
+      const cwd = tmpCwd();
+      onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+      writeFileSync(path.join(cwd, "notes.txt"), "original");
+      writeFileSync(path.join(cwd, " notes.txt"), "draft");
+      writeFileSync(path.join(cwd, "notes.txt "), "copy");
+
+      const { entries } = await ctx.client.listDirectory(cwd, ".");
+      expect(Object.fromEntries(entries.map((entry) => [entry.path, entry.size]))).toEqual({
+        "notes.txt": 8,
+        " notes.txt": 5,
+        "notes.txt ": 4,
+      });
+      const draft = await ctx.client.readFile(cwd, " notes.txt");
+      expect(new TextDecoder().decode(draft.bytes)).toBe("draft");
+      const deleted = await ctx.client.deleteFileEntry({ cwd, path: "notes.txt " });
+      expect(deleted.success).toBe(true);
+      expect(readdirSync(cwd).sort()).toEqual([" notes.txt", "notes.txt"]);
+    },
+  );
 
   test("rejects parent traversal and absolute paths to a sibling workspace", async () => {
     const directory = tmpCwd();

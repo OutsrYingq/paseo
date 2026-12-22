@@ -1,32 +1,42 @@
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
+
+import { retainAttachmentForGarbageCollection } from "@/attachments/gc-retention";
 import { i18n } from "@/i18n/i18next";
-import type { ComposerDeliveryAttempt, ComposerDeliveryOptions } from "@/composer/actions";
 
 export type AgentInputSubmitResult = "noop" | "queued" | "submitted" | "failed";
 
-export class ComposerDraftRetry<TAttachment> {
-  private pending?: {
-    options: ComposerDeliveryOptions;
-    text: string;
-    attachmentSnapshot: string;
-  };
-  revision = 0;
-
-  invalidate() {
-    this.pending = undefined;
-    this.revision++;
-  }
-
-  take(text: string, attachments: readonly TAttachment[]): ComposerDeliveryOptions | undefined {
-    const pending = this.pending;
-    this.invalidate();
-    if (pending?.text === text && pending.attachmentSnapshot === JSON.stringify(attachments)) {
-      return pending.options;
+function collectManagedAttachmentIds(attachments: readonly unknown[]): string[] {
+  const ids: string[] = [];
+  for (const attachment of attachments) {
+    if (typeof attachment !== "object" || attachment === null || !("kind" in attachment)) {
+      continue;
+    }
+    if (
+      attachment.kind === "image" &&
+      "metadata" in attachment &&
+      typeof attachment.metadata === "object" &&
+      attachment.metadata !== null &&
+      "id" in attachment.metadata &&
+      typeof attachment.metadata.id === "string"
+    ) {
+      ids.push(attachment.metadata.id);
+      continue;
+    }
+    if (
+      attachment.kind === "browser_element" &&
+      "attachment" in attachment &&
+      typeof attachment.attachment === "object" &&
+      attachment.attachment !== null &&
+      "screenshot" in attachment.attachment &&
+      typeof attachment.attachment.screenshot === "object" &&
+      attachment.attachment.screenshot !== null &&
+      "id" in attachment.attachment.screenshot &&
+      typeof attachment.attachment.screenshot.id === "string"
+    ) {
+      ids.push(attachment.attachment.screenshot.id);
     }
   }
-
-  remember(options: ComposerDeliveryOptions, text: string, attachments: readonly TAttachment[]) {
-    this.pending = { options, text, attachmentSnapshot: JSON.stringify(attachments) };
-  }
+  return ids;
 }
 
 export interface AgentInputSubmitActionInput<TAttachment> {
@@ -38,16 +48,13 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   forceSend?: boolean;
   isAgentRunning: boolean;
   canSubmit: boolean;
-  queueMessage: (input: { message: string; attachments: TAttachment[] }) => void;
-  submitMessage: (input: {
-    message: string;
-    attachments: TAttachment[];
-    delivery?: ComposerDeliveryAttempt;
-  }) => Promise<void>;
-  retry?: ComposerDraftRetry<TAttachment>;
+  /** Resolves once the host has the message in its queue. */
+  queueMessage: (input: { message: string; attachments: TAttachment[] }) => Promise<void>;
+  submitMessage: (input: { message: string; attachments: TAttachment[] }) => Promise<void>;
   clearDraft: (lifecycle: "sent" | "abandoned") => void;
   setUserInput: (text: string) => void;
   setAttachments: (attachments: TAttachment[]) => void;
+  getDraftRevision: () => number;
   setSendError: (message: string | null) => void;
   setIsProcessing: (isProcessing: boolean) => void;
   onSubmitError?: (error: unknown) => void;
@@ -74,64 +81,55 @@ export async function submitAgentInput<TAttachment>(
     return "noop";
   }
 
-  if (input.isAgentRunning && !input.forceSend) {
-    input.queueMessage({ message: trimmedMessage, attachments });
+  const shouldQueue = input.isAgentRunning && !input.forceSend;
+
+  // Retain local attachment files before clearing the draft so scheduled GC cannot
+  // delete them while delivery is in flight (especially queued sends that add no
+  // timeline row) or before a failed send restores them to the composer.
+  const releaseAttachments = collectManagedAttachmentIds(attachments).map((id) =>
+    retainAttachmentForGarbageCollection(id),
+  );
+
+  try {
+    // Clear immediately so the submitted timeline row and composer state stay in sync.
     if (shouldClearOnSubmit) {
       input.setUserInput("");
       input.setAttachments([]);
     }
-    return "queued";
-  }
+    const submittedRevision = shouldClearOnSubmit ? input.getDraftRevision() : null;
+    input.setSendError(null);
+    input.setIsProcessing(true);
 
-  return submitDraftMessage(input, trimmedMessage, shouldClearOnSubmit);
+    try {
+      const deliver = shouldQueue ? input.queueMessage : input.submitMessage;
+      await deliver({ message: trimmedMessage, attachments });
+      if (!shouldClearOnSubmit || input.getDraftRevision() === submittedRevision) {
+        input.clearDraft("sent");
+      }
+      input.setIsProcessing(false);
+      return shouldQueue ? "queued" : "submitted";
+    } catch (error) {
+      input.onSubmitError?.(error);
+      if (shouldClearOnSubmit && input.getDraftRevision() === submittedRevision) {
+        input.setUserInput(trimmedMessage);
+        input.setAttachments(attachments);
+      }
+      input.setSendError(describeSendError(error, input.failedToSendMessage));
+      input.setIsProcessing(false);
+      return "failed";
+    }
+  } finally {
+    for (const release of releaseAttachments) {
+      release();
+    }
+  }
 }
 
-async function submitDraftMessage<TAttachment>(
-  input: AgentInputSubmitActionInput<TAttachment>,
-  trimmedMessage: string,
-  shouldClearOnSubmit: boolean,
-): Promise<AgentInputSubmitResult> {
-  const { attachments } = input;
-
-  const retry = input.retry;
-  const retryOptions = retry?.take(trimmedMessage, attachments);
-  let unknownOptions: ComposerDeliveryOptions | undefined;
-  // Clear immediately so the submitted timeline row and composer state stay in sync.
-  if (shouldClearOnSubmit) {
-    input.setUserInput("");
-    input.setAttachments([]);
+function describeSendError(error: unknown, fallback?: string): string {
+  if (error instanceof DaemonConnectionError && error.code === "DAEMON_CONNECTION_LOST") {
+    return i18n.t("composer.errors.sendConnectionLost");
   }
-  input.setSendError(null);
-  input.setIsProcessing(true);
-  const revision = retry?.revision;
-
-  try {
-    await input.submitMessage({
-      message: trimmedMessage,
-      attachments,
-      ...(retry
-        ? { delivery: { retry: retryOptions, onUnknown: (options) => (unknownOptions = options) } }
-        : {}),
-    });
-    input.clearDraft("sent");
-    input.setIsProcessing(false);
-    return "submitted";
-  } catch (error) {
-    input.onSubmitError?.(error);
-    const unchanged = retry?.revision === revision;
-    if (shouldClearOnSubmit && unchanged) {
-      input.setUserInput(trimmedMessage);
-      input.setAttachments(attachments);
-    }
-    const retryableOptions = unknownOptions ?? retryOptions;
-    if (unchanged && retryableOptions)
-      retry?.remember(retryableOptions, trimmedMessage, attachments);
-    input.setSendError(
-      error instanceof Error
-        ? error.message
-        : (input.failedToSendMessage ?? i18n.t("composer.errors.failedToSend")),
-    );
-    input.setIsProcessing(false);
-    return "failed";
-  }
+  return error instanceof Error
+    ? error.message
+    : (fallback ?? i18n.t("composer.errors.failedToSend"));
 }

@@ -73,10 +73,29 @@ class FakeDirectoryClient {
     return () => handlers.delete(registered);
   }
 
+  private readonly rawListeners = new Set<(message: SessionOutboundMessage) => void>();
+  private readonly replyWaiters = new Map<string, () => void>();
+
+  subscribeRawMessages(handler: (message: SessionOutboundMessage) => void): () => void {
+    this.rawListeners.add(handler);
+    return () => this.rawListeners.delete(handler);
+  }
+
+  /** Resolves when a reply carrying `requestId` arrives, after every listener saw it. */
+  awaitReply(requestId: string): Promise<void> {
+    return new Promise((resolve) => this.replyWaiters.set(requestId, resolve));
+  }
+
   emit<TType extends SessionOutboundMessage["type"]>(
     message: Extract<SessionOutboundMessage, { type: TType }>,
   ): void {
+    for (const listener of this.rawListeners) listener(message);
     for (const handler of this.handlers.get(message.type) ?? []) handler(message);
+    if (!("payload" in message)) return;
+    const requestId = (message.payload as { requestId?: unknown }).requestId;
+    if (typeof requestId !== "string") return;
+    this.replyWaiters.get(requestId)?.();
+    this.replyWaiters.delete(requestId);
   }
 
   holdWorkspaceFetch(): (result: WorkspaceFetchResult) => void {
@@ -222,7 +241,6 @@ function createDirectory(
   const client = new FakeDirectoryClient();
   client.supportsWorkspaceLabels = options?.workspaceLabels === true;
   const directory = new DirectorySync(serverId, {
-    onAgentStoppedRunning: () => undefined,
     markAgentLoading: () => undefined,
     markAgentReady: () => undefined,
     markAgentError: () => undefined,
@@ -302,7 +320,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -340,7 +357,61 @@ describe("DirectorySync session readiness", () => {
     finishRead({ agents: new Map(), workspaces: new Map(), projects: new Map() });
     await restored;
     expect(hasRestoredCachedDirectory("restoring-empty-cache")).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["restoring-empty-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
     directory.dispose();
+  });
+
+  it("marks a workspace directory snapshot available when an empty cache has both workspace and project checkpoints", async () => {
+    const directory = createCachedDirectory("restoring-empty-checkpoint", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: {
+        workspaces: { generation: "gen-1", afterSeq: 0 },
+        projects: { generation: "gen-1", afterSeq: 0 },
+      },
+    }));
+
+    await directory.restoreCachedDirectory();
+
+    const session = useSessionStore.getState().sessions["restoring-empty-checkpoint"];
+    expect(session?.hasRestoredCachedDirectory).toBe(true);
+    expect(session?.hasWorkspaceDirectorySnapshot).toBe(true);
+    directory.dispose();
+  });
+
+  it("does not mark an empty cache as a valid snapshot when schema invalidation stripped either workspace or project checkpoint", async () => {
+    const invalidatedWorkspaces = createCachedDirectory("invalidated-ws-cache", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: { projects: { generation: "gen-1", afterSeq: 0 } },
+    }));
+    await invalidatedWorkspaces.restoreCachedDirectory();
+    expect(
+      useSessionStore.getState().sessions["invalidated-ws-cache"]?.hasRestoredCachedDirectory,
+    ).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["invalidated-ws-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
+    invalidatedWorkspaces.dispose();
+
+    const invalidatedProjects = createCachedDirectory("invalidated-prj-cache", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: { workspaces: { generation: "gen-1", afterSeq: 0 } },
+    }));
+    await invalidatedProjects.restoreCachedDirectory();
+    expect(
+      useSessionStore.getState().sessions["invalidated-prj-cache"]?.hasRestoredCachedDirectory,
+    ).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["invalidated-prj-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
+    invalidatedProjects.dispose();
   });
 
   it("records the cached directory as restored when its read fails", async () => {
@@ -392,7 +463,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -448,7 +518,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -486,7 +555,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -783,7 +851,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -865,7 +932,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -925,7 +991,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -988,7 +1053,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -1075,7 +1139,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -1120,7 +1183,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -1172,7 +1234,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -1297,7 +1358,6 @@ describe("DirectorySync session readiness", () => {
     const directory = new DirectorySync(
       serverId,
       {
-        onAgentStoppedRunning: () => undefined,
         markAgentLoading: () => undefined,
         markAgentReady: () => undefined,
         markAgentError: () => undefined,
@@ -1681,7 +1741,6 @@ it("fills every cached workspace beneath live updates received during the SQLite
   const directory = new DirectorySync(
     serverId,
     {
-      onAgentStoppedRunning: () => {},
       markAgentLoading: () => {},
       markAgentReady: () => {},
       markAgentError: () => {},
@@ -1827,7 +1886,6 @@ async function createDamagedLegacyProjectDirectory(serverId: string, renameSeq: 
   const directory = new DirectorySync(
     serverId,
     {
-      onAgentStoppedRunning: () => {},
       markAgentLoading: () => {},
       markAgentReady: () => {},
       markAgentError: () => {},
@@ -1943,6 +2001,39 @@ async function flushWorkspaceLabels(): Promise<void> {
 }
 
 describe("DirectorySync workspace labels", () => {
+  it("drops the previous catalog when a host loses label support", async () => {
+    const serverId = "workspace-labels-unsupported";
+    const { directory, client } = createWorkspaceLabelDirectory(serverId);
+    await directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels).toHaveLength(1);
+    client.supportsWorkspaceLabels = false;
+    await directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]).toMatchObject({
+      status: "unsupported",
+      labels: [],
+    });
+    directory.dispose();
+  });
+
+  it("retains labels through disconnect but forgets them on removal before the same ID returns", async () => {
+    const serverId = "workspace-labels-removed";
+    const { directory } = createWorkspaceLabelDirectory(serverId);
+    await directory.connectWorkspaceLabels();
+    directory.connectionChanged({
+      client: null,
+      status: "offline",
+      source: { clientGeneration: 1, connectionEpoch: 1 },
+    });
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels).toHaveLength(1);
+    directory.dispose();
+    expect(useWorkspaceLabels.getState().hosts[serverId]).toBeUndefined();
+    const replacement = createWorkspaceLabelDirectory(serverId);
+    const pending = replacement.directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels ?? []).toEqual([]);
+    await pending;
+    replacement.directory.dispose();
+  });
+
   it("loads the catalog when an agent route is open before the sidebar", async () => {
     const serverId = "workspace-labels-route-then-full";
     const { directory } = createWorkspaceLabelDirectory(serverId);
@@ -2115,7 +2206,6 @@ it.each(["before", "during", "before-metadata", "damaged"] as const)(
     };
     client.projectResult = projectResult;
     const callbacks = {
-      onAgentStoppedRunning: () => {},
       markAgentLoading: () => {},
       markAgentReady: () => {},
       markAgentError: () => {},
@@ -2226,7 +2316,6 @@ it("batches a burst of 200 workspace_update frames into one mergeWorkspaces comm
   const directory = new DirectorySync(
     serverId,
     {
-      onAgentStoppedRunning: () => {},
       markAgentLoading: () => {},
       markAgentReady: () => {},
       markAgentError: () => {},
@@ -2318,7 +2407,6 @@ it("coalesces duplicate upserts and removals within a single workspace_update ba
   const directory = new DirectorySync(
     serverId,
     {
-      onAgentStoppedRunning: () => {},
       markAgentLoading: () => {},
       markAgentReady: () => {},
       markAgentError: () => {},
@@ -2413,6 +2501,43 @@ it("coalesces duplicate upserts and removals within a single workspace_update ba
       generation: "gen-ord",
       afterSeq: 5,
     });
+  } finally {
+    directory.dispose();
+  }
+});
+
+it("applies workspace updates the host sent before a reply by the time the reply resolves", async () => {
+  const serverId = "workspace-update-before-reply";
+  const { client, directory } = createDirectory(serverId);
+  const store = useSessionStore.getState();
+  store.initializeSession(serverId, client as unknown as DaemonClient, 1);
+  store.updateSessionServerInfo(serverId, {
+    serverId,
+    hostname: null,
+    version: "test",
+    features: { workspaceMultiplicity: true, directorySync: true },
+  });
+  directory.setDemand({}, true);
+  await directory.refreshDemand();
+
+  try {
+    const restored = client.awaitReply("restore-1");
+    client.emit({
+      type: "workspace_update",
+      payload: {
+        kind: "upsert",
+        workspace: createWorkspaceEntry("ws-restored"),
+        generation: "gen-restore",
+        seq: 1,
+      },
+    });
+    client.emit({
+      type: "workspace.recovery.restore.response",
+      payload: { requestId: "restore-1", workspaceId: "ws-restored", accepted: true, error: null },
+    });
+    await restored;
+
+    expect(useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-restored")).toBe(true);
   } finally {
     directory.dispose();
   }

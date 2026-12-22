@@ -30,6 +30,14 @@ export interface ComposerRetainedEditor {
  */
 export class ComposerEditingSession {
   private fullscreen = false;
+  private trayOccupied = false;
+  setAttachmentTrayOccupied(occupied: boolean) {
+    this.trayOccupied = occupied;
+  }
+  hasAttachments() {
+    return this.trayOccupied;
+  }
+
   private editor: {
     getText(): string;
     replaceText(text: string, selection: ComposerSelection): void;
@@ -48,16 +56,12 @@ export class ComposerEditingSession {
   focus() {
     this.editor?.focus();
   }
-  insertCommand(command: string, position: "start" | "end" = "end") {
+  insertCommand(command: string) {
     const editor = this.editor;
     if (!editor) return;
     const text = editor.getText();
-    const nextText =
-      position === "start"
-        ? `${command} ${text}`
-        : `${text}${text && !/\s$/.test(text) ? " " : ""}${command} `;
-    const caret = position === "start" ? command.length + 1 : nextText.length;
-    editor.replaceText(nextText, { start: caret, end: caret });
+    const nextText = `${text}${text && !/\s$/.test(text) ? " " : ""}${command} `;
+    editor.replaceText(nextText, { start: nextText.length, end: nextText.length });
     editor.focus();
   }
   /** Called by the unmounting editor; the next mount of this session takes it. */
@@ -188,6 +192,13 @@ export function ComposerEditingScope({
 }) {
   const scope = useMemo(() => ({ tabId, targetKey }), [tabId, targetKey]);
   return <ScopeContext.Provider value={scope}>{children}</ScopeContext.Provider>;
+}
+/**
+ * Composers inside edit in sessions of their own, apart from the workspace tab around them: a
+ * plugin's `AgentChat` in a panel must not share the panel's fullscreen, caret or command target.
+ */
+export function LocalComposerEditingScope({ children }: { children: ReactNode }) {
+  return <ScopeContext.Provider value={null}>{children}</ScopeContext.Provider>;
 }
 export function useComposerEditingSession(
   purpose: ComposerInputMode,

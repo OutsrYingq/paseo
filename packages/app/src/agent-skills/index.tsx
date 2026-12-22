@@ -3,13 +3,12 @@ import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { useFocusEffect } from "expo-router/react-navigation";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { Settings2 } from "lucide-react-native";
+import Settings2 from "lucide-react-native/icons/settings-2";
 import type { AgentSkillOperation, AgentSkillsStatus } from "@getpaseo/protocol/messages";
 import type { TFunction } from "i18next";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { useHostFeature } from "@/runtime/host-features";
 import { settingsStyles } from "@/styles/settings";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { confirmDialog } from "@/utils/confirm-dialog";
@@ -49,7 +48,6 @@ export function hasSelectedSkills(status: AgentSkillsStatus | null): boolean {
 export function AgentSkillsSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
   const skills = useAgentSkills(serverId);
-  const isWorker = useHostFeature(serverId, "workerOrchestration");
   const { refresh, connected, supported, reconcile, uninstall } = skills;
   useFocusEffect(
     useCallback(() => {
@@ -73,17 +71,15 @@ export function AgentSkillsSection({ serverId }: { serverId: string }) {
   );
 
   if (!connected || !supported) {
-    let statusMessage = t("settings.host.skills.unavailable");
-    if (connected) {
-      statusMessage = isWorker
-        ? t("settings.host.skills.workerManaged")
-        : t("settings.host.skills.unsupported");
-    }
     return (
       <SettingsSection title={t("settings.host.skills.sectionTitle")} link={docsLink}>
         <View style={settingsStyles.card} testID="host-agent-skills-unavailable">
           <View style={styles.emptyCard}>
-            <Text style={styles.mutedText}>{statusMessage}</Text>
+            <Text style={styles.mutedText}>
+              {connected
+                ? t("settings.host.skills.unsupported")
+                : t("settings.host.skills.unavailable")}
+            </Text>
           </View>
         </View>
       </SettingsSection>

@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
-ARG NODE_IMAGE=node:22-bookworm-slim
-FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS source-pack
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+# Build the workspace packages once, on the build host. The output is plain JS and is
+# the same for every target architecture.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS build
 
 ARG PASEO_VERSION
 ARG NPM_REGISTRY=https://registry.npmjs.org
@@ -39,23 +41,70 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY . .
 
 RUN set -eux; \
-    mkdir -p /tmp/paseo-packs; \
-    npm pack --workspace=@getpaseo/highlight --pack-destination /tmp/paseo-packs; \
-    npm pack --workspace=@getpaseo/relay --pack-destination /tmp/paseo-packs; \
-    npm pack --workspace=@getpaseo/protocol --pack-destination /tmp/paseo-packs; \
-    npm pack --workspace=@getpaseo/client --pack-destination /tmp/paseo-packs; \
-    npm pack --workspace=@getpaseo/plugin --pack-destination /tmp/paseo-packs; \
-    if [ "${SKIP_WEB_UI}" = "true" ]; then \
-      npm run build:clean --workspace=@getpaseo/server; \
-      npm pack --ignore-scripts --workspace=@getpaseo/server --pack-destination /tmp/paseo-packs; \
-    else \
-      npm pack --workspace=@getpaseo/server --pack-destination /tmp/paseo-packs; \
-    fi; \
-    npm pack --workspace=@getpaseo/cli --pack-destination /tmp/paseo-packs
+    npm run build:server; \
+    if [ "${SKIP_WEB_UI}" != "true" ]; then \
+      npm run build:daemon-web-ui; \
+    fi
+
+# Assemble the daemon's runtime closure on the target platform, from the root
+# package-lock.json, root overrides and root patches/, the way the Nix package does.
+# Only the daemon workspaces are installed, so native packages (node-pty, the sherpa
+# speech runtime) resolve for the architecture the image runs on.
+FROM ${NODE_IMAGE} AS closure
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG SKIP_WEB_UI=false
+
+ENV ONNXRUNTIME_NODE_INSTALL=skip
+
+WORKDIR /tmp/paseo-src
+COPY package.json package-lock.json ./
+COPY plugins/package.json ./plugins/package.json
+COPY packages/expo-two-way-audio/package.json ./packages/expo-two-way-audio/package.json
+COPY packages/react-native-enriched-markdown/package.json packages/react-native-enriched-markdown/postinstall.mjs ./packages/react-native-enriched-markdown/
+COPY packages/highlight/package.json ./packages/highlight/package.json
+COPY packages/plugin/package.json ./packages/plugin/package.json
+COPY packages/protocol/package.json ./packages/protocol/package.json
+COPY packages/workflows/package.json ./packages/workflows/package.json
+COPY packages/client/package.json ./packages/client/package.json
+COPY packages/server/package.json ./packages/server/package.json
+COPY packages/app/package.json ./packages/app/package.json
+COPY packages/relay/package.json ./packages/relay/package.json
+COPY packages/website/package.json ./packages/website/package.json
+COPY packages/desktop/package.json ./packages/desktop/package.json
+COPY packages/cli/package.json ./packages/cli/package.json
+COPY patches/ ./patches/
+COPY scripts/postinstall-patches.mjs ./scripts/postinstall-patches.mjs
+
+RUN --mount=type=cache,target=/root/.npm \
+    set -eux; \
+    npm ci --ignore-scripts --include-workspace-root \
+      --registry="${NPM_REGISTRY}" \
+      --workspace=@getpaseo/server \
+      --workspace=@getpaseo/cli; \
+    PATH="$PWD/node_modules/.bin:$PATH" node scripts/postinstall-patches.mjs
+
+COPY . .
+
+COPY --from=build /tmp/paseo-src/packages/highlight/dist packages/highlight/dist
+COPY --from=build /tmp/paseo-src/packages/relay/dist packages/relay/dist
+COPY --from=build /tmp/paseo-src/packages/protocol/dist packages/protocol/dist
+COPY --from=build /tmp/paseo-src/packages/client/dist packages/client/dist
+COPY --from=build /tmp/paseo-src/packages/plugin/dist packages/plugin/dist
+COPY --from=build /tmp/paseo-src/packages/server/dist packages/server/dist
+COPY --from=build /tmp/paseo-src/packages/cli/dist packages/cli/dist
+
+RUN set -eux; \
+    mkdir -p /opt/paseo; \
+    node scripts/trace-daemon.mjs > daemon-files.txt; \
+    grep -v '^$' daemon-files.txt | tar --no-recursion -T - -cf - | tar -xf - -C /opt/paseo; \
+    cp package.json /opt/paseo/; \
+    if [ "${SKIP_WEB_UI}" != "true" ]; then \
+      cp -r packages/server/dist/server/web-ui /opt/paseo/packages/server/dist/server/; \
+    fi
 
 FROM ${NODE_IMAGE}
 
-ARG NPM_REGISTRY=https://registry.npmjs.org
 ARG PASEO_WEB_UI_ENABLED=true
 
 ENV HOME=/home/paseo \
@@ -86,15 +135,14 @@ RUN set -eux; \
       tini; \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=source-pack /tmp/paseo-packs /tmp/paseo-packs
-RUN --mount=type=cache,target=/root/.npm \
-    set -eux; \
-    npm install -g --registry="${NPM_REGISTRY}" /tmp/paseo-packs/*.tgz; \
-    rm -rf /tmp/paseo-packs; \
-    server_entry="$(npm root -g)/@getpaseo/server/dist/scripts/supervisor-entrypoint.js"; \
+COPY --from=closure /opt/paseo /opt/paseo
+RUN set -eux; \
+    ln -s /opt/paseo/packages/cli/bin/paseo /usr/local/bin/paseo; \
+    server_entry=/opt/paseo/packages/server/dist/scripts/supervisor-entrypoint.js; \
     test -f "$server_entry"; \
     printf '%s\n' "$server_entry" > /etc/paseo-server-entry; \
-    node --check "$server_entry"
+    node --check "$server_entry"; \
+    paseo --version
 
 RUN set -eux; \
     existing_group="$(getent group 1000 | cut -d: -f1 || true)"; \

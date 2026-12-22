@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -143,6 +143,43 @@ function withoutRequestId(command: Record<string, unknown>): Record<string, unkn
 }
 
 describe("OMP CLI runtime", () => {
+  test("Worker OMP preserves START.omp.appendSystemPrompt and does not create a local integration extension file", async () => {
+    const beforeEntries = new Set(
+      (await readdir(os.tmpdir())).filter((name) => name.startsWith("paseo-omp-")),
+    );
+    const child = createOmpChild();
+    const launchWorker = vi.fn(() => child as unknown as WorkerBridgeProcess);
+    const runtime = new OmpCliRuntime({
+      logger: pino({ level: "silent" }),
+      launchWorker,
+    });
+    const session = await runtime.startSession({
+      cwd: "/workspace/project",
+      workerWriterKey: "worker-agent-sysprompt",
+      modeId: "full",
+      systemPrompt: "  Worker system instructions  ",
+    });
+    try {
+      const afterEntries = (await readdir(os.tmpdir())).filter(
+        (name) => name.startsWith("paseo-omp-") && !beforeEntries.has(name),
+      );
+      expect(afterEntries).toEqual([]);
+      expect(launchWorker).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          cwd: "/workspace/project",
+          launch: "omp-rpc-ui",
+          writerKey: "worker-agent-sysprompt",
+          omp: expect.objectContaining({
+            mode: "full",
+            appendSystemPrompt: "Worker system instructions",
+          }),
+        }),
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
   test("Worker OMP refreshes Host tools before the next turn without relaunching", async () => {
     const child = createOmpChild();
     const wire: unknown[] = [];
@@ -175,6 +212,9 @@ describe("OMP CLI runtime", () => {
         {
           name: "create_agent",
           description: "Create a child agent.",
+          group: "agents",
+          scope: "agent",
+          permission: "workspace.write",
           handler: async () => ({ content: [] }),
         },
       ],
@@ -273,6 +313,64 @@ describe("OMP CLI runtime", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test.runIf(process.platform !== "win32")(
+    "graceful close signals only the OMP session process and leaves shared descendants alive",
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "omp-graceful-close-"));
+      const descendantPidPath = path.join(root, "descendant.pid");
+      const fakeOmp = path.join(root, "fake-omp.mjs");
+      await writeFile(
+        fakeOmp,
+        [
+          'import { spawn } from "node:child_process";',
+          'import { writeFileSync } from "node:fs";',
+          'const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+          `writeFileSync(${JSON.stringify(descendantPidPath)}, String(descendant.pid));`,
+          'process.on("SIGTERM", () => process.exit(0));',
+          'const ready = { type: "ready", protocolVersion: 1, supportedProtocolVersions: [1], maxFrameBytes: 1048576, maxReassembledFrameBytes: 67108864 };',
+          'process.stdout.write(JSON.stringify(ready) + "\\n");',
+          "process.stdin.resume();",
+          "setInterval(() => {}, 1000);",
+          "",
+        ].join("\n"),
+      );
+      const runtime = new OmpCliRuntime({
+        logger: pino({ level: "silent" }),
+        command: [process.execPath, fakeOmp],
+      });
+      let descendantPid: number | null = null;
+      try {
+        const session = await runtime.startSession({ cwd: root });
+        await vi.waitFor(async () => {
+          let raw = "";
+          try {
+            raw = await readFile(descendantPidPath, "utf8");
+          } catch {
+            // The fixture writes the pid once its descendant is running.
+          }
+          const pid = Number.parseInt(raw, 10);
+          expect(Number.isInteger(pid) && pid > 0).toBe(true);
+          descendantPid = pid;
+        });
+        await session.close();
+        // Real OS signals: give a tree-scoped graceful signal time to reach the descendant.
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 200);
+        await promise;
+        expect(() => process.kill(descendantPid!, 0)).not.toThrow();
+      } finally {
+        if (descendantPid) {
+          try {
+            process.kill(descendantPid, "SIGKILL");
+          } catch {
+            // Ignore cleanup races.
+          }
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("steer waits for OMP's response and surfaces rejection", async () => {
     const child = createOmpChild();
@@ -385,6 +483,22 @@ describe("OMP CLI runtime", () => {
       messageCount: 3,
       queuedMessageCount: 1,
     });
+  });
+
+  test("reads persistent thinking from OMP 19.6 session state", async () => {
+    const child = createOmpChild();
+    replyToCommands(child, () => ({
+      model: { provider: "openai-codex", id: "gpt-6.3-astra" },
+      thinkingLevel: "persistent",
+      isStreaming: false,
+      isCompacting: false,
+      sessionId: "session-1",
+      messageCount: 0,
+      queuedMessageCount: 0,
+    }));
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+
+    await expect(session.getState()).resolves.toMatchObject({ thinkingLevel: "persistent" });
   });
 
   test("accepts session state without thinkingLevel for non-reasoning models", async () => {
@@ -664,6 +778,28 @@ describe("OMP CLI runtime", () => {
     ]);
   });
 
+  test("wraps OMP event filter RPC commands", async () => {
+    const child = createOmpChild();
+    const commands: Record<string, unknown>[] = [];
+    replyToCommands(child, (command) => {
+      commands.push(command);
+      if (command.type === "set_event_filter") return { events: null, messageUpdates: "delta" };
+      return undefined;
+    });
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+
+    await expect(
+      session.setEventFilter({ events: null, messageUpdates: "delta" }),
+    ).resolves.toEqual({
+      events: null,
+      messageUpdates: "delta",
+    });
+
+    expect(commands.map(withoutRequestId)).toEqual([
+      { type: "set_event_filter", events: null, messageUpdates: "delta" },
+    ]);
+  });
+
   test("compact waits beyond the control-plane timeout for a late response", async () => {
     vi.useFakeTimers();
     const child = createOmpChild();
@@ -865,6 +1001,24 @@ describe("OMP CLI runtime", () => {
     expect(environment).toBeDefined();
 
     await expect(session.abort()).resolves.toBeUndefined();
+  });
+
+  test("abort without Stop ownership preserves the configured RPC timeout", async () => {
+    vi.useFakeTimers();
+    const child = createOmpChild();
+    const session = await createRuntime(child, [], { requestTimeoutMs: 100 }).startSession({
+      cwd: "/workspace/project",
+    });
+    try {
+      const result = expect(session.abort()).rejects.toThrow(
+        "phase=abort elapsedMs=100 timeoutMs=100",
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      await result;
+    } finally {
+      vi.useRealTimers();
+      await session.close();
+    }
   });
 
   test("abort resolves when the OMP process exits while the abort is in flight", async () => {

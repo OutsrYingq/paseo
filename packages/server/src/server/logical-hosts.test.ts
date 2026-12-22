@@ -1,11 +1,24 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import pino from "pino";
 import { expect, test, vi } from "vitest";
-import { CentralWorkerHosts } from "./logical-hosts.js";
-import type { PaseoAdmission, PaseoWorkerSnapshot } from "./paseo-admission.js";
+import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
+import type { WorkerQueueBinding } from "./agent/agent-messages/store.js";
+import { isPaseoToolEnabled, resolvePaseoToolPolicy } from "./agent/paseo-tool-policy.js";
+import { buildAgentPrompt, resolveAgentPrompt } from "./agent/prompt-attachments.js";
+import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
+import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
+import { fingerprintMessageRequest } from "./message-receipts/index.js";
+import {
+  workerAdmission,
+  type PaseoAdmission,
+  type PaseoWorkerSnapshot,
+} from "./paseo-admission.js";
 import { AdmissionError } from "./paseo-admission.js";
+import { sendWorkerMessage } from "./worker-message-send.js";
+import { createPersistedWorkspaceRecord } from "./workspace-registry.js";
 
 const a = "ctr-00000000000a";
 const b = "ctr-00000000000b";
@@ -93,6 +106,30 @@ function controlPlane(
       await stateApplied.promise;
     },
   };
+}
+
+function createWorkerHost(
+  root: string,
+  scope: string,
+  podUid: string,
+  providers: PaseoAdmission["workerProviders"] = ["codex", "omp"],
+) {
+  return new LogicalHost(
+    { scope, serverId: `srv_${scope.slice(4)}`, hostname: `${scope}.test` },
+    root,
+    pino({ level: "silent" }),
+    {
+      providers,
+      target: {
+        url: "wss://worker.test/v1/process",
+        tlsServerName: "worker.test",
+        podUid,
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+    },
+  );
 }
 
 for (const [change, worker] of [
@@ -392,5 +429,807 @@ test("warmUpNativeProviderCatalogs warms installed native providers sequentially
   } finally {
     await hosts.close();
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("each LogicalHost opens an isolated paseo.db and purge closes handles cleanly before removing it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-sqlite-isolation-"));
+  const cp = controlPlane();
+  const hosts = new CentralWorkerHosts(cp.client, root, pino({ level: "silent" }));
+  const signal = new AbortController().signal;
+  try {
+    cp.admissions.set(a, Promise.resolve(admission(a, 1)));
+    cp.admissions.set(b, Promise.resolve(admission(b, 2)));
+    const first = await hosts.admit(a, "password", signal);
+    const second = await hosts.admit(b, "password", signal);
+
+    await expect(stat(join(first.host.home, "paseo.db"))).resolves.toMatchObject({});
+    await expect(stat(join(second.host.home, "paseo.db"))).resolves.toMatchObject({});
+
+    const sharedAgentId = "agent-shared";
+    const sharedMessageId = "msg-shared";
+    await first.host.agentMessageQueueStore.enqueue({
+      id: sharedMessageId,
+      recipientId: sharedAgentId,
+      enqueuedAt: new Date().toISOString(),
+      text: "only on A",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await second.host.agentMessageQueueStore.enqueue({
+      id: sharedMessageId,
+      recipientId: sharedAgentId,
+      enqueuedAt: new Date().toISOString(),
+      text: "only on B",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+
+    expect((await first.host.agentMessageQueueStore.listByRecipient(sharedAgentId))[0]?.text).toBe(
+      "only on A",
+    );
+    expect((await second.host.agentMessageQueueStore.listByRecipient(sharedAgentId))[0]?.text).toBe(
+      "only on B",
+    );
+
+    // Permanently purge Host A while Host B remains connected.
+    await cp.publish(3, { [b]: connected(b) });
+    await cp.purgeChecked;
+    await expect
+      .poll(() =>
+        stat(join(first.host.home, "paseo.db")).then(
+          () => "present",
+          (error: NodeJS.ErrnoException) => error.code,
+        ),
+      )
+      .toBe("ENOENT");
+    expect((await second.host.agentMessageQueueStore.listByRecipient(sharedAgentId))[0]?.text).toBe(
+      "only on B",
+    );
+    first.release();
+    second.release();
+  } finally {
+    await hosts.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("patchConfig supports daemon.tools with legacy sync, rejects unsupported groups, and isolates hosts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-tools-config-"));
+  const hostA = createWorkerHost(root, a, "pod-a");
+  const hostB = createWorkerHost(root, b, "pod-b");
+  const nonWorker = new LogicalHost(
+    { scope: "local", serverId: "srv_local000000", hostname: "local" },
+    root,
+    pino({ level: "silent" }),
+  );
+  try {
+    expect(hostA.configStore.get().tools).toEqual({
+      enabled: true,
+      groups: {
+        orchestration: true,
+        schedules: false,
+        changeRequests: false,
+        browser: false,
+      },
+    });
+    expect(hostA.configStore.get().mcp.injectIntoAgents).toBe(true);
+    expect(hostA.configStore.get().browserTools?.enabled).toBe(false);
+
+    // Unsupported groups enabling is rejected fail-closed; benign `false` stays pinned off.
+    expect(() => hostA.patchConfig({ tools: { groups: { schedules: true } } })).toThrow(
+      "Unsupported daemon configuration for this logical Host",
+    );
+    expect(() => hostA.patchConfig({ tools: { groups: { changeRequests: true } } })).toThrow(
+      "Unsupported daemon configuration for this logical Host",
+    );
+    await hostA.patchConfig({ tools: { groups: { schedules: false, changeRequests: false } } });
+    expect(hostA.configStore.get().tools.groups.schedules).toBe(false);
+    expect(hostA.configStore.get().tools.groups.changeRequests).toBe(false);
+    expect(() =>
+      hostA.patchConfig({
+        tools: { groups: { unknownGroup: true } as unknown as { browser: boolean } },
+      }),
+    ).toThrow("Unsupported daemon configuration for this logical Host");
+    expect(() => nonWorker.patchConfig({ tools: { enabled: true } })).toThrow(
+      "Unsupported daemon configuration for this logical Host",
+    );
+
+    const runtimeA = hostA.getWorkerRuntime()!;
+    const runtimeB = hostB.getWorkerRuntime()!;
+    const catalogA = createWorkerPaseoToolCatalog({
+      agentManager: runtimeA.agentManager,
+      agentMessages: runtimeA.agentMessages,
+      providerSnapshotManager: runtimeA.providerSnapshotManager,
+      host: hostA,
+      browserGrants: runtimeA.browserGrants,
+      logger: pino({ level: "silent" }),
+    });
+    const catalogB = createWorkerPaseoToolCatalog({
+      agentManager: runtimeB.agentManager,
+      agentMessages: runtimeB.agentMessages,
+      providerSnapshotManager: runtimeB.providerSnapshotManager,
+      host: hostB,
+      browserGrants: runtimeB.browserGrants,
+      logger: pino({ level: "silent" }),
+    });
+
+    // Enable browser on Host A only.
+    await hostA.patchConfig({ tools: { groups: { browser: true } } });
+    expect(hostA.configStore.get().tools).toEqual({
+      enabled: true,
+      groups: { orchestration: true, schedules: false, changeRequests: false, browser: true },
+    });
+    expect(hostA.configStore.get().browserTools?.enabled).toBe(true);
+    expect(catalogA.tools.has("browser_list_tabs")).toBe(true);
+    expect(catalogB.tools.has("browser_list_tabs")).toBe(false);
+
+    // Turn off master switch on Host A and verify bidirectional sync + catalog + execution enforcement.
+    await hostA.patchConfig({ tools: { enabled: false } });
+    expect(hostA.configStore.get().mcp.injectIntoAgents).toBe(false);
+    expect(catalogA.tools.size).toBe(0);
+    await expect(catalogA.executeTool("browser_list_tabs", {})).rejects.toThrow(
+      "Paseo tools are disabled on this Worker Host",
+    );
+    // Host B remains unaffected.
+    expect(hostB.configStore.get().tools?.enabled).toBe(true);
+    expect(catalogB.tools.has("list_profiles")).toBe(true);
+
+    // Legacy mcp / browserTools patch mirrors back to daemon.tools.
+    await hostA.patchConfig({ mcp: { injectIntoAgents: true }, browserTools: { enabled: false } });
+    expect(hostA.configStore.get().tools).toEqual({
+      enabled: true,
+      groups: { orchestration: true, schedules: false, changeRequests: false, browser: false },
+    });
+    expect(catalogA.tools.has("list_profiles")).toBe(true);
+    expect(catalogA.tools.has("browser_list_tabs")).toBe(false);
+    await expect(catalogA.executeTool("browser_list_tabs", {})).rejects.toThrow(
+      "Browser tools are disabled on this Worker Host",
+    );
+  } finally {
+    await Promise.all([hostA.close(), hostB.close(), nonWorker.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("legacy workerBrowser=false migrates to disabledTools and persists across restarts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-legacy-browser-"));
+  const hostDir = join(root, "logical-hosts", `host-${a}`);
+  await mkdir(hostDir, { recursive: true });
+  await writeFile(
+    join(hostDir, "config.json"),
+    JSON.stringify({
+      daemon: {
+        browserTools: { enabled: true },
+      },
+      agents: {
+        providers: {
+          codex: { paseoTools: { workerBrowser: false } },
+          omp: { paseoTools: { workerBrowser: true } },
+        },
+      },
+    }),
+  );
+
+  let host = createWorkerHost(root, a, "pod-a");
+  try {
+    expect(host.configStore.get().tools?.groups?.browser).toBe(true);
+    const codexPolicy = resolvePaseoToolPolicy("codex", host.configStore.get().providers);
+    const ompPolicy = resolvePaseoToolPolicy("omp", host.configStore.get().providers);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_list_tabs")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_click")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "list_profiles")).toBe(true);
+    expect(isPaseoToolEnabled(ompPolicy, "browser_list_tabs")).toBe(true);
+
+    // Client writes attempting to set retired workerBrowser are rejected strictly.
+    expect(() =>
+      host.patchConfig({
+        providers: {
+          codex: { paseoTools: { workerBrowser: true } } as never,
+        },
+      }),
+    ).toThrow();
+
+    // Persist another config change, restart the Host, and verify codex remains denied.
+    await host.patchConfig({ appendSystemPrompt: "remember-me" });
+    await host.close();
+
+    host = createWorkerHost(root, a, "pod-a");
+    expect(host.configStore.get().tools?.groups?.browser).toBe(true);
+    const reloadedCodex = resolvePaseoToolPolicy("codex", host.configStore.get().providers);
+    const reloadedOmp = resolvePaseoToolPolicy("omp", host.configStore.get().providers);
+    expect(isPaseoToolEnabled(reloadedCodex, "browser_list_tabs")).toBe(false);
+    expect(isPaseoToolEnabled(reloadedOmp, "browser_list_tabs")).toBe(true);
+  } finally {
+    await host.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("same-Pod pending queued message recovers once, cross-Pod live queue drops (must-not-replay), and Stop held survives", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-queue-recovery-"));
+  const workspaceId = "wks_0000000000000001";
+  const agentId = "agent-1";
+  const now = new Date().toISOString();
+
+  let host = createWorkerHost(root, a, "pod-1", ["codex"]);
+  let binding: WorkerQueueBinding;
+  try {
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      serverId: host.identity.serverId,
+      projectId: "proj-1",
+      displayName: "Workspace",
+      cwd: "/workspace",
+      kind: "directory",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await host.workspaces.upsert(workspace);
+    await host.agents.upsert({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace",
+      workspaceId,
+      config: {},
+      createdAt: now,
+      updatedAt: now,
+      persistence: { provider: "codex", sessionId: "thr-1" },
+    });
+    await host.agents.flush();
+
+    binding = {
+      podUid: "pod-1",
+      workspaceId,
+      cwd: "/workspace",
+      workspaceCreatedAt: workspace.createdAt,
+      agentCreatedAt: now,
+    };
+
+    // 1. Seed a queued live message + pre-existing pending receipt (not yet dispatched across boundary).
+    const samePodMsgId = "msg-same-pod-pending";
+    const samePodFingerprint = fingerprintMessageRequest({
+      prompt: "recover on same pod",
+      sessionMode: undefined,
+      activeTurnBehavior: "queue",
+    });
+    await host
+      .getWorkerRuntime()!
+      .messageReceipts.markPending(agentId, samePodMsgId, samePodFingerprint);
+    await host.agentMessageQueueStore.enqueue({
+      id: samePodMsgId,
+      recipientId: agentId,
+      enqueuedAt: now,
+      text: "recover on same pod",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: samePodFingerprint,
+      workerBinding: binding,
+    });
+    await host.close();
+
+    // Restart Central on the SAME podUid: message recovers, executes once, receipt becomes completed.
+    host = createWorkerHost(root, a, "pod-1", ["codex"]);
+    const runtimeSamePod = host.getWorkerRuntime()!;
+    const dispatchedPrompts: unknown[] = [];
+    vi.spyOn(runtimeSamePod.agentManager, "getAgent").mockReturnValue({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace",
+      workspaceId,
+    } as never);
+    vi.spyOn(runtimeSamePod.agentManager, "hasInFlightRun").mockReturnValue(false);
+    vi.spyOn(runtimeSamePod.agentManager, "tryRunOutOfBand").mockResolvedValue(false);
+    vi.spyOn(runtimeSamePod.agentManager, "reloadStalePluginSession").mockResolvedValue(undefined);
+    vi.spyOn(runtimeSamePod.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        dispatchedPrompts.push(prompt);
+        promptStart?.bind({
+          token: "tok-1",
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: "turn-1" },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    await host.start();
+    await vi.waitFor(() => expect(dispatchedPrompts).toEqual(["recover on same pod"]));
+    await vi.waitFor(async () => {
+      expect(
+        await runtimeSamePod.messageReceipts.getState(agentId, samePodMsgId, samePodFingerprint),
+      ).toBe("completed");
+      expect((await runtimeSamePod.agentMessages.list(agentId)).items).toEqual([]);
+    });
+
+    // 2. Seed a live message, a Stop-held message, and an interrupted dispatching message on pod-1.
+    const liveMsgId = "msg-must-not-replay";
+    const heldMsgId = "msg-stop-held";
+    const dispatchingMsgId = "msg-indeterminate-dispatching";
+    const dispatchingFingerprint = fingerprintMessageRequest({
+      prompt: "maybe ran on pod-1",
+      sessionMode: undefined,
+      activeTurnBehavior: "queue",
+    });
+    await host.agentMessageQueueStore.enqueue({
+      id: liveMsgId,
+      recipientId: agentId,
+      enqueuedAt: now,
+      text: "must not replay across pod switch",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      workerBinding: binding,
+    });
+    await host.agentMessageQueueStore.enqueue({
+      id: heldMsgId,
+      recipientId: agentId,
+      enqueuedAt: now,
+      text: "held across rollover",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: true,
+      workerBinding: binding,
+    });
+    await host.agentMessageQueueStore.enqueue({
+      id: dispatchingMsgId,
+      recipientId: agentId,
+      enqueuedAt: now,
+      text: "maybe ran on pod-1",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: dispatchingFingerprint,
+      workerBinding: binding,
+    });
+    await host.agentMessageQueueStore.markDispatching(agentId, [dispatchingMsgId], now);
+    await host.close();
+
+    // Restart Central on a NEW podUid ("pod-2") while Worker history read fails (unreachable).
+    host = createWorkerHost(root, a, "pod-2", ["codex"]);
+    const runtimeNewPod = host.getWorkerRuntime()!;
+    const replayedPrompts: unknown[] = [];
+    vi.spyOn(runtimeNewPod.agentManager, "streamAgent").mockImplementation((_id, prompt) => {
+      replayedPrompts.push(prompt);
+      return (async function* () {})();
+    });
+
+    await host.start();
+    await vi.waitFor(async () => {
+      const list = await runtimeNewPod.agentMessages.list(agentId);
+      expect(list.held).toBe(true);
+      expect(list.items.map((item) => ({ id: item.id, held: item.held }))).toEqual([
+        { id: heldMsgId, held: true },
+      ]);
+    });
+    // Neither the cross-Pod live message nor the indeterminate dispatching message replayed.
+    expect(replayedPrompts).toEqual([]);
+    expect(
+      await runtimeNewPod.messageReceipts.getState(
+        agentId,
+        dispatchingMsgId,
+        dispatchingFingerprint,
+      ),
+    ).toBe("pending");
+    await expect(
+      runtimeNewPod.messageReceipts.accept({
+        agentId,
+        messageId: dispatchingMsgId,
+        request: {
+          prompt: "maybe ran on pod-1",
+          sessionMode: undefined,
+          activeTurnBehavior: "queue",
+        },
+        admit: async () => {
+          throw new Error("Should not admit an indeterminate retry");
+        },
+      }),
+    ).rejects.toThrow("agent_request_outcome_unknown");
+  } finally {
+    await host.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("queued Worker withdraw emits zero unhandledRejections, client disconnect keeps Host alive until drain, and rollover retry hits durable pending receipt", async () => {
+  const root = await createTempDir("paseo-worker-cr-regression-", { cleanup: "manual" });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  let idleFired = false;
+  let host = new LogicalHost(
+    { workerId: a, scope: a, serverId: "srv_a", hostname: a },
+    root,
+    pino({ level: "silent" }),
+    {
+      target: {
+        url: "wss://worker.test/v1/process",
+        tlsServerName: "worker.test",
+        podUid: "pod-1",
+        workerCaFile: "unused",
+        clientCertFile: "unused",
+        clientKeyFile: "unused",
+      },
+      providers: ["codex"],
+    },
+    () => {
+      idleFired = true;
+    },
+  );
+  try {
+    await host.start();
+    const runtime = host.getWorkerRuntime()!;
+    const now = new Date().toISOString();
+    const workspaceId = "wks_0000000000000002";
+    await host.workspaces.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId,
+        serverId: host.identity.serverId,
+        projectId: "proj-1",
+        displayName: "App Workspace",
+        cwd: "/workspace/app",
+        kind: "directory",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    await host.agents.upsert({
+      id: "agent-1",
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      config: {},
+      createdAt: now,
+      updatedAt: now,
+      persistence: { provider: "codex", sessionId: "thr-cr" },
+    });
+    await host.agents.flush();
+
+    const releaseSession = host.retainSession();
+    let inFlight = true;
+    vi.spyOn(runtime.agentManager, "hasInFlightRun").mockImplementation(() => inFlight);
+    const dispatchedPrompts: unknown[] = [];
+    vi.spyOn(runtime.agentManager, "getAgent").mockReturnValue({
+      id: "agent-1",
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      lifecycle: "running",
+      title: "Worker agent",
+    } as never);
+    vi.spyOn(runtime.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        dispatchedPrompts.push(prompt);
+        promptStart?.bind({
+          token: "tok-drain",
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: "turn-drain" },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    const authority = {
+      host,
+      workerId: a,
+      podUid: "pod-1",
+      signal: host.signal,
+      assertAllowed: () => {},
+    };
+    const promptWithdraw = await resolveAgentPrompt({ paseoHome: host.home, text: "withdraw me" });
+    const promptDrain = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "drain after disconnect",
+    });
+    const promptRollover = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "rollover retry",
+    });
+
+    // 1. Admit and withdraw a queued Worker message: zero unhandledRejection!
+    await workerAdmission.run(authority, () =>
+      sendWorkerMessage({
+        host,
+        agentId: "agent-1",
+        msg: {
+          type: "send_agent_message_request",
+          requestId: "r-w",
+          agentId: "agent-1",
+          messageId: "m-withdraw",
+          text: "withdraw me",
+          activeTurnBehavior: "queue",
+        },
+        prompt: promptWithdraw,
+        agentManager: runtime.agentManager,
+        agentMessages: runtime.agentMessages,
+        messageReceipts: runtime.messageReceipts,
+        prepare: async () => {},
+        logger: pino({ level: "silent" }),
+      }),
+    );
+    await runtime.agentMessages.withdraw("agent-1", "m-withdraw");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(unhandled).toEqual([]);
+
+    // 2. Admit a queued message, disconnect the final client, verify Host does NOT go idle until drain!
+    await workerAdmission.run(authority, () =>
+      sendWorkerMessage({
+        host,
+        agentId: "agent-1",
+        msg: {
+          type: "send_agent_message_request",
+          requestId: "r-d",
+          agentId: "agent-1",
+          messageId: "m-drain",
+          text: "drain after disconnect",
+          activeTurnBehavior: "queue",
+        },
+        prompt: promptDrain,
+        agentManager: runtime.agentManager,
+        agentMessages: runtime.agentMessages,
+        messageReceipts: runtime.messageReceipts,
+        prepare: async () => {},
+        logger: pino({ level: "silent" }),
+      }),
+    );
+    // Disconnect the last client while turn is still running -> Host MUST stay alive.
+    releaseSession();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(idleFired).toBe(false);
+
+    // Finish active turn -> queued message drains and Host then becomes idle.
+    inFlight = false;
+    runtime.agentMessages.notifyTurnEnded("agent-1");
+    await vi.waitFor(() => expect(dispatchedPrompts).toContain("drain after disconnect"));
+    await vi.waitFor(() => expect(idleFired).toBe(true));
+
+    // 3. Admit a queued message on pod-1 (persists durable pending receipt), rollover to pod-2,
+    //    and verify same-messageId retry rejects with agent_request_outcome_unknown!
+    inFlight = true;
+    await workerAdmission.run(authority, () =>
+      sendWorkerMessage({
+        host,
+        agentId: "agent-1",
+        msg: {
+          type: "send_agent_message_request",
+          requestId: "r-r1",
+          agentId: "agent-1",
+          messageId: "m-rollover",
+          text: "rollover retry",
+          activeTurnBehavior: "queue",
+        },
+        prompt: promptRollover,
+        agentManager: runtime.agentManager,
+        agentMessages: runtime.agentMessages,
+        messageReceipts: runtime.messageReceipts,
+        prepare: async () => {},
+        logger: pino({ level: "silent" }),
+      }),
+    );
+    await host.close();
+
+    host = createWorkerHost(root, a, "pod-2", ["codex"]);
+    await host.start();
+    const runtimePod2 = host.getWorkerRuntime()!;
+    await vi.waitFor(async () => {
+      const list = await runtimePod2.agentMessages.list("agent-1");
+      expect(list.items).toEqual([]);
+    });
+    const authorityPod2 = {
+      host,
+      workerId: a,
+      podUid: "pod-2",
+      signal: host.signal,
+      assertAllowed: () => {},
+    };
+    await expect(
+      workerAdmission.run(authorityPod2, () =>
+        sendWorkerMessage({
+          host,
+          agentId: "agent-1",
+          msg: {
+            type: "send_agent_message_request",
+            requestId: "r-r2",
+            agentId: "agent-1",
+            messageId: "m-rollover",
+            text: "rollover retry",
+            activeTurnBehavior: "queue",
+          },
+          prompt: promptRollover,
+          agentManager: runtimePod2.agentManager,
+          agentMessages: runtimePod2.agentMessages,
+          messageReceipts: runtimePod2.messageReceipts,
+          prepare: async () => {},
+          logger: pino({ level: "silent" }),
+        }),
+      ),
+    ).rejects.toThrow("agent_request_outcome_unknown");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await host.close();
+    await removeTempDir(root);
+  }
+});
+
+test("resolveAgentPrompt preserves exact v0.18.2 raw-bytes fingerprintPrompt even when inline image exceeds 2000px", async () => {
+  const root = await createTempDir("paseo-fingerprint-img-", { cleanup: "manual" });
+  try {
+    // Build a valid minimal 2100x1 RGB PNG (triggers >2000px preprocessImages clamp).
+    const width = 2100;
+    const height = 1;
+    const rawScanline = Buffer.alloc(1 + width * 3, 0);
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[i] = c >>> 0;
+    }
+    const pngChunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeBuf = Buffer.from(type, "ascii");
+      let crc = 0xffffffff;
+      for (const byteVal of Buffer.concat([typeBuf, data])) {
+        crc = crcTable[(crc ^ byteVal) & 0xff]! ^ (crc >>> 8);
+      }
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([len, typeBuf, data, crcBuf]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    const png = Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(rawScanline)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    const originalBase64 = png.toString("base64");
+
+    const resolved = await resolveAgentPrompt({
+      paseoHome: root,
+      text: "inspect wide image",
+      images: [{ data: originalBase64, mimeType: "image/png" }],
+    });
+    const legacyPrompt = buildAgentPrompt("inspect wide image", [
+      { data: originalBase64, mimeType: "image/png" },
+    ]);
+    expect(
+      fingerprintMessageRequest({
+        prompt: resolved.fingerprintPrompt,
+        sessionMode: undefined,
+        activeTurnBehavior: "queue",
+      }),
+    ).toBe(
+      fingerprintMessageRequest({
+        prompt: legacyPrompt,
+        sessionMode: undefined,
+        activeTurnBehavior: "queue",
+      }),
+    );
+  } finally {
+    await removeTempDir(root);
+  }
+});
+
+test("Worker fail_unknown recovery ignores rejected timeline rows with matching clientMessageId", async () => {
+  const root = await createTempDir("paseo-rejected-row-", { cleanup: "manual" });
+  const workspaceId = "wks_0000000000000003";
+  const agentId = "agent-rej";
+  const msgId = "m-rejected-prompt";
+  const now = new Date().toISOString();
+  const fp = fingerprintMessageRequest({
+    prompt: "rejected attempt",
+    sessionMode: undefined,
+    activeTurnBehavior: "queue",
+  });
+  let host = createWorkerHost(root, a, "pod-1", ["codex"]);
+  try {
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      serverId: host.identity.serverId,
+      projectId: "proj-1",
+      displayName: "Workspace",
+      cwd: "/workspace",
+      kind: "directory",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await host.workspaces.upsert(workspace);
+    await host.agents.upsert({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace",
+      workspaceId,
+      config: {},
+      createdAt: now,
+      updatedAt: now,
+      persistence: { provider: "codex", sessionId: "thr-rej" },
+    });
+    await host.agents.flush();
+    await host.agentMessageQueueStore.enqueue({
+      id: msgId,
+      recipientId: agentId,
+      enqueuedAt: now,
+      text: "rejected attempt",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: fp,
+      workerBinding: {
+        podUid: "pod-1",
+        workspaceId,
+        cwd: "/workspace",
+        workspaceCreatedAt: workspace.createdAt,
+        agentCreatedAt: now,
+      },
+    });
+    await host.agentMessageQueueStore.markDispatching(agentId, [msgId], now);
+    await host.close();
+
+    host = createWorkerHost(root, a, "pod-1", ["codex"]);
+    const runtime = host.getWorkerRuntime()!;
+    vi.spyOn(runtime.agentManager, "hasStoredHistory").mockResolvedValue(true);
+    vi.spyOn(runtime.agentManager, "getTimelineRows").mockResolvedValue([
+      {
+        seq: 1,
+        epoch: "e1",
+        item: { type: "user_message", text: "rejected attempt", clientMessageId: msgId },
+        rejected: true,
+      } as never,
+    ]);
+    await host.start();
+    await vi.waitFor(async () => {
+      expect(await runtime.messageReceipts.getState(agentId, msgId, fp)).toBe("pending");
+    });
+    expect(await runtime.messageReceipts.getState(agentId, msgId, fp)).not.toBe("completed");
+  } finally {
+    await host.close();
+    await removeTempDir(root);
   }
 });

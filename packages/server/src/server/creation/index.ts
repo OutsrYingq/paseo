@@ -10,6 +10,7 @@ import {
   type WorkspaceDescriptorPayload,
 } from "@getpaseo/protocol/messages";
 import { writeFileAtomic } from "../atomic-file.js";
+import { toWireError } from "../wire-error.js";
 import { generateWorkspaceId } from "../workspace-registry-model.js";
 
 type Observer = (snapshot: CreationSnapshot) => void;
@@ -75,6 +76,7 @@ export class CreationService {
         throw new Error(`${input.kind}_request_key_conflict`);
       const running = this.active.get(identity);
       if (running && record) return { completion: running, snapshot: record.snapshot };
+      if (record && !running) await this.adoptSavedAgent(identity, record, input);
       if (record?.snapshot.phase === "completed") await this.validateCompleted(record.snapshot);
       if (record?.snapshot.phase === "completed" || record?.snapshot.outcomeUnknown) {
         return { completion: Promise.resolve(record.snapshot), snapshot: record.snapshot };
@@ -216,17 +218,14 @@ export class CreationService {
       await this.publish(identity, record, { phase: "completed" });
     } catch (error) {
       const stage = record.inFlight ?? "agent";
-      const code =
-        error instanceof Error && "code" in error && typeof error.code === "string"
-          ? error.code
-          : undefined;
+      const { code, message } = toWireError(error);
       const unknown = await this.creationOutcomeUnknown(input, record, stage, code);
       // A failed provider startup with no registered resource can retry under the same ID.
       // A partially provisioned resource or an attempted prompt needs reconciliation.
       if (!unknown) record.inFlight = null;
       await this.publish(identity, record, {
         phase: "failed",
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
         errorCode: code,
         failedStage: stage,
         outcomeUnknown: unknown,
@@ -249,6 +248,33 @@ export class CreationService {
     const resourceId =
       stage === "workspace" ? record.snapshot.workspaceId : record.snapshot.agentId;
     return resourceId !== null && (await input.exists(stage, resourceId));
+  }
+
+  /**
+   * An agent saved before its creation finished is the creation's outcome when no prompt was
+   * requested: nothing else was attempted, so the retry returns that agent instead of a failure.
+   */
+  private async adoptSavedAgent(
+    identity: string,
+    record: Record,
+    input: CreationInput,
+  ): Promise<void> {
+    const stoppedAtAgent =
+      record.inFlight === "agent" ||
+      (record.snapshot.outcomeUnknown === true && record.snapshot.failedStage === "agent");
+    if (input.kind !== "agent" || input.hasPrompt || !stoppedAtAgent) return;
+    const agent = await input.readAgent(record.snapshot.agentId!);
+    if (!agent) return;
+    record.inFlight = null;
+    await this.publish(identity, record, {
+      phase: "completed",
+      agent,
+      workspaceId: agent.workspaceId ?? record.snapshot.workspaceId,
+      error: null,
+      errorCode: undefined,
+      failedStage: undefined,
+      outcomeUnknown: undefined,
+    });
   }
 
   // COMPAT(agentRequestReceipts): added in v0.8.0, remove after 2027-03-11 once old creation receipts can expire.

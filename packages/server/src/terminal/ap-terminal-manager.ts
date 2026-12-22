@@ -15,6 +15,7 @@ import {
   createTerminalWorkerPool,
   TerminalWorkerIncompatibleError,
 } from "./terminal-worker-pool.js";
+import { TerminalRenameUnsupportedError } from "./terminal-rename-error.js";
 import { TERMINAL_WORKER_PROTOCOL_VERSION } from "./terminal-worker-protocol.js";
 import {
   createWorkerTerminalManager,
@@ -29,6 +30,7 @@ const NATIVE_LAUNCH_FLAG = `--${NATIVE_LAUNCH}`;
 const CODEX_ACTIVITY_FLAG = `--${AP_CODEX_ACTIVITY}`;
 const CODEX_PROGRAM = "/opt/agents/codex/node_modules/.bin/codex";
 const WORKER_SHELL = "/usr/local/bin/worker-terminal-shell";
+const SUPPORTED_AP_TERMINAL_PROTOCOL_VERSIONS = new Set([7, TERMINAL_WORKER_PROTOCOL_VERSION]);
 
 function workerShellArgs(
   cwd: string,
@@ -63,6 +65,14 @@ function restrictProfileLaunch(
 ): TerminalWorkerConnection {
   const send = connection.send.bind(connection);
   connection.send = (message, callback) => {
+    if (message.type === "setTitle" && connection.protocolVersion < 8) {
+      callback(
+        new TerminalRenameUnsupportedError(
+          "This terminal was started by an older Paseo worker. Open a new terminal to rename it.",
+        ),
+      );
+      return false;
+    }
     const args = message.type === "createTerminal" ? message.options.args : undefined;
     const mode = args?.[1];
     if ((mode === LAUNCH_FLAG && !launch) || (mode === CODEX_ACTIVITY_FLAG && !activityKey)) {
@@ -181,7 +191,7 @@ export function createApTerminalManager(input: {
 
   async function connect(start: boolean) {
     const connection = await open("GET", start);
-    if (connection && connection.protocolVersion !== TERMINAL_WORKER_PROTOCOL_VERSION) {
+    if (connection && !SUPPORTED_AP_TERMINAL_PROTOCOL_VERSIONS.has(connection.protocolVersion)) {
       connection.disconnect();
       throw new TerminalWorkerIncompatibleError({
         paseoVersion: "AP Worker",

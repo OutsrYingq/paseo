@@ -1,9 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pino, { type Logger } from "pino";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 import type { ForgeService } from "../services/forge-service.js";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
@@ -14,13 +22,14 @@ import {
 } from "../utils/worktree-metadata.js";
 import { archiveCommand } from "./worktree/commands.js";
 import { createWorktree, listPaseoWorktrees, type WorktreeConfig } from "../utils/worktree.js";
-import { AgentManager, type ManagedAgent } from "./agent/agent-manager.js";
-import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
-import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
+import type { ManagedAgent } from "./agent/agent-manager.js";
+import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
+import { createTestProjectConfigStore } from "../test-utils/project-config-store.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import {
   archiveByScope,
+  archivePersistedWorkspaceRecord,
   archiveWorkspaceContents,
   unarchiveWorkspaceAgents,
   type ActiveWorkspaceRef,
@@ -96,24 +105,47 @@ function createGitHubServiceStub(): ForgeService {
   };
 }
 
-function createGitRepo(): { tempDir: string; repoDir: string } {
-  const tempDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-service-"));
-  cleanupPaths.push(tempDir);
-  const repoDir = path.join(tempDir, "repo");
-  mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "pipe" });
+let templateRepoDir: string;
+
+beforeAll(() => {
+  templateRepoDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-template-"));
+  execFileSync("git", ["init", "-b", "main"], { cwd: templateRepoDir, stdio: "pipe" });
   execFileSync("git", ["config", "user.email", "test@getpaseo.local"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
   execFileSync("git", ["config", "user.name", "Paseo Test"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
+    stdio: "pipe",
+  });
+  execFileSync("git", ["config", "gc.auto", "0"], {
+    cwd: templateRepoDir,
+    stdio: "pipe",
+  });
+  execFileSync("git", ["config", "maintenance.auto", "false"], {
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
   execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
+});
+
+afterAll(() => {
+  rmSync(templateRepoDir, { recursive: true, force: true });
+});
+
+function createFixtureDirectory(): string {
+  const tempDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-service-"));
+  cleanupPaths.push(tempDir);
+  return tempDir;
+}
+
+function createGitRepo(): { tempDir: string; repoDir: string } {
+  const tempDir = createFixtureDirectory();
+  const repoDir = path.join(tempDir, "repo");
+  cpSync(templateRepoDir, repoDir, { recursive: true });
   return { tempDir, repoDir };
 }
 
@@ -159,9 +191,10 @@ function createArchiveDeps(input: ArchiveDepsInput): ArchiveTestDependencies {
     paseoWorktreesBaseRoot: input.paseoWorktreesBaseRoot,
     github: createGitHubServiceStub(),
     workspaceGitService: {
-      getSnapshot: vi.fn(async () => null),
       invalidateWorktrees: () => {},
-    } as unknown as Pick<WorkspaceGitService, "getSnapshot" | "invalidateWorktrees">,
+      scheduleRefreshForCwd: () => {},
+    } as Pick<WorkspaceGitService, "invalidateWorktrees" | "scheduleRefreshForCwd">,
+    projectConfigStore: createTestProjectConfigStore(),
     agentManager: {
       listAgents: () => [],
       getAgent: () => null,
@@ -361,7 +394,7 @@ describe("archiveByScope", () => {
         requestId: "slug-archive",
       },
     );
-    expect(result).toEqual({ ok: true, removedAgents: [] });
+    expect(result).toMatchObject({ ok: true, removedAgents: [], removedDirectory: true });
     expect(existsSync(worktreePath)).toBe(false);
   });
 
@@ -1108,7 +1141,7 @@ describe("archiveByScope", () => {
   });
 
   test("workspace scope never removes a non-Paseo-owned directory", async () => {
-    const { tempDir } = createGitRepo();
+    const tempDir = createFixtureDirectory();
     const localCheckoutDir = mkdtempSync(path.join(tempDir, "local-checkout-"));
     const workspaceId = "ws-local-checkout";
 
@@ -1164,7 +1197,7 @@ describe("archiveByScope", () => {
   });
 
   test("workspace scope with unknown workspace id is a clean no-op", async () => {
-    const { tempDir } = createGitRepo();
+    const tempDir = createFixtureDirectory();
     const paseoHome = path.join(tempDir, ".paseo");
 
     const deps = createArchiveDeps({
@@ -1190,37 +1223,124 @@ describe("archiveByScope", () => {
     expect(deps.emitWorkspaceUpdatesForWorkspaceIds).not.toHaveBeenCalled();
   });
 
-  test.each(["intact", "missing"] as const)(
-    "worktree scope removes an owned directory with zero matching records and %s Git administration",
-    async (gitAdministration) => {
-      const { tempDir, repoDir } = createGitRepo();
-      const paseoHome = path.join(tempDir, ".paseo");
-      const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records");
-      if (gitAdministration === "missing") {
-        const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
-          cwd: worktree.worktreePath,
-        })
-          .toString()
-          .trim();
-        rmSync(gitDir, { recursive: true, force: true });
-      }
-      const dependencies = createArchiveDeps({ paseoHome, activeWorkspaces: [] });
-      const invalidateWorktrees = vi.fn();
-      dependencies.workspaceGitService.invalidateWorktrees = invalidateWorktrees;
+  test("worktree scope removes a clean worktree with intact Git administration when non-forced", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records-intact");
+    const dependencies = createArchiveDeps({ paseoHome, activeWorkspaces: [] });
+    const invalidateWorktrees = vi.fn();
+    dependencies.workspaceGitService.invalidateWorktrees = invalidateWorktrees;
 
-      const result = await archiveByScope(dependencies, {
-        scope: { kind: "worktree", targetPath: worktree.worktreePath },
-        requestId: "req-zero-records",
-      });
+    const result = await archiveByScope(dependencies, {
+      scope: { kind: "worktree", targetPath: worktree.worktreePath },
+      requestId: "req-zero-records-intact",
+      force: false,
+    });
 
-      assertArchiveResult(result, {
-        archivedWorkspaceIds: [],
-        removedDirectory: true,
-      });
-      expect(existsSync(worktree.worktreePath)).toBe(false);
-      expect(invalidateWorktrees).toHaveBeenCalledTimes(1);
-    },
-  );
+    expect(result).toMatchObject({
+      status: "archived",
+      archivedWorkspaceIds: [],
+      removedDirectory: true,
+    });
+    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(invalidateWorktrees).toHaveBeenCalledTimes(1);
+  });
+
+  test("worktree scope blocks with check_failed when Git administration is missing and non-forced", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records-missing");
+    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: worktree.worktreePath,
+    })
+      .toString()
+      .trim();
+    rmSync(gitDir, { recursive: true, force: true });
+    const dependencies = createArchiveDeps({ paseoHome, activeWorkspaces: [] });
+    const invalidateWorktrees = vi.fn();
+    dependencies.workspaceGitService.invalidateWorktrees = invalidateWorktrees;
+
+    const result = await archiveByScope(dependencies, {
+      scope: { kind: "worktree", targetPath: worktree.worktreePath },
+      requestId: "req-zero-records-missing",
+      force: false,
+    });
+
+    expect(result).toEqual({
+      status: "blocked",
+      warnings: [
+        {
+          code: "check_failed",
+          message: "Git could not check the worktree for uncommitted changes.",
+        },
+      ],
+    });
+    expect(existsSync(worktree.worktreePath)).toBe(true);
+    expect(invalidateWorktrees).not.toHaveBeenCalled();
+  });
+
+  test("worktree scope retains directory with directoryLeftBehind under legacy compat when Git administration is missing", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records-legacy");
+    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: worktree.worktreePath,
+    })
+      .toString()
+      .trim();
+    rmSync(gitDir, { recursive: true, force: true });
+    const dependencies = createArchiveDeps({ paseoHome, activeWorkspaces: [] });
+    const invalidateWorktrees = vi.fn();
+    dependencies.workspaceGitService.invalidateWorktrees = invalidateWorktrees;
+
+    const result = await archiveByScope(dependencies, {
+      scope: { kind: "worktree", targetPath: worktree.worktreePath },
+      requestId: "req-zero-records-legacy",
+      force: false,
+      skipBuiltInChecks: true,
+    });
+
+    expect(result).toMatchObject({
+      status: "archived",
+      archivedWorkspaceIds: [],
+      removedDirectory: false,
+      directoryLeftBehind: {
+        path: worktree.worktreePath,
+        reason: "Git could not check the worktree for uncommitted changes.",
+      },
+    });
+    expect(existsSync(worktree.worktreePath)).toBe(true);
+    expect(invalidateWorktrees).not.toHaveBeenCalled();
+  });
+
+  test("worktree scope removes a worktree with missing Git administration when forced", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records-forced");
+    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: worktree.worktreePath,
+    })
+      .toString()
+      .trim();
+    rmSync(gitDir, { recursive: true, force: true });
+    const dependencies = createArchiveDeps({ paseoHome, activeWorkspaces: [] });
+    const invalidateWorktrees = vi.fn();
+    dependencies.workspaceGitService.invalidateWorktrees = invalidateWorktrees;
+
+    const result = await archiveByScope(dependencies, {
+      scope: { kind: "worktree", targetPath: worktree.worktreePath },
+      requestId: "req-zero-records-forced",
+      force: true,
+    });
+
+    expect(result).toMatchObject({
+      status: "archived",
+      archivedWorkspaceIds: [],
+      removedDirectory: true,
+    });
+    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(invalidateWorktrees).toHaveBeenCalledTimes(1);
+  });
 
   test("marks archiving, emits an upsert carrying the archiving state, then clears it and emits a remove", async () => {
     const { tempDir, repoDir } = createGitRepo();
@@ -1640,64 +1760,6 @@ test("uses the operation timestamp for live agents, snapshots, and the workspace
   expect(new Set(stamps).size).toBe(1);
 });
 
-test("strict Worker teardown reports a failed close and restores only agents with its stamp", async () => {
-  const root = mkdtempSync(path.join(tmpdir(), "worker-workspace-archive-"));
-  cleanupPaths.push(root);
-  const logger = pino({ level: "silent" });
-  const agentStorage = new AgentStorage(path.join(root, "agents"), logger);
-  const agentManager = new AgentManager({
-    clients: createTestAgentClients(),
-    registry: agentStorage,
-    resolveWorkerWorkspaceCwd: async () => "/workspace/shared",
-    logger,
-  });
-  const config = { provider: "codex", cwd: "/workspace/shared" } as const;
-  const workspaceId = "target";
-  const stamp = "2026-11-09T10:00:00.000Z";
-  const earlier = "2026-11-09T09:59:59.000Z";
-  const good = await agentManager.createAgent(config, undefined, { workspaceId });
-  const bad = await agentManager.createAgent(config, undefined, { workspaceId });
-  const closed = await agentManager.createAgent(config, undefined, { workspaceId });
-  const sibling = await agentManager.createAgent(config, undefined, { workspaceId: "sibling" });
-  await agentManager.archiveAgent(closed.id, earlier);
-
-  try {
-    vi.spyOn(bad.session!, "close").mockRejectedValueOnce(new Error("native close failed"));
-    await expect(
-      archiveWorkspaceContents(
-        { agentStorage, agentManager, killTerminalsForWorkspace: async () => {} },
-        workspaceId,
-        stamp,
-        { strict: true },
-      ),
-    ).rejects.toThrow("Workspace teardown failed");
-    expect((await agentStorage.get(good.id))?.archivedAt).toBe(stamp);
-    expect((await agentStorage.get(bad.id))?.archivedAt ?? null).toBeNull();
-    expect(agentManager.getAgent(bad.id)?.session).toBe(bad.session);
-    expect(agentManager.getAgent(sibling.id)?.session).toBe(sibling.session);
-    expect((await agentStorage.get(sibling.id))?.archivedAt ?? null).toBeNull();
-
-    expect(await agentManager.unarchiveSnapshot(good.id, { expectedArchivedAt: earlier })).toBe(
-      false,
-    );
-    await unarchiveWorkspaceAgents({
-      workspaceId,
-      archivedAt: stamp,
-      allowLegacyFallback: false,
-      strict: true,
-      agentStorage,
-      unarchiveAgent: (id, archivedAt) =>
-        agentManager.unarchiveSnapshot(id, { expectedArchivedAt: archivedAt }),
-    });
-    expect((await agentStorage.get(good.id))?.archivedAt).toBeNull();
-    expect((await agentStorage.get(closed.id))?.archivedAt).toBe(earlier);
-  } finally {
-    await Promise.all(agentManager.listAgents().map((agent) => agentManager.closeAgent(agent.id)));
-    await agentManager.flush();
-    await agentStorage.flush();
-  }
-});
-
 test.each([
   {
     stamp: "2026-11-09T10:00:00.000Z",
@@ -1810,3 +1872,183 @@ test.each(["outer", "inner"])(
     expect(readFileSync(dirtyFile, "utf8")).toBe("keep-inner");
   },
 );
+
+test("removes only the empty managed directory, never the enclosing Paseo worktree around it", async () => {
+  const { repoDir } = createGitRepo();
+  const outerHome = path.dirname(repoDir);
+  const enclosing = await createWorktree({
+    cwd: repoDir,
+    worktreeSlug: "enclosing",
+    source: { kind: "branch-off", baseBranch: "main", branchName: "enclosing" },
+    paseoHome: outerHome,
+  });
+  const nestedHome = path.join(enclosing.worktreePath, ".dev", "paseo-home");
+  const managedDir = path.join(nestedHome, "workspaces", "wks_1111111111111111");
+  mkdirSync(managedDir, { recursive: true });
+  writeFileSync(path.join(enclosing.worktreePath, "keep.txt"), "enclosing-worktree");
+
+  const activeWorkspaces: ActiveWorkspaceRef[] = [
+    {
+      workspaceId: "wks_1111111111111111",
+      cwd: managedDir,
+      // Simulate corrupted stale worktree placement persisted by an unguarded reconciliation pass.
+      kind: "worktree",
+      worktreeRoot: enclosing.worktreePath,
+      isPaseoOwnedWorktree: true,
+      isPaseoOwnedDirectory: true,
+      mainRepoRoot: repoDir,
+    },
+  ];
+  const deps = createArchiveDeps({
+    paseoHome: nestedHome,
+    activeWorkspaces,
+  });
+
+  const result = await archiveByScope(deps, {
+    scope: { kind: "workspace", workspaceId: "wks_1111111111111111" },
+    requestId: "archive-managed-inside-worktree",
+  });
+
+  expect(result.archivedWorkspaceIds).toEqual(["wks_1111111111111111"]);
+  expect(result.removedDirectory).toBe(true);
+  expect(existsSync(enclosing.worktreePath)).toBe(true);
+  expect(existsSync(managedDir)).toBe(false);
+  expect(existsSync(path.join(nestedHome, "workspaces"))).toBe(true);
+  expect(readFileSync(path.join(enclosing.worktreePath, "keep.txt"), "utf8")).toBe(
+    "enclosing-worktree",
+  );
+  expect(await listPaseoWorktrees({ cwd: repoDir, paseoHome: outerHome })).toHaveLength(1);
+});
+
+test("strict Worker teardown reports a failed close and restores only agents with its stamp", async () => {
+  const workspaceId = "target";
+  const stamp = "2026-11-09T10:00:00.000Z";
+  const earlier = "2026-11-09T09:59:59.000Z";
+  const records = new Map<string, StoredAgentRecord>([
+    [
+      "good",
+      {
+        id: "good",
+        workspaceId,
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+    [
+      "bad",
+      {
+        id: "bad",
+        workspaceId,
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+    [
+      "closed",
+      {
+        id: "closed",
+        workspaceId,
+        archivedAt: earlier,
+      } as StoredAgentRecord,
+    ],
+    [
+      "sibling",
+      {
+        id: "sibling",
+        workspaceId: "sibling",
+        archivedAt: null,
+      } as StoredAgentRecord,
+    ],
+  ]);
+  const liveAgents = [
+    { id: "good", workspaceId } as ManagedAgent,
+    { id: "bad", workspaceId } as ManagedAgent,
+    { id: "sibling", workspaceId: "sibling" } as ManagedAgent,
+  ];
+  const agentStorage = {
+    listByWorkspace: async (id: string) =>
+      [...records.values()].filter((record) => record.workspaceId === id),
+  };
+  const agentManager = {
+    listAgents: () => liveAgents,
+    getAgent: (id: string) => liveAgents.find((agent) => agent.id === id),
+    archiveAgent: async (id: string, archivedAt?: string) => {
+      if (id === "bad") throw new Error("native close failed");
+      const record = records.get(id)!;
+      records.set(id, { ...record, archivedAt: archivedAt ?? null });
+    },
+    archiveSnapshot: async (id: string, archivedAt?: string) => {
+      const record = records.get(id)!;
+      records.set(id, { ...record, archivedAt: archivedAt ?? null });
+    },
+  };
+
+  await expect(
+    archiveWorkspaceContents(
+      { agentStorage, agentManager, killTerminalsForWorkspace: async () => {} },
+      workspaceId,
+      stamp,
+      { strict: true },
+    ),
+  ).rejects.toThrow("Workspace teardown failed");
+  expect(records.get("good")?.archivedAt).toBe(stamp);
+  expect(records.get("bad")?.archivedAt).toBeNull();
+  expect(records.get("sibling")?.archivedAt).toBeNull();
+
+  const restored: Array<{ id: string; archivedAt: string }> = [];
+  await unarchiveWorkspaceAgents({
+    workspaceId,
+    archivedAt: stamp,
+    allowLegacyFallback: false,
+    strict: true,
+    agentStorage,
+    unarchiveAgent: async (id, archivedAt) => {
+      restored.push({ id, archivedAt });
+    },
+  });
+  expect(restored).toEqual([{ id: "good", archivedAt: stamp }]);
+
+  await expect(
+    unarchiveWorkspaceAgents({
+      workspaceId,
+      archivedAt: stamp,
+      allowLegacyFallback: false,
+      strict: true,
+      agentStorage,
+      unarchiveAgent: async () => {
+        throw new Error("restore failed");
+      },
+    }),
+  ).rejects.toThrow("Workspace restore failed");
+});
+
+test("archivePersistedWorkspaceRecord skips local worktree HEAD reads when skipLocalHeadRead is set", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "worker-archive-skip-head-"));
+  cleanupPaths.push(root);
+  const workspaceRegistry = new FileBackedWorkspaceRegistry(
+    path.join(root, "workspaces.json"),
+    createLogger(),
+  );
+  const worktreeRecord = createPersistedWorkspaceRecord({
+    workspaceId: "wks_worker_wt",
+    projectId: "prj_worker",
+    cwd: "/workspace/.paseo-worktrees/wks_worker_wt/topic",
+    worktreeRoot: "/workspace/.paseo-worktrees/wks_worker_wt/topic",
+    mainRepoRoot: "/workspace/repo",
+    kind: "worktree",
+    displayName: "topic",
+    isPaseoOwnedWorktree: true,
+    createdAt: "2026-11-09T09:00:00.000Z",
+    updatedAt: "2026-11-09T09:00:00.000Z",
+  });
+  await workspaceRegistry.upsert(worktreeRecord);
+
+  const archived = await archivePersistedWorkspaceRecord({
+    workspaceId: "wks_worker_wt",
+    workspaceRegistry,
+    archivedAt: "2026-11-09T10:00:00.000Z",
+    skipLocalHeadRead: true,
+  });
+  expect(archived?.workspaceId).toBe("wks_worker_wt");
+  const persisted = await workspaceRegistry.get("wks_worker_wt");
+  expect(persisted?.archivedAt).toBe("2026-11-09T10:00:00.000Z");
+  expect(persisted?.head).toBeUndefined();
+});

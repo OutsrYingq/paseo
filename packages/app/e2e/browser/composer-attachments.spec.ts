@@ -21,6 +21,8 @@ import {
   expectAttachButtonDisabled,
   fillComposerDraft,
   dropFileOnComposer,
+  pasteFilesIntoComposer,
+  pasteClipboardIntoComposer,
   sendDraftToQueue,
   expectQueuedMessageButton,
   startRunningMockAgent,
@@ -56,6 +58,42 @@ const TEST_JSON = {
 };
 
 test.describe("Composer attachments", () => {
+  test("pasting copied document text keeps the text and attaches its image", async ({
+    page,
+    withWorkspace,
+  }) => {
+    const workspace = await withWorkspace({ prefix: "paste-document-" });
+    await workspace.navigateTo();
+    await clickNewChat(page);
+    await expectComposerVisible(page);
+    const text = "Copied paragraph with 한글.\nSecond line.";
+
+    await pasteClipboardIntoComposer({
+      page,
+      text,
+      html: "<p>Copied paragraph with 한글.</p><p>Second line.</p>",
+      png: MINIMAL_PNG,
+    });
+
+    await expectComposerDraft(page, text);
+    await expectAttachmentPill(page, "composer-image-attachment-pill");
+  });
+
+  test("pasting an image without text attaches it and leaves the draft empty", async ({
+    page,
+    withWorkspace,
+  }) => {
+    const workspace = await withWorkspace({ prefix: "paste-image-" });
+    await workspace.navigateTo();
+    await clickNewChat(page);
+    await expectComposerVisible(page);
+
+    await pasteClipboardIntoComposer({ page, png: MINIMAL_PNG });
+
+    await expectAttachmentPill(page, "composer-image-attachment-pill");
+    await expectComposerDraft(page, "");
+  });
+
   test("selected file shows a loading attachment until upload is acknowledged", async ({
     page,
     withWorkspace,
@@ -152,7 +190,7 @@ test.describe("Composer attachments", () => {
     // needed before this can be exercised end-to-end.
   });
 
-  test("attaches, previews, and removes an image before dropping a file", async ({
+  test("attaches files from the menu, clipboard, and drag and drop", async ({
     page,
     withWorkspace,
   }) => {
@@ -185,12 +223,34 @@ test.describe("Composer attachments", () => {
       await expectComposerFocused(page);
     });
 
+    await test.step("paste a Markdown file into the composer", async () => {
+      const file = {
+        name: "notes.md",
+        mimeType: "text/markdown",
+        buffer: Buffer.from("# Clipboard notes"),
+      };
+      const handled = await pasteFilesIntoComposer(page, [file]);
+      await expect(page.getByText(file.name, { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: file.name, exact: true })).toBeVisible();
+      expect(handled).toBe(true);
+      await expectComposerDraft(page, "");
+    });
+
     await test.step("dropping an image focuses the composer", async () => {
       await blurComposerInput(page);
       await expectComposerNotFocused(page);
       await dropFileOnComposer(page, TEST_IMAGE);
       await expectAttachmentPill(page, "composer-image-attachment-pill");
       await expectComposerFocused(page);
+    });
+
+    await test.step("paste a file and an image together", async () => {
+      await removeAttachmentPill(page, "composer-image-attachment-pill", "Remove image attachment");
+      await expect(page.getByTestId("composer-image-attachment-pill")).toHaveCount(0);
+      const file = { ...TEST_JSON, name: "clipboard.json" };
+      await pasteFilesIntoComposer(page, [file, TEST_IMAGE]);
+      await expect(page.getByRole("button", { name: file.name, exact: true })).toBeVisible();
+      await expectAttachmentPill(page, "composer-image-attachment-pill");
     });
   });
 

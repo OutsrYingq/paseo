@@ -125,7 +125,7 @@ runs:
         });
         const timer = setTimeout(() => process.exit(1), 15_000);
         const client = new DaemonClient({
-          url: "wss://127.0.0.1:6767/ws", appVersion: "0.18.2", password, clientId: "central-smoke",
+          url: "wss://127.0.0.1:6767/ws", appVersion: "0.22.2", password, clientId: "central-smoke",
           reconnect: { enabled: false },
           webSocketFactory: (url, options) =>
             new WebSocket(url, options?.protocols, {

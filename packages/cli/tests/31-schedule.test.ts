@@ -53,6 +53,10 @@ try {
     assert.strictEqual(inspectedJson.status, "active");
     assert.strictEqual(inspectedJson.prompt, "Review new PRs");
 
+    const quiet = await ctx.paseo(["schedule", "inspect", createdJson.id, "--quiet"]);
+    assert.strictEqual(quiet.exitCode, 0, quiet.stderr);
+    assert.strictEqual(quiet.stdout, `${createdJson.id}\n`);
+
     const paused = await ctx.paseo(["schedule", "pause", createdJson.id, "--json"]);
     assert.strictEqual(paused.exitCode, 0, paused.stderr);
     assert.strictEqual(JSON.parse(paused.stdout).status, "paused");
@@ -96,6 +100,20 @@ try {
     assert.strictEqual(inspectedJson.target.config.provider, "codex");
     assert.strictEqual(inspectedJson.target.config.model, "gpt-5.4");
     assert.strictEqual(inspectedJson.target.config.thinkingOptionId, "high");
+
+    const updated = await ctx.paseo([
+      "schedule",
+      "update",
+      createdJson.id,
+      "--model",
+      "gpt-5.4-mini",
+      "--json",
+    ]);
+    assert.strictEqual(updated.exitCode, 0, updated.stderr);
+    assert.deepStrictEqual(JSON.parse(updated.stdout).target.config, {
+      ...inspectedJson.target.config,
+      model: "gpt-5.4-mini",
+    });
 
     const deleted = await ctx.paseo(["schedule", "delete", createdJson.id, "--json"]);
     assert.strictEqual(deleted.exitCode, 0, deleted.stderr);
@@ -259,8 +277,15 @@ try {
     assert.match(kept.stdout, /ArchiveOnFinish\s+false/);
     assert.strictEqual((await inspect(defaultId)).target.config.archiveOnFinish, false);
 
-    const archived = await ctx.paseo(["schedule", "update", defaultId, "--archive-on-finish"]);
+    const archived = await ctx.paseo([
+      "schedule",
+      "update",
+      defaultId,
+      "--archive-on-finish",
+      "-q",
+    ]);
     assert.strictEqual(archived.exitCode, 0, archived.stderr);
+    assert.strictEqual(archived.stdout, `${defaultId}\n`);
     assert.strictEqual((await inspect(defaultId)).target.config.archiveOnFinish, true);
 
     const keptId = await createWith("--no-archive-on-finish");

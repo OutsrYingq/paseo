@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { FirstAgentContext } from "@getpaseo/protocol/messages";
 import type { AgentManager } from "./agent/agent-manager.js";
 import {
   StructuredAgentFallbackError,
@@ -10,7 +9,11 @@ import {
   resolveStructuredGenerationProviders,
   type StructuredGenerationDaemonConfig,
 } from "./agent/structured-generation-providers.js";
-import { buildAgentBranchNameSeed } from "./agent/prompt-attachments.js";
+import {
+  buildAgentBranchNameSeed,
+  type WorkspaceNamingContext,
+} from "./agent/prompt-attachments.js";
+import type { ProjectConfigStore } from "../utils/paseo-config-file.js";
 import {
   buildMetadataPrompt,
   type BuildMetadataPromptOptions,
@@ -29,6 +32,7 @@ export interface GenerateBranchNameFromFirstAgentContextOptions {
   cwd: string;
   workspaceId?: string;
   workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
+  projectConfigStore?: Pick<ProjectConfigStore, "read">;
   readMetadataOverrides?: BuildMetadataPromptOptions["readMetadataOverrides"];
   providerSnapshotManager?: Pick<ProviderSnapshotManager, "listProviders">;
   daemonConfig?: StructuredGenerationDaemonConfig | null;
@@ -37,7 +41,7 @@ export interface GenerateBranchNameFromFirstAgentContextOptions {
     model?: string | null;
     thinkingOptionId?: string | null;
   };
-  firstAgentContext: FirstAgentContext | undefined;
+  firstAgentContext: WorkspaceNamingContext | undefined;
   logger: BranchNameGeneratorLogger;
   deps?: {
     generateStructuredAgentResponseWithFallback?: typeof generateStructuredAgentResponseWithFallback;
@@ -54,6 +58,7 @@ async function buildPrompt(
   options: {
     cwd: string;
     workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
+    projectConfigStore?: Pick<ProjectConfigStore, "read">;
     readMetadataOverrides?: BuildMetadataPromptOptions["readMetadataOverrides"];
     hostInstructions?: string;
   },
@@ -61,6 +66,7 @@ async function buildPrompt(
   return buildMetadataPrompt({
     cwd: options.cwd,
     workspaceGitService: options.workspaceGitService,
+    projectConfigStore: options.projectConfigStore,
     readMetadataOverrides: options.readMetadataOverrides,
     hostInstructions: options.hostInstructions,
     contract: [
@@ -126,6 +132,7 @@ export async function generateBranchNameFromFirstAgentContext(
       prompt: await buildPrompt(seed, {
         cwd: options.cwd,
         workspaceGitService: options.workspaceGitService,
+        projectConfigStore: options.projectConfigStore,
         readMetadataOverrides: options.readMetadataOverrides,
         hostInstructions: options.daemonConfig?.metadataGeneration?.instructions,
       }),

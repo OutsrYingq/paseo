@@ -107,9 +107,7 @@ export class ApConversationProvider implements AgentClient {
       derivedFromProviderId: null,
       defaultModeId: null,
       modes: [],
-      supportsExactMcpPreapproval: false,
       supportsLaunchWrap: false,
-      applyToolPolicy: (config) => config,
       createClient: () => this,
       resolveCreateConfig: ({ providerOptions }) => ({ modeId: undefined, providerOptions }),
       isCreateConfigUnattended: () => false,
@@ -496,7 +494,10 @@ export class ApConversationSession implements AgentSession {
     return metrics;
   }
 
-  subscribe(callback: (event: AgentStreamEvent) => void) {
+  subscribe(
+    callback: (event: AgentStreamEvent) => void,
+    _options?: { timelineOwner: true },
+  ) {
     this.listeners.add(callback);
     this.emitRunState();
     if (this.usage) callback({ type: "usage_updated", provider, usage: this.usage });
