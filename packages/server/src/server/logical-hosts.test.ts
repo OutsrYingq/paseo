@@ -2342,3 +2342,120 @@ test("Worker queue isolates batches by WorkerAuthority and re-attaches Desktop b
     await removeTempDir(root);
   }
 });
+
+test("LogicalHost.close settles in-flight Worker run instead of deadlocking when abandoned session.close rejects", async () => {
+  const root = await createTempDir("paseo-rollover-shutdown-", { cleanup: "manual" });
+  const workspaceId = "wks_0000000000000008";
+  const now = new Date().toISOString();
+  const host = createWorkerHost(root, a, "pod-1", ["codex"]);
+  try {
+    await host.start();
+    const runtime = host.getWorkerRuntime()!;
+    await host.workspaces.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId,
+        serverId: host.identity.serverId,
+        projectId: "proj-1",
+        displayName: "Workspace",
+        cwd: "/workspace/app",
+        kind: "directory",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+
+    const authority = new WorkerAuthority(host, [
+      "daemon.read",
+      "workspace.read",
+      "workspace.write",
+    ]);
+    const subscribers = new Set<(event: unknown) => void>();
+    let resolveTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((resolve) => {
+      resolveTurnStarted = resolve;
+    });
+    const fakeSession = {
+      provider: "codex" as const,
+      id: "thr-rollover",
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: false,
+        supportsMcpServers: false,
+        supportsReasoningStream: false,
+        supportsToolInvocations: true,
+        supportsInteractivePermissions: false,
+        supportsMidTurnSteer: false,
+      },
+      subscribe: (cb: (event: unknown) => void) => {
+        subscribers.add(cb);
+        return () => subscribers.delete(cb);
+      },
+      startTurn: async () => {
+        for (const cb of subscribers) {
+          cb({ type: "turn_started", provider: "codex", turnId: "turn-hold" });
+        }
+        resolveTurnStarted();
+        return { turnId: "turn-hold" };
+      },
+      interrupt: async () => {},
+      close: async () => {
+        throw new Error("Worker Pod was replaced before FINISHED; process outcome may be unknown");
+      },
+      respondToPermission: async () => {},
+      describePersistence: () => ({ provider: "codex" as const, sessionId: "thr-rollover" }),
+    };
+
+    const codexClient = (
+      runtime.agentManager as unknown as {
+        clients: Map<string, { createSession: Function }>;
+      }
+    ).clients.get("codex")!;
+    vi.spyOn(codexClient, "createSession").mockResolvedValue(fakeSession as never);
+
+    const created = await workerAdmission.run(authority, () =>
+      runtime.agentManager.createAgent(
+        {
+          provider: "codex",
+          cwd: "/workspace/app",
+        },
+        undefined,
+        { workspaceId },
+      ),
+    );
+
+    const stream = runtime.agentManager.streamAgent(created.id, "hold");
+    const drained = workerAdmission.run(authority, async () => {
+      const events: unknown[] = [];
+      for await (const event of stream) events.push(event);
+      return events;
+    });
+    await turnStarted;
+    await vi.waitFor(
+      () => expect(runtime.agentManager.getAgent(created.id)?.lifecycle).toBe("running"),
+      { timeout: 5_000 },
+    );
+
+    // Simulate Pod rollover retirement: host.close() MUST complete promptly rather than
+    // deadlocking on host.operations waiting for pendingRun.settledPromise.
+    const closeResult = await Promise.race([
+      host.close().then(() => "closed" as const),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 2_000)),
+    ]);
+    expect(closeResult).toBe("closed");
+    const events = await drained;
+    expect(events.some((e) => (e as { type?: string }).type === "turn_canceled")).toBe(true);
+    // A failed shutdown close must not publish a resumable "closed" lifecycle state.
+    expect(runtime.agentManager.getAgent(created.id)?.lifecycle).not.toBe("closed");
+
+    // Replacement Pod generation on the same home must open cleanly without SQLite lock errors.
+    const replacementHost = createWorkerHost(root, a, "pod-2", ["codex"]);
+    try {
+      await replacementHost.start();
+    } finally {
+      await replacementHost.close();
+    }
+  } finally {
+    await removeTempDir(root);
+  }
+});

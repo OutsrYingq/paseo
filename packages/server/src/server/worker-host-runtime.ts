@@ -478,11 +478,12 @@ export function createWorkerHostRuntime(
         }
       }
       await Promise.all(
-        agentManager.listAgents().map(async (agent) => {
+        agentManager.listAgents({ includeInternal: true }).map(async (agent) => {
           try {
             await agentManager.closeAgent(agent.id);
           } catch (err) {
             logger.warn({ err, agentId: agent.id }, "Failed to close Worker agent");
+            agentManager.abortShutdownRun(agent.id);
           }
         }),
       );

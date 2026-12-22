@@ -4305,9 +4305,7 @@ export class AgentManager {
    * A mismatch in the prompt sequence is reported as `diverged` and changes nothing.
    */
   reconcileProviderHistory(agentId: string): Promise<ProviderHistoryReconcile> {
-    return this.runLifecycleMutation(agentId, () =>
-      this.reconcileProviderHistoryUnlocked(agentId),
-    );
+    return this.runLifecycleMutation(agentId, () => this.reconcileProviderHistoryUnlocked(agentId));
   }
 
   private async reconcileProviderHistoryUnlocked(
@@ -4551,6 +4549,36 @@ export class AgentManager {
     };
     void close.then(clearClose, clearClose);
     return close;
+  }
+
+  /**
+   * Release any dangling foreground run tracking after a failed `closeAgent` during shutdown
+   * (for example, when a replaced Worker Pod's bridge process was abandoned and cannot confirm
+   * exit). Intentionally does not persist or publish a resumable `"closed"` snapshot.
+   */
+  abortShutdownRun(agentId: string): void {
+    if (this.acceptingAgentRegistrations) {
+      throw new Error("abortShutdownRun is only valid during shutdown");
+    }
+    const agent = this.agents.get(agentId);
+    if (!agent) {
+      this.runs.clearAgentRun(agentId);
+      return;
+    }
+    this.agentStreamCoalescer.flushAndDiscard(agentId);
+    if (agent.unsubscribeSession) {
+      agent.unsubscribeSession();
+      agent.unsubscribeSession = null;
+    }
+    this.runs.cancelWaiters(agent, (turnId) => ({
+      type: "turn_canceled",
+      provider: agent.provider,
+      reason: "agent shutdown",
+      turnId,
+    }));
+    this.runs.clearAgentRun(agentId);
+    this.detachPluginTools(agentId);
+    this.mcpTokenRegistry.revoke(agentId);
   }
 
   private async closeAgentRuntime(
