@@ -114,6 +114,40 @@ describe.each(
     ]);
   });
 
+  it("replaces stored provider history atomically with a fresh epoch", async () => {
+    const timeline = createTimeline();
+    const scope = root("replace-history");
+    const initial = await timeline.create(scope, { epoch: "initial-epoch" });
+    await timeline.append(scope, [
+      { item: { type: "user_message", text: "old prompt" }, provider: "ap-custom", turnId: "r1" },
+      {
+        item: { type: "assistant_message", text: "old answer" },
+        provider: "ap-custom",
+        turnId: "r1",
+      },
+    ]);
+
+    const replaced = await timeline.replaceProviderHistory(scope, [
+      { item: { type: "user_message", text: "new prompt" }, provider: "ap-custom", turnId: "r2" },
+      {
+        item: { type: "assistant_message", text: "new answer" },
+        provider: "ap-custom",
+        turnId: "r2",
+      },
+    ]);
+
+    expect(replaced.epoch).not.toBe(initial.epoch);
+    expect(replaced.size).toBe(2);
+    const head = await timeline.describe(scope);
+    expect(head?.epoch).toBe(replaced.epoch);
+    expect(head?.size).toBe(2);
+    const rows = await timeline.readRows(scope);
+    expect(rows.map((row) => row.item)).toEqual([
+      { type: "user_message", text: "new prompt" },
+      { type: "assistant_message", text: "new answer" },
+    ]);
+  });
+
   it("publishes each commit before the next operation starts", async () => {
     const timeline = createTimeline();
     await timeline.create(root("a"), { epoch: "e" });

@@ -9,6 +9,7 @@ import {
   AgentFeatureSchema,
   AgentMetricSchema,
   AgentOptionControlSchema,
+  AgentSnapshotPayloadSchema,
   AgentStatusSchema,
 } from "../messages.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
@@ -87,6 +88,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   features: z.array(AgentFeatureSchema).optional(),
   persistence: PERSISTENCE_HANDLE_SCHEMA,
   previousSessions: z.array(PERSISTENCE_HANDLE_OBJECT_SCHEMA).optional(),
+  lastUsage: AgentSnapshotPayloadSchema.shape.lastUsage,
   sessionMetrics: z.array(AgentMetricSchema).optional(),
   lastError: z.string().nullable().optional(),
   lastSettledTurnId: z.string().nullable().optional(),
@@ -423,6 +425,11 @@ export class AgentStorage {
     return this.cache.get(agentId) ?? null;
   }
 
+  /** Read the current in-process record after the caller has loaded the registry. */
+  getCached(agentId: string): StoredAgentRecord | null {
+    return this.cache.get(agentId) ?? null;
+  }
+
   async listByProviderSession(
     provider: string | readonly string[],
     providerHandleId: string,
@@ -456,6 +463,20 @@ export class AgentStorage {
   async upsert(record: StoredAgentRecord): Promise<void> {
     await this.load();
     await this.queueRecordWrite(record);
+  }
+
+  async update(
+    id: string,
+    apply: (record: StoredAgentRecord) => StoredAgentRecord,
+  ): Promise<StoredAgentRecord | null> {
+    await this.load();
+    let updated: StoredAgentRecord | null = null;
+    await this.queueRecordMutation(id, (current) => {
+      if (!current || current.internal) return null;
+      updated = apply(current);
+      return updated;
+    });
+    return updated;
   }
 
   private queueRecordWrite(record: StoredAgentRecord): Promise<void> {

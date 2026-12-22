@@ -11,9 +11,16 @@ import { writeUploadedImage } from "../../file-upload/index.js";
 import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
+  createSqliteAgentMessageQueueStore,
+  agentMessageQueueSchema,
   parseAgentMessages,
   type AgentMessageQueueStore,
 } from "./index.js";
+import { workerMessageHeld, type QueuedMessageRecoveryRecord } from "./delivery.js";
+import type { WorkerQueueBinding } from "./store.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
+import { openDaemonDatabase } from "../../database/index.js";
+import { workerDocumentBlock } from "../worker-text-input.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 
 function createClock() {
@@ -4349,4 +4356,497 @@ test("clearRecipient still announces in-memory removals without stale replay whe
   expect(delivery.hasPending("agent-a")).toBe(false);
   expect(dispatched).toEqual([]);
   await delivery.close();
+});
+
+test("fail_unknown reconcile never hands back unconfirmed dispatching messages when readHistory fails or omits them", async () => {
+  for (const scenario of ["history_throws", "history_omits"] as const) {
+    const baseStore = createMemoryAgentMessageQueueStore();
+    const reverted: Array<{ recipientId: string; ids: readonly string[] }> = [];
+    const store: AgentMessageQueueStore = {
+      ...baseStore,
+      async revertDispatching(recipientId, ids) {
+        reverted.push({ recipientId, ids: [...ids] });
+        return baseStore.revertDispatching(recipientId, ids);
+      },
+    };
+    const binding: WorkerQueueBinding = {
+      podUid: "pod-1",
+      workspaceId: "wks-1",
+      cwd: "/workspace/repo",
+      workspaceCreatedAt: "2026-12-01T00:00:00.000Z",
+      agentCreatedAt: "2026-12-01T00:01:00.000Z",
+    };
+    await store.enqueue({
+      id: "m-attempted",
+      recipientId: "agent-1",
+      enqueuedAt: "2026-12-01T00:02:00.000Z",
+      text: "do side effect",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: "fp-attempted",
+      workerBinding: binding,
+    });
+    await store.markDispatching("agent-1", ["m-attempted"], "2026-12-01T00:02:01.000Z");
+
+    const dispatched: string[][] = [];
+    const indeterminateEvents: Array<{
+      recipientId: string;
+      records: readonly QueuedMessageRecoveryRecord[];
+      removedYet: boolean;
+    }> = [];
+    const errors: unknown[] = [];
+
+    const delivery = createAgentMessageDelivery({
+      store,
+      reconcileUnknownPolicy: "fail_unknown",
+      readHistory: async () => {
+        if (scenario === "history_throws") throw new Error("worker unreachable");
+        return [];
+      },
+      onIndeterminateRecovery: async (recipientId, records) => {
+        const persistedNow = await baseStore.listByRecipient(recipientId);
+        indeterminateEvents.push({
+          recipientId,
+          records,
+          removedYet: persistedNow.length === 0,
+        });
+      },
+      dispatch: async (request) => {
+        dispatched.push([...request.messageIds]);
+        return "turn_started";
+      },
+      onError: (error) => {
+        errors.push(error);
+      },
+    });
+
+    await delivery.start();
+    await delivery.close();
+
+    expect(reverted).toEqual([]);
+    expect(dispatched).toEqual([]);
+    expect(indeterminateEvents).toHaveLength(1);
+    expect(indeterminateEvents[0]).toMatchObject({
+      recipientId: "agent-1",
+      removedYet: false,
+      records: [
+        expect.objectContaining({
+          id: "m-attempted",
+          fingerprint: "fp-attempted",
+          workerBinding: binding,
+          dispatchAttemptedAt: "2026-12-01T00:02:01.000Z",
+        }),
+      ],
+    });
+    expect(await baseStore.listAll()).toEqual([]);
+    expect(errors.some((err) => err instanceof Error && err.message === "agent_request_outcome_unknown")).toBe(
+      true,
+    );
+  }
+});
+
+test("reconcile consults checkPersistedReceipt before readHistory and settles completed messages without replay", async () => {
+  const store = createMemoryAgentMessageQueueStore();
+  await store.enqueue({
+    id: "m-done",
+    recipientId: "agent-1",
+    enqueuedAt: "2026-12-01T00:02:00.000Z",
+    text: "already delivered",
+    attachments: [],
+    source: null,
+    unarchive: true,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-done",
+  });
+  await store.markDispatching("agent-1", ["m-done"], "2026-12-01T00:02:01.000Z");
+
+  let readHistoryCalls = 0;
+  const delivered: string[] = [];
+  const dispatched: string[][] = [];
+  const indeterminate: string[] = [];
+
+  const delivery = createAgentMessageDelivery({
+    store,
+    reconcileUnknownPolicy: "fail_unknown",
+    checkPersistedReceipt: async (_recipientId, message) =>
+      message.id === "m-done" ? "completed" : "unknown",
+    readHistory: async () => {
+      readHistoryCalls++;
+      return [];
+    },
+    onDelivered: async (message) => {
+      delivered.push(message.id);
+    },
+    onIndeterminateRecovery: async (_recipientId, records) => {
+      indeterminate.push(...records.map((r) => r.id));
+    },
+    dispatch: async (request) => {
+      dispatched.push([...request.messageIds]);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  await delivery.start();
+  await delivery.close();
+
+  expect(readHistoryCalls).toBe(0);
+  expect(delivered).toEqual(["m-done"]);
+  expect(dispatched).toEqual([]);
+  expect(indeterminate).toEqual([]);
+  expect(await store.listAll()).toEqual([]);
+});
+
+test("classifyRestoredRecord restores queued live messages on same podUid once and drops them on changed podUid", async () => {
+  const samePodHome = await mkdtemp(join(tmpdir(), "paseo-delivery-same-pod-"));
+  const changedPodHome = await mkdtemp(join(tmpdir(), "paseo-delivery-changed-pod-"));
+  onTestFinished(() =>
+    Promise.all([
+      rm(samePodHome, { recursive: true, force: true }),
+      rm(changedPodHome, { recursive: true, force: true }),
+    ]),
+  );
+
+  const originalBinding: WorkerQueueBinding = {
+    podUid: "pod-uid-A",
+    workspaceId: "wks-1",
+    cwd: "/workspace/project",
+    workspaceCreatedAt: "2026-12-01T00:00:00.000Z",
+    agentCreatedAt: "2026-12-01T00:01:00.000Z",
+  };
+
+  for (const { home, currentPodUid, expectedDispatches } of [
+    { home: samePodHome, currentPodUid: "pod-uid-A", expectedDispatches: [["m-live"]] },
+    { home: changedPodHome, currentPodUid: "pod-uid-B", expectedDispatches: [] },
+  ]) {
+    const db1 = openDaemonDatabase({
+      path: join(home, "paseo.db"),
+      modules: [agentMessageQueueSchema],
+      logger: createTestLogger(),
+    });
+    const store1 = createSqliteAgentMessageQueueStore(db1);
+    const d1 = createAgentMessageDelivery({
+      store: store1,
+      isRunning: () => true,
+      reconcileUnknownPolicy: "fail_unknown",
+      dispatch: async () => "turn_started",
+      onError: (error) => {
+        throw error;
+      },
+    });
+    await d1.enqueue({
+      recipientId: "agent-1",
+      messageId: "m-live",
+      text: "run once",
+      fingerprint: "fp-live",
+      workerBinding: originalBinding,
+    });
+    await d1.close();
+    db1.close();
+
+    // Restart Central with a new SQLite handle and check persisted workerBinding classification.
+    const db2 = openDaemonDatabase({
+      path: join(home, "paseo.db"),
+      modules: [agentMessageQueueSchema],
+      logger: createTestLogger(),
+    });
+    onTestFinished(() => db2.close());
+    const store2 = createSqliteAgentMessageQueueStore(db2);
+    const seenBindings: Array<WorkerQueueBinding | undefined> = [];
+    const dispatched: string[][] = [];
+
+    const d2 = createAgentMessageDelivery({
+      store: store2,
+      isRunning: () => false,
+      reconcileUnknownPolicy: "fail_unknown",
+      classifyRestoredRecord: (_recipientId, record) => {
+        seenBindings.push(record.workerBinding);
+        if (record.held) return "restore_held";
+        return record.workerBinding?.podUid === currentPodUid ? "restore_live" : "drop";
+      },
+      dispatch: async (request) => {
+        dispatched.push([...request.messageIds]);
+        return "turn_started";
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    await d2.start();
+    if (expectedDispatches.length > 0) {
+      await vi.waitFor(() => expect(dispatched).toEqual(expectedDispatches));
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(dispatched).toEqual([]);
+    }
+    expect(seenBindings).toEqual([originalBinding]);
+    expect(await store2.listAll()).toEqual([]);
+    await d2.close();
+  }
+});
+
+test("classifyRestoredRecord preserves Stop-held messages across podUid change and only dispatches when explicitly released", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-delivery-held-pod-"));
+  onTestFinished(() => rm(home, { recursive: true, force: true }));
+
+  const oldBinding: WorkerQueueBinding = {
+    podUid: "pod-uid-old",
+    workspaceId: "wks-1",
+    cwd: "/workspace/project",
+    workspaceCreatedAt: "2026-12-01T00:00:00.000Z",
+    agentCreatedAt: "2026-12-01T00:01:00.000Z",
+  };
+
+  const db1 = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  const store1 = createSqliteAgentMessageQueueStore(db1);
+  let stopListener: ((recipientId: string) => void) | undefined;
+  const d1 = createAgentMessageDelivery({
+    store: store1,
+    isRunning: () => true,
+    onStop: (listener) => {
+      stopListener = listener;
+      return () => {
+        stopListener = undefined;
+      };
+    },
+    reconcileUnknownPolicy: "fail_unknown",
+    dispatch: async () => "turn_started",
+    onError: (error) => {
+      throw error;
+    },
+  });
+  await d1.enqueue({
+    recipientId: "agent-1",
+    messageId: "m-held",
+    text: "wait after stop",
+    workerBinding: oldBinding,
+  });
+  stopListener?.("agent-1");
+  await d1.close();
+  db1.close();
+
+  // Also add an interrupted dispatching message to verify mixed dispatching + held recovery stays held.
+  const db2 = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  onTestFinished(() => db2.close());
+  const store2 = createSqliteAgentMessageQueueStore(db2);
+  await store2.enqueue({
+    id: "m-interrupted",
+    recipientId: "agent-1",
+    enqueuedAt: "2026-12-01T00:02:00.000Z",
+    text: "interrupted before stop",
+    attachments: [],
+    source: null,
+    unarchive: true,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    insertBeforeId: "m-held",
+    workerBinding: oldBinding,
+  });
+  await store2.markDispatching("agent-1", ["m-interrupted"], "2026-12-01T00:02:01.000Z");
+
+  const dispatched: string[][] = [];
+  const indeterminate: string[] = [];
+  const d2 = createAgentMessageDelivery({
+    store: store2,
+    isRunning: () => false,
+    reconcileUnknownPolicy: "fail_unknown",
+    readHistory: async () => {
+      throw new Error("worker restarting");
+    },
+    onIndeterminateRecovery: async (_recipientId, records) => {
+      indeterminate.push(...records.map((record) => record.id));
+    },
+    classifyRestoredRecord: (_recipientId, record) => {
+      if (record.held) return "restore_held";
+      return record.workerBinding?.podUid === "pod-uid-new" ? "restore_live" : "drop";
+    },
+    dispatch: async (request) => {
+      dispatched.push([...request.messageIds]);
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+
+  await d2.start();
+  await vi.waitFor(() => expect(indeterminate).toEqual(["m-interrupted"]));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // Held message stayed persisted with held: true and was NOT auto-dispatched.
+  expect(dispatched).toEqual([]);
+  expect(await d2.list("agent-1")).toMatchObject({
+    held: true,
+    items: [{ id: "m-held", held: true, state: "queued", workerBinding: oldBinding }],
+  });
+
+  // Explicitly releasing the held queue dispatches it once.
+  await d2.releaseHeld("agent-1");
+  await vi.waitFor(() => expect(dispatched).toEqual([["m-held"]]));
+  expect(await store2.listAll()).toEqual([]);
+  await d2.close();
+});
+
+test("fail_unknown distinguishes pre-dispatch rejections from post-attempt errors and supports async beforeDispatch", async () => {
+  const baseStore = createMemoryAgentMessageQueueStore();
+  const reverted: string[][] = [];
+  const store: AgentMessageQueueStore = {
+    ...baseStore,
+    async revertDispatching(recipientId, ids) {
+      reverted.push([...ids]);
+      return baseStore.revertDispatching(recipientId, ids);
+    },
+  };
+
+  const events: string[] = [];
+  const indeterminate: string[] = [];
+  let dispatchBehavior: "busy_once" | "disconnect" | "ok" = "busy_once";
+  let running = false;
+
+  const delivery = createAgentMessageDelivery({
+    store,
+    reconcileUnknownPolicy: "fail_unknown",
+    isRunning: () => running,
+    onIndeterminateRecovery: async (_recipientId, records) => {
+      indeterminate.push(...records.map((r) => r.id));
+    },
+    dispatch: async (request) => {
+      events.push(`dispatch:${request.messageIds.join(",")}`);
+      if (dispatchBehavior === "busy_once") {
+        dispatchBehavior = "ok";
+        throw new AgentTurnBusyError("turn still busy");
+      }
+      if (dispatchBehavior === "disconnect") {
+        throw new Error("bridge disconnected mid-flight");
+      }
+      return "turn_started";
+    },
+    onError: () => {},
+  });
+
+  // 1. Pre-dispatch AgentTurnBusyError hands back and succeeds on retry after async beforeDispatch.
+  const m1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "m-busy",
+    text: "first",
+    beforeDispatch: async () => {
+      await Promise.resolve();
+      events.push("beforeDispatch:m-busy");
+    },
+  });
+  await vi.waitFor(() => expect(reverted).toEqual([["m-busy"]]));
+  expect(indeterminate).toEqual([]);
+  delivery.notifyTurnEnded("agent-1");
+  await expect(m1.dispatched).resolves.toBe("turn_started");
+  expect(events.slice(0, 4)).toEqual([
+    "beforeDispatch:m-busy",
+    "dispatch:m-busy",
+    "beforeDispatch:m-busy",
+    "dispatch:m-busy",
+  ]);
+
+  // 2. Pre-dispatch workerMessageHeld in beforeDispatch holds the item without calling dispatch or onIndeterminateRecovery.
+  reverted.length = 0;
+  let holdFirst = true;
+  const mHeld = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "m-before-held",
+    text: "hold before bridge",
+    beforeDispatch: async () => {
+      events.push("beforeDispatch:m-before-held");
+      if (holdFirst) {
+        holdFirst = false;
+        throw workerMessageHeld;
+      }
+    },
+  });
+  await vi.waitFor(async () => expect((await delivery.list("agent-1")).held).toBe(true));
+  expect(events).not.toContain("dispatch:m-before-held");
+  expect(indeterminate).toEqual([]);
+  expect(reverted).toEqual([["m-before-held"]]);
+  await delivery.releaseHeld("agent-1");
+  await expect(mHeld.dispatched).resolves.toBe("turn_started");
+
+  // 3. Post-attempt disconnect NEVER calls handBack(), calls onIndeterminateRecovery, and removes from store.
+  reverted.length = 0;
+  dispatchBehavior = "disconnect";
+  const mPost = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "m-disconnect",
+    text: "crosses bridge then drops",
+    fingerprint: "fp-post",
+    beforeDispatch: async () => {
+      events.push("beforeDispatch:m-disconnect");
+    },
+  });
+  await expect(mPost.dispatched).rejects.toThrow("agent_request_outcome_unknown");
+  expect(reverted).toEqual([]);
+  expect(indeterminate).toEqual(["m-disconnect"]);
+  expect(await baseStore.listAll()).toEqual([]);
+  await delivery.close();
+});
+
+test("separateImagePrompts isolates worker documents and uploaded images into separate dispatches", async () => {
+  const clock = createClock();
+  const dispatched: string[][] = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    separateImagePrompts: true,
+    dispatch: async (request) => {
+      dispatched.push([...request.messageIds]);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const source = { kind: "agent-message" as const, agentId: "worker" };
+  const first = await delivery.enqueue({
+    recipientId: "parent",
+    messageId: "plain-1",
+    source,
+    text: "plain one",
+  });
+  const docMsg = await delivery.enqueue({
+    recipientId: "parent",
+    messageId: "doc-1",
+    source,
+    text: "check doc",
+    attachments: [workerDocumentBlock("File: a.ts\nconst x = 1;") as never],
+  });
+  const second = await delivery.enqueue({
+    recipientId: "parent",
+    messageId: "plain-2",
+    source,
+    text: "plain two",
+  });
+
+  clock.advance(2000);
+  await first.dispatched;
+  await new Promise((resolve) => setImmediate(resolve));
+  clock.advance(2000);
+  await docMsg.dispatched;
+  await new Promise((resolve) => setImmediate(resolve));
+  clock.advance(2000);
+  await second.dispatched;
+  await delivery.close();
+
+  expect(dispatched).toEqual([["plain-1"], ["doc-1"], ["plain-2"]]);
 });

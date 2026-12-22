@@ -17,6 +17,7 @@ import {
   type AgentMessageQueueStore,
   type EnqueueStoreInput,
 } from "../index.js";
+import type { WorkerQueueBinding } from "../store.js";
 
 const openDatabases: DaemonDatabase[] = [];
 const temporaryHomes: string[] = [];
@@ -61,6 +62,7 @@ function makeInput(overrides: Partial<EnqueueStoreInput> = {}): EnqueueStoreInpu
     urgency: overrides.urgency === undefined ? null : overrides.urgency,
     held: overrides.held ?? false,
     ...(overrides.fingerprint !== undefined ? { fingerprint: overrides.fingerprint } : {}),
+    ...(overrides.workerBinding !== undefined ? { workerBinding: overrides.workerBinding } : {}),
     ...(overrides.insertBeforeId !== undefined ? { insertBeforeId: overrides.insertBeforeId } : {}),
   };
 }
@@ -101,6 +103,38 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
     await store.revertDispatching("agent-1", ["m1"]);
 
     expect((await store.listAll()).map((item) => item.providerSwitch)).toEqual([providerSwitch]);
+  });
+
+  test("round-trips optional workerBinding losslessly and clones it against external mutation", async () => {
+    const { store } = await adapter.create();
+    const binding: WorkerQueueBinding = {
+      podUid: "pod-uid-1",
+      workspaceId: "wks_abc123",
+      cwd: "/workspace/repo",
+      workspaceCreatedAt: "2026-11-30T06:00:00.000Z",
+      agentCreatedAt: "2026-11-30T06:30:00.000Z",
+    };
+
+    const inserted = await store.enqueue(makeInput({ id: "w1", workerBinding: binding }));
+    expect(inserted).toMatchObject({ status: "inserted", record: { id: "w1", workerBinding: binding } });
+    binding.podUid = "mutated-pod-uid";
+
+    await store.markDispatching("agent-1", ["w1"], "2026-11-30T07:01:00.000Z");
+    await store.revertDispatching("agent-1", ["w1"]);
+
+    const listed = await store.listByRecipient("agent-1");
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.workerBinding).toEqual({
+      podUid: "pod-uid-1",
+      workspaceId: "wks_abc123",
+      cwd: "/workspace/repo",
+      workspaceCreatedAt: "2026-11-30T06:00:00.000Z",
+      agentCreatedAt: "2026-11-30T06:30:00.000Z",
+    });
+
+    await store.enqueue(makeInput({ id: "local-1", text: "local daemon message" }));
+    const local = (await store.listByRecipient("agent-1")).find((item) => item.id === "local-1");
+    expect("workerBinding" in local!).toBe(false);
   });
 
   test("enqueues items with monotonic per-recipient seq and lists them in order", async () => {
@@ -817,7 +851,7 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
         "agent_message_queues",
       ),
     );
-    expect(version).toEqual({ version: 1, min_reader_version: 1 });
+    expect(version).toEqual({ version: 2, min_reader_version: 1 });
 
     const store = createSqliteAgentMessageQueueStore(database);
     expect(await store.listByRecipient("agent-1")).toEqual([]);
@@ -844,5 +878,98 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
     await expect(store.enqueue(makeInput({ id: "m1" }))).rejects.toBeInstanceOf(
       DatabaseClosedError,
     );
+  });
+
+  test("persists workerBinding across reopen and migrates an existing v1 table without worker_binding_json", async () => {
+    const home = await createTempHome();
+    const dbPath = join(home, "paseo.db");
+
+    // Simulate a database originally created by stock v0.22.2 (schema v1 without worker_binding_json).
+    const v1Schema = {
+      name: "agent_message_queues",
+      migrations: [
+        {
+          up: (sql: { exec(query: string): void }) =>
+            sql.exec(`
+              CREATE TABLE agent_message_queue_recipients (
+                recipient_id TEXT PRIMARY KEY,
+                next_seq INTEGER NOT NULL CHECK (next_seq >= 1)
+              );
+              CREATE TABLE agent_message_queue_items (
+                recipient_id TEXT NOT NULL REFERENCES agent_message_queue_recipients (recipient_id) ON DELETE CASCADE,
+                id_json TEXT NOT NULL,
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                enqueued_at TEXT NOT NULL,
+                text_json TEXT NOT NULL,
+                attachments_json TEXT NOT NULL,
+                source_json TEXT,
+                session_mode_json TEXT,
+                provider_switch_json TEXT,
+                unarchive INTEGER NOT NULL CHECK (unarchive IN (0, 1)),
+                clear_pending_permissions INTEGER NOT NULL CHECK (clear_pending_permissions IN (0, 1)),
+                urgency TEXT CHECK (urgency IS NULL OR urgency IN ('steer', 'interrupt')),
+                held INTEGER NOT NULL CHECK (held IN (0, 1)),
+                state TEXT NOT NULL CHECK (state IN ('queued', 'dispatching')),
+                dispatch_attempted_at TEXT,
+                fingerprint_json TEXT,
+                PRIMARY KEY (recipient_id, id_json),
+                UNIQUE (recipient_id, seq)
+              );
+            `),
+        },
+      ],
+    };
+    const legacyDb = openDaemonDatabase({
+      path: dbPath,
+      modules: [v1Schema],
+      logger: createTestLogger(),
+    });
+    openDatabases.push(legacyDb);
+    legacyDb.write((sql) => {
+      sql.run(
+        "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) VALUES (?, ?)",
+        "agent-1",
+        2,
+      );
+      sql.run(
+        "INSERT INTO agent_message_queue_items (" +
+          "recipient_id, id_json, seq, enqueued_at, text_json, attachments_json, source_json, " +
+          "session_mode_json, provider_switch_json, unarchive, clear_pending_permissions, urgency, " +
+          "held, state, dispatch_attempted_at, fingerprint_json) " +
+          "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1, 0, NULL, 0, 'queued', NULL, NULL)",
+        "agent-1",
+        JSON.stringify("legacy-1"),
+        1,
+        "2026-11-30T07:00:00.000Z",
+        JSON.stringify("from v1"),
+        "[]",
+      );
+    });
+    legacyDb.close();
+
+    // Opening with current agentMessageQueueSchema adds worker_binding_json cleanly.
+    const migratedDb = openQueueDatabase(home);
+    const migratedStore = createSqliteAgentMessageQueueStore(migratedDb);
+    const binding: WorkerQueueBinding = {
+      podUid: "pod-uid-42",
+      workspaceId: "wks_worker1",
+      cwd: "/workspace/app",
+      workspaceCreatedAt: "2026-11-30T06:00:00.000Z",
+      agentCreatedAt: "2026-11-30T06:15:00.000Z",
+    };
+    await migratedStore.enqueue(makeInput({ id: "worker-2", text: "with binding", workerBinding: binding }));
+    migratedDb.close();
+
+    const reopenedDb = openQueueDatabase(home);
+    const reopenedStore = createSqliteAgentMessageQueueStore(reopenedDb);
+    const items = await reopenedStore.listByRecipient("agent-1");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({ id: "legacy-1", text: "from v1" });
+    expect("workerBinding" in items[0]!).toBe(false);
+    expect(items[1]).toMatchObject({
+      id: "worker-2",
+      text: "with binding",
+      workerBinding: binding,
+    });
   });
 });

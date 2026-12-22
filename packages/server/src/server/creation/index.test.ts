@@ -239,6 +239,78 @@ test("restart after a committed agent without a prompt completes without recreat
   expect(starts).toBe(1);
 });
 
+test("reconnecting to an orphaned AP creation lets the client replay its original draft", async () => {
+  const f = await fixture();
+  const recoveredDirectory = await mkdtemp(join(tmpdir(), "creation-checkpoint-"));
+  directories.push(recoveredDirectory);
+  f.input.replaySafeAgent = true;
+  let accepted = false;
+  f.input.createAgent = async (_id, _workspace, onReady) => {
+    if (!accepted) {
+      accepted = true;
+      await cp(f.directory, recoveredDirectory, { recursive: true });
+    }
+    await onReady(agent);
+    return { agent, initialPromptStarted: true };
+  };
+  const original = await f.service.create(f.input);
+  const recovered = new CreationService(recoveredDirectory, silentLogger);
+  const orphan = await recovered.subscribe("workspace", f.input.key, () => {});
+  expect(orphan.snapshot).toBeNull();
+  try {
+    await expect(recovered.create({ ...f.input, request: { prompt: "changed" } })).rejects.toThrow(
+      "workspace_request_key_conflict",
+    );
+    expect(await recovered.create(f.input)).toMatchObject({
+      phase: "completed",
+      agentId: original.agentId,
+      workspaceId: original.workspaceId,
+    });
+  } finally {
+    orphan.unsubscribe();
+  }
+});
+
+test("replaySafeAgent allows retrying failed agent/prompt stage and auto-completes orphaned agent_ready on subscribe", async () => {
+  const f = await fixture();
+  const checkpointDir = await mkdtemp(join(tmpdir(), "creation-replay-safe-ready-"));
+  directories.push(checkpointDir);
+  f.input.replaySafeAgent = true;
+  let attempts = 0;
+  f.input.createAgent = async (_id, _workspace, onReady) => {
+    attempts++;
+    if (attempts === 1) {
+      throw new Error("transient upstream failure");
+    }
+    await onReady(agent);
+    await cp(f.directory, checkpointDir, { recursive: true });
+    return { agent, initialPromptStarted: true };
+  };
+
+  const firstFailure = await f.service.create(f.input);
+  expect(firstFailure).toMatchObject({
+    phase: "failed",
+    failedStage: "agent",
+    outcomeUnknown: false,
+  });
+
+  const retried = await new CreationService(f.directory, silentLogger).create(f.input);
+  expect(retried).toMatchObject({ phase: "completed", agent });
+  expect(attempts).toBe(2);
+
+  // Orphaned checkpoint right after agent_ready completes cleanly on subscribe without re-running createAgent.
+  const sub = await new CreationService(checkpointDir, silentLogger).subscribe(
+    "workspace",
+    f.input.key,
+    () => {},
+  );
+  try {
+    expect(sub.snapshot).toMatchObject({ phase: "completed", agentId: agent.id, agent });
+  } finally {
+    sub.unsubscribe();
+  }
+});
+
 test.each(["failure", "killed"] as const)(
   "a keyed agent creation without a prompt that stops after the agent is saved completes on retry (%s)",
   async (stop) => {

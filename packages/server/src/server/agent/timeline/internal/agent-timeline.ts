@@ -157,6 +157,11 @@ export type TimelineImportResult =
   /** The scope already has history; nothing changed. */
   | { kind: "present"; head: TimelineHead };
 
+export interface TimelineReplaceResult {
+  epoch: string;
+  size: number;
+}
+
 export type TimelineReconcileResult =
   /** The provider's history holds what the owned history holds. Nothing changed. */
   | { kind: "unchanged" }
@@ -259,6 +264,27 @@ export class AgentTimeline {
         timestamp: options.timestamp,
       });
       return { kind: "imported", head: this.track(scope, head) };
+    });
+  }
+
+  /**
+   * Atomically replaces the scope's stored timeline with a fresh epoch and imports `entries`
+   * inside the agent's timeline serialization queue.
+   */
+  replaceProviderHistory(
+    scope: TimelineScope,
+    entries: readonly TimelineEntry[],
+    options: { timestamp?: string } & TimelineRetention = {},
+  ): Promise<TimelineReplaceResult> {
+    return this.run(scope, async () => {
+      this.retain(scope, options);
+      const head = await this.backendFor(scope).create(scope, {
+        entries: entries.map(providerHistoryEntry),
+        timestamp: options.timestamp,
+      });
+      this.deliveries.delete(sizeKey(scope));
+      this.track(scope, head);
+      return { epoch: head.epoch, size: head.size };
     });
   }
 

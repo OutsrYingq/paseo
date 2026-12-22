@@ -2549,11 +2549,13 @@ function encodePersistence(persistence: ProviderPersistence): string {
 }
 
 function decodePersistence(handle: AgentPersistenceHandle): ProviderPersistence {
+  // Unlike projected metadata, the encoded handle preserves opaque JSON, including empty objects.
+  if (handle.sessionId.startsWith("plugin:")) return decodePersistenceId(handle.sessionId);
   const fromMetadata = handle.metadata?.pluginProviderPersistence;
   if (fromMetadata !== undefined) {
     return ProviderPersistenceSchema.parse(fromMetadata);
   }
-  if (FORMER_ACP_PROVIDER_IDS.has(handle.provider) && !handle.sessionId.startsWith("plugin:")) {
+  if (FORMER_ACP_PROVIDER_IDS.has(handle.provider)) {
     return { version: 1, data: { sessionId: handle.sessionId } };
   }
   return decodePersistenceId(handle.sessionId);

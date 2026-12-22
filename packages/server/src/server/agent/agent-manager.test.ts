@@ -3684,6 +3684,142 @@ test("reload releases the original writer before resuming the same session", asy
   }
 });
 
+test("Worker refresh leaves pending starts, approvals and archived sessions untouched", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "worker-refresh-eligibility-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const client = new TestAgentClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    resolveWorkerWorkspaceCwd: async () => "/workspace",
+  });
+  const refresh = (id: string, pending = () => false) =>
+    manager.refreshWorkerAgentSession(id, pending);
+  const agent = await manager.createAgent({ provider: "codex", cwd: "/workspace" }, undefined, {
+    workspaceId: "wks_refresh",
+  });
+  const session = agent.session!;
+  const interrupt = vi.spyOn(session, "interrupt");
+  const close = vi.spyOn(session, "close");
+  const probeStarted = deferred<void>();
+  const releaseProbe = deferred<boolean>();
+  session.canStopRuntime = vi.fn(() => {
+    probeStarted.resolve();
+    return releaseProbe.promise;
+  });
+  try {
+    // Reserving a start marks the agent busy even before the iterator starts its turn.
+    const run = manager.streamAgent(agent.id, "start after the refresh rejection");
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+    await expect(refresh(agent.id)).rejects.toThrow("busy or has pending work");
+    await drainAsyncGenerator(run);
+
+    const permissions = vi
+      .spyOn(session, "getPendingPermissions")
+      .mockReturnValue([{ id: "approval", provider: "codex", kind: "tool", name: "Read file" }]);
+    await expect(refresh(agent.id)).rejects.toThrow("busy or has pending work");
+    permissions.mockRestore();
+    expect(session.canStopRuntime).not.toHaveBeenCalled();
+
+    let pending = false;
+    const refreshing = refresh(agent.id, () => pending);
+    const rejected = expect(refreshing).rejects.toThrow("busy or has pending work");
+    await probeStarted.promise;
+    pending = true;
+    releaseProbe.resolve(true);
+    await rejected;
+    expect(manager.getAgent(agent.id)?.session).toBe(session);
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(client.resumeOverrides).toHaveLength(0);
+
+    const archivedAt = new Date().toISOString();
+    await manager.archiveAgent(agent.id, archivedAt);
+    await expect(refresh(agent.id)).rejects.toThrow("not an eligible persisted Codex or OMP agent");
+    expect((await storage.get(agent.id))?.archivedAt).toBe(archivedAt);
+    expect(client.createdConfigs).toHaveLength(1);
+    expect(client.resumeOverrides).toHaveLength(0);
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseProbe.resolve(true);
+    if (manager.getAgent(agent.id)) await manager.closeAgent(agent.id);
+    await manager.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("handles provider_history_replaced, provider_permission_withdrawn, and clearAgentAttentionIfUnblocked", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-ap-events-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const client = new TestAgentClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+  });
+  const events: AgentManagerEvent[] = [];
+  const unsubscribe = manager.subscribe((event) => events.push(event));
+  const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: "wks_events",
+  });
+  const session = agent.session as TestAgentSession;
+  try {
+    const initialPage = await manager.fetchTimeline(agent.id, { direction: "tail", limit: 10 });
+    session.pushEvent({
+      type: "provider_history_replaced",
+      provider: "codex",
+      rows: [
+        { item: { type: "user_message", text: "replaced prompt" }, turnId: "t1" },
+        { item: { type: "assistant_message", text: "replaced reply" }, turnId: "t1" },
+      ],
+    });
+    await manager.syncProviderEvents(agent.id);
+
+    const replacement = events.find(
+      (event): event is Extract<AgentManagerEvent, { type: "timeline_replacement" }> =>
+        event.type === "timeline_replacement" && event.agentId === agent.id,
+    );
+    expect(replacement).toBeDefined();
+    expect(replacement?.epoch).not.toBe(initialPage.epoch);
+    const updatedPage = await manager.fetchTimeline(agent.id, { direction: "tail", limit: 10 });
+    expect(updatedPage.epoch).toBe(replacement?.epoch);
+    expect(updatedPage.rows.map((row) => row.item)).toEqual([
+      { type: "user_message", text: "replaced prompt" },
+      { type: "assistant_message", text: "replaced reply" },
+    ]);
+
+    session.pushEvent({
+      type: "permission_requested",
+      provider: "codex",
+      request: { id: "perm-1", provider: "codex", kind: "tool", name: "Bash" },
+    });
+    await manager.syncProviderEvents(agent.id);
+    expect(manager.getAgent(agent.id)?.pendingPermissions.has("perm-1")).toBe(true);
+    expect(await manager.clearAgentAttentionIfUnblocked(agent.id)).toBe(false);
+
+    session.pushEvent({
+      type: "provider_permission_withdrawn",
+      provider: "codex",
+      requestId: "perm-1",
+    });
+    await manager.syncProviderEvents(agent.id);
+    expect(manager.getAgent(agent.id)?.pendingPermissions.size).toBe(0);
+    // Permission attention stays preserved while attentionReason === "permission".
+    expect(await manager.clearAgentAttentionIfUnblocked(agent.id)).toBe(false);
+    await manager.clearAgentAttention(agent.id);
+    expect(manager.getAgent(agent.id)?.attention.requiresAttention).toBe(false);
+  } finally {
+    unsubscribe();
+    if (manager.getAgent(agent.id)) await manager.closeAgent(agent.id);
+    await manager.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("opening during reload waits for the replacement", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-reload-open-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);

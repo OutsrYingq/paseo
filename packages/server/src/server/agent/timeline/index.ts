@@ -21,6 +21,7 @@ export {
   type TimelineProviderSwitchCommit,
   type TimelineProviderSwitchIntent,
   type TimelineReconcileResult,
+  type TimelineReplaceResult,
   type TimelineRetirement,
   type TimelineRetirementCommit,
   type TimelineRewindCompletion,

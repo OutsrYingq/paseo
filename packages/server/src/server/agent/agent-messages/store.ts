@@ -7,6 +7,15 @@ export const MAX_AGENT_QUEUE_DEPTH = 100;
 export type QueuedMessageState = "queued" | "dispatching";
 export type QueuedMessageUrgency = "steer" | "interrupt";
 
+/** Worker target identity captured when a remote Worker message is queued. */
+export interface WorkerQueueBinding {
+  podUid: string;
+  workspaceId: string;
+  cwd: string;
+  workspaceCreatedAt: string;
+  agentCreatedAt: string;
+}
+
 export interface PersistedQueuedMessage {
   id: string;
   recipientId: string;
@@ -25,6 +34,7 @@ export interface PersistedQueuedMessage {
   state: QueuedMessageState;
   dispatchAttemptedAt?: string;
   fingerprint?: string;
+  workerBinding?: WorkerQueueBinding;
 }
 
 export type EnqueueStoreInput = Omit<

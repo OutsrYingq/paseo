@@ -11,6 +11,7 @@ import {
   type QueuedMessageState,
   type QueuedMessageUrgency,
   type WithdrawStoreResult,
+  type WorkerQueueBinding,
 } from "../store.js";
 import { assertValidRecipientId, cloneQueuedMessage, sortQueuedMessages } from "./queue-state.js";
 
@@ -49,15 +50,23 @@ CREATE TABLE agent_message_queue_items (
   state TEXT NOT NULL CHECK (state IN ('queued', 'dispatching')),
   dispatch_attempted_at TEXT,
   fingerprint_json TEXT,
+  worker_binding_json TEXT,
   PRIMARY KEY (recipient_id, id_json),
   UNIQUE (recipient_id, seq)
 );
 `;
 
+function ensureWorkerBindingColumn(sql: WriteSql): void {
+  const columns = sql.all<{ name: string }>("PRAGMA table_info(agent_message_queue_items)");
+  if (!columns.some((column) => column.name === "worker_binding_json")) {
+    sql.exec("ALTER TABLE agent_message_queue_items ADD COLUMN worker_binding_json TEXT");
+  }
+}
+
 /** The agent message queue store's schema in the daemon database. */
 export const agentMessageQueueSchema: SchemaModule = {
   name: "agent_message_queues",
-  migrations: [{ up: (sql) => sql.exec(SCHEMA_V1) }],
+  migrations: [{ up: (sql) => sql.exec(SCHEMA_V1) }, { up: ensureWorkerBindingColumn }],
 };
 
 interface QueueItemRow {
@@ -77,12 +86,13 @@ interface QueueItemRow {
   state: QueuedMessageState;
   dispatch_attempted_at: string | null;
   fingerprint_json: string | null;
+  worker_binding_json: string | null;
 }
 
 const ITEM_COLUMNS =
   "recipient_id, id_json, seq, enqueued_at, text_json, attachments_json, source_json, " +
   "session_mode_json, provider_switch_json, unarchive, clear_pending_permissions, urgency, held, " +
-  "state, dispatch_attempted_at, fingerprint_json";
+  "state, dispatch_attempted_at, fingerprint_json, worker_binding_json";
 
 function encodeText(value: string): string {
   return JSON.stringify(value);
@@ -118,6 +128,9 @@ function deserializeRow(row: QueueItemRow): PersistedQueuedMessage {
   }
   if (row.fingerprint_json !== null) {
     record.fingerprint = decodeText(row.fingerprint_json);
+  }
+  if (row.worker_binding_json !== null) {
+    record.workerBinding = JSON.parse(row.worker_binding_json) as WorkerQueueBinding;
   }
   return record;
 }
@@ -204,6 +217,9 @@ function buildInsertedRecord(input: {
   if (message.fingerprint !== undefined) {
     record.fingerprint = message.fingerprint;
   }
+  if (message.workerBinding !== undefined) {
+    record.workerBinding = structuredClone(message.workerBinding);
+  }
   return record;
 }
 
@@ -211,7 +227,7 @@ function insertQueueRow(input: { sql: WriteSql; record: PersistedQueuedMessage }
   const { sql, record } = input;
   sql.run(
     `INSERT INTO agent_message_queue_items (${ITEM_COLUMNS}) ` +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     record.recipientId,
     encodeText(record.id),
     record.seq,
@@ -228,6 +244,7 @@ function insertQueueRow(input: { sql: WriteSql; record: PersistedQueuedMessage }
     record.state,
     null,
     record.fingerprint === undefined ? null : encodeText(record.fingerprint),
+    record.workerBinding === undefined ? null : JSON.stringify(record.workerBinding),
   );
 }
 

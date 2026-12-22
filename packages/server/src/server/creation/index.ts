@@ -25,6 +25,8 @@ interface CreationRequest {
   agentId?: string;
   hasAgent: boolean;
   hasPrompt: boolean;
+  /** The provider deduplicates the entire agent creation, including its first prompt. */
+  replaySafeAgent?: boolean;
   exists: (kind: "workspace" | "agent", id: string) => Promise<boolean>;
   provision?: (
     workspaceId: string,
@@ -44,6 +46,7 @@ const RecordSchema = z.object({
   fingerprint: z.string(),
   snapshot: CreationSnapshotSchema,
   inFlight: z.enum(["workspace", "agent", "prompt"]).nullable(),
+  replaySafeAgent: z.boolean().optional(),
 });
 type Record = z.infer<typeof RecordSchema>;
 
@@ -78,7 +81,7 @@ export class CreationService {
       if (record?.snapshot.phase === "completed" || record?.snapshot.outcomeUnknown) {
         return { completion: Promise.resolve(record.snapshot), snapshot: record.snapshot };
       }
-      if (record?.inFlight) {
+      if (record?.inFlight && !(input.replaySafeAgent && record.inFlight !== "workspace")) {
         await this.publish(identity, record, {
           phase: "failed",
           error: `${input.kind}_request_outcome_unknown`,
@@ -134,7 +137,27 @@ export class CreationService {
     try {
       await this.admission;
       const record = await this.read(identity);
-      if (record?.inFlight && !this.active.has(identity)) {
+      if (
+        record?.replaySafeAgent &&
+        !this.active.has(identity) &&
+        record.inFlight !== "workspace" &&
+        record.snapshot.phase !== "completed" &&
+        record.snapshot.phase !== "failed"
+      ) {
+        if (!record.snapshot.agent) {
+          // A reconnecting client resends the original draft when there is no live owner.
+          // The persisted fingerprint still guards that retry.
+          return { snapshot: null, unsubscribe };
+        }
+        await this.validateCompleted(record.snapshot);
+        record.inFlight = null;
+        await this.publish(identity, record, { phase: "completed" });
+      }
+      if (
+        record?.inFlight &&
+        !this.active.has(identity) &&
+        !(record.replaySafeAgent && record.inFlight !== "workspace")
+      ) {
         await this.publish(identity, record, {
           phase: "failed",
           failedStage: record.inFlight,
@@ -177,10 +200,11 @@ export class CreationService {
           record.snapshot.agentId!,
           record.snapshot.workspace,
           async (readyAgent) => {
-            record.inFlight = input.hasPrompt ? "prompt" : null;
+            record.inFlight = input.hasPrompt && !input.replaySafeAgent ? "prompt" : null;
             await this.publish(identity, record, {
               phase: "agent_ready",
               agent: readyAgent,
+              ...(input.replaySafeAgent ? { agentId: readyAgent.id } : {}),
               workspaceId: readyAgent.workspaceId ?? record.snapshot.workspaceId,
             });
           },
@@ -194,14 +218,8 @@ export class CreationService {
       await this.publish(identity, record, { phase: "completed" });
     } catch (error) {
       const stage = record.inFlight ?? "agent";
-      const resourceId =
-        stage === "workspace" ? record.snapshot.workspaceId : record.snapshot.agentId;
       const { code, message } = toWireError(error);
-      const rejectedBeforeProvision = code === "directory_not_found" || code === "source_required";
-      const unknown =
-        stage === "prompt" ||
-        (stage === "workspace" && !rejectedBeforeProvision) ||
-        (resourceId !== null && (await input.exists(stage, resourceId)));
+      const unknown = await this.creationOutcomeUnknown(input, record, stage, code);
       // A failed provider startup with no registered resource can retry under the same ID.
       // A partially provisioned resource or an attempted prompt needs reconciliation.
       if (!unknown) record.inFlight = null;
@@ -214,6 +232,22 @@ export class CreationService {
       });
     }
     return record.snapshot;
+  }
+
+  private async creationOutcomeUnknown(
+    input: CreationInput,
+    record: Record,
+    stage: NonNullable<Record["inFlight"]>,
+    code: string | undefined,
+  ): Promise<boolean> {
+    if (input.replaySafeAgent && stage !== "workspace") return false;
+    if (stage === "prompt") return true;
+    if (stage === "workspace" && code !== "directory_not_found" && code !== "source_required") {
+      return true;
+    }
+    const resourceId =
+      stage === "workspace" ? record.snapshot.workspaceId : record.snapshot.agentId;
+    return resourceId !== null && (await input.exists(stage, resourceId));
   }
 
   /**
@@ -283,7 +317,9 @@ export class CreationService {
   ): Promise<void> {
     if (input.kind === "workspace" && snapshot.workspaceId)
       await this.claim(identity, "workspace", snapshot.workspaceId, input.exists);
-    if (snapshot.agentId) await this.claim(identity, "agent", snapshot.agentId, input.exists);
+    if (snapshot.agentId && !input.replaySafeAgent) {
+      await this.claim(identity, "agent", snapshot.agentId, input.exists);
+    }
   }
 
   private async claim(
@@ -367,6 +403,7 @@ export class CreationService {
 function initialRecord(input: CreationInput, fingerprint: string): Record {
   return {
     fingerprint,
+    ...(input.replaySafeAgent ? { replaySafeAgent: true } : {}),
     inFlight: null,
     snapshot: {
       kind: input.kind,

@@ -58,6 +58,9 @@ export function cloneQueuedMessage(record: PersistedQueuedMessage): PersistedQue
   if (record.fingerprint !== undefined) {
     cloned.fingerprint = record.fingerprint;
   }
+  if (record.workerBinding !== undefined) {
+    cloned.workerBinding = structuredClone(record.workerBinding);
+  }
   return cloned;
 }
 
@@ -161,6 +164,9 @@ export function enqueueIntoQueue(
       ? { providerSwitch: structuredClone(input.providerSwitch) }
       : {}),
     ...(input.fingerprint !== undefined ? { fingerprint: input.fingerprint } : {}),
+    ...(input.workerBinding !== undefined
+      ? { workerBinding: structuredClone(input.workerBinding) }
+      : {}),
   };
 
   if (insertIndex >= 0) {
