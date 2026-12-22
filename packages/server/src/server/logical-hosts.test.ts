@@ -12,6 +12,7 @@ import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.j
 import { CentralWorkerHosts, LogicalHost } from "./logical-hosts.js";
 import { fingerprintMessageRequest } from "./message-receipts/index.js";
 import {
+  WorkerAuthority,
   workerAdmission,
   type PaseoAdmission,
   type PaseoWorkerSnapshot,
@@ -1799,6 +1800,371 @@ test("partial promote of held queue [M1, M2, M3] dispatches [M1, M2], keeps M3 h
       { id: "m3", held: true },
     ]);
     expect(reconnectedPrompts).toEqual([]);
+  } finally {
+    await host.close();
+    await removeTempDir(root);
+  }
+});
+
+test("Worker queue isolates batches by WorkerAuthority and re-attaches Desktop browser authority on explicit held resume after reconnect", async () => {
+  const root = await createTempDir("paseo-authority-isolation-", { cleanup: "manual" });
+  const workspaceId = "wks_0000000000000007";
+  const agentId = "agent-authority";
+  const now = new Date().toISOString();
+
+  const executedBy: string[] = [];
+  const makeDesktopClient = (
+    id: string,
+    target: { browserGrants: { receiveResponse: Function } },
+  ) => ({
+    id,
+    hostKind: "desktop app" as const,
+    supportedCommands: ["list_tabs"] as const,
+    sendBrowserAutomationRequest: (request: { requestId: string }) => {
+      executedBy.push(id);
+      queueMicrotask(() => {
+        target.browserGrants.receiveResponse(
+          {
+            type: "browser.automation.execute.response",
+            payload: {
+              requestId: request.requestId,
+              ok: true,
+              result: {
+                command: "list_tabs",
+                tabs: [
+                  {
+                    browserId: "11111111-1111-4111-8111-111111111111",
+                    title: id,
+                    url: "https://example.internal",
+                    isActive: true,
+                    isLoading: false,
+                  },
+                ],
+              },
+            },
+          },
+          [id],
+        );
+      });
+    },
+  });
+
+  let host = createWorkerHost(root, a, "pod-1", ["codex"]);
+  try {
+    await host.start();
+    const runtime = host.getWorkerRuntime()!;
+    await host.workspaces.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId,
+        serverId: host.identity.serverId,
+        projectId: "proj-1",
+        displayName: "Workspace",
+        cwd: "/workspace/app",
+        kind: "directory",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    await host.agents.upsert({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      config: {},
+      createdAt: now,
+      updatedAt: now,
+      persistence: { provider: "codex", sessionId: "thr-auth" },
+    });
+    await host.agents.flush();
+
+    const authorityA = new WorkerAuthority(host, [
+      "daemon.read",
+      "workspace.read",
+      "workspace.write",
+    ]);
+    const authorityB = new WorkerAuthority(host, [
+      "daemon.read",
+      "workspace.read",
+      "workspace.write",
+    ]);
+    runtime.browserGrants.registerDesktop(
+      authorityA,
+      makeDesktopClient("desktop-A", runtime) as never,
+      new AbortController().signal,
+    );
+    runtime.browserGrants.registerDesktop(
+      authorityB,
+      makeDesktopClient("desktop-B", runtime) as never,
+      new AbortController().signal,
+    );
+
+    let inFlight = true;
+    const runs: Array<{
+      prompt: unknown;
+      authority: WorkerAuthority | undefined;
+      desktopId: unknown;
+    }> = [];
+    vi.spyOn(runtime.agentManager, "hasInFlightRun").mockImplementation(() => inFlight);
+    vi.spyOn(runtime.agentManager, "canSteer").mockReturnValue(true);
+    vi.spyOn(runtime.agentManager, "steerOrReplaceActiveTurn").mockResolvedValue({
+      status: "not_running",
+    });
+    vi.spyOn(runtime.agentManager, "getAgent").mockImplementation(
+      () =>
+        ({
+          id: agentId,
+          provider: "codex",
+          cwd: "/workspace/app",
+          workspaceId,
+          lifecycle: inFlight ? "running" : "idle",
+          title: "Worker agent",
+        }) as never,
+    );
+    vi.spyOn(runtime.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        const activeAuthority = workerAdmission.getStore();
+        const entry: {
+          prompt: unknown;
+          authority: WorkerAuthority | undefined;
+          desktopId: unknown;
+        } = {
+          prompt,
+          authority: activeAuthority,
+          desktopId: undefined,
+        };
+        runs.push(entry);
+        promptStart?.bind({
+          token: `tok-auth-${runs.length}`,
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: `turn-auth-${runs.length}` },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    // 1. Desktop A queues two plain-text prompts (coalesced), Desktop B queues one (isolated batch).
+    for (const [auth, id, text] of [
+      [authorityA, "a-1", "from desktop A part 1"],
+      [authorityA, "a-2", "from desktop A part 2"],
+      [authorityB, "b-1", "from desktop B"],
+    ] as const) {
+      const prompt = await resolveAgentPrompt({ paseoHome: host.home, text });
+      await host.admitSend(agentId, () =>
+        workerAdmission.run(auth, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg: {
+              type: "send_agent_message_request",
+              requestId: `req-${id}`,
+              agentId,
+              messageId: id,
+              text,
+              activeTurnBehavior: "queue",
+            },
+            prompt,
+            agentManager: runtime.agentManager,
+            agentMessages: runtime.agentMessages,
+            messageReceipts: runtime.messageReceipts,
+            prepare: async () => {},
+            logger: pino({ level: "silent" }),
+          }),
+        ),
+      );
+    }
+
+    // Turn 1 drains Desktop A's coalesced batch under authorityA (desktop-A), NOT merged with Desktop B.
+    inFlight = false;
+    runtime.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(runs).toHaveLength(1), { timeout: 5_000 });
+    expect(String(runs[0]?.prompt)).toContain("from desktop A part 1");
+    expect(String(runs[0]?.prompt)).toContain("from desktop A part 2");
+    expect(String(runs[0]?.prompt)).not.toContain("from desktop B");
+    expect(runs[0]?.authority).toBe(authorityA);
+    const resA = await runtime.browserGrants.execute(
+      runs[0]!.authority!,
+      { workspaceId, cwd: "/workspace/app", command: { command: "list_tabs", args: {} } },
+      () => {},
+    );
+    expect(resA).toMatchObject({
+      ok: true,
+      result: { command: "list_tabs", tabs: [{ title: "desktop-A" }] },
+    });
+
+    // Turn 2 drains Desktop B's batch under authorityB (desktop-B).
+    runtime.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(runs).toHaveLength(2), { timeout: 5_000 });
+    expect(String(runs[1]?.prompt)).toContain("from desktop B");
+    expect(runs[1]?.authority).toBe(authorityB);
+    const resB = await runtime.browserGrants.execute(
+      runs[1]!.authority!,
+      { workspaceId, cwd: "/workspace/app", command: { command: "list_tabs", args: {} } },
+      () => {},
+    );
+    expect(resB).toMatchObject({
+      ok: true,
+      result: { command: "list_tabs", tabs: [{ title: "desktop-B" }] },
+    });
+
+    // 1b. Desktop B promoting a non-held prefix must NOT overwrite Desktop A's live authority
+    //     or coalesce Desktop A + Desktop B into one turn.
+    inFlight = true;
+    for (const [auth, id, text] of [
+      [authorityA, "p-a", "live from desktop A"],
+      [authorityB, "p-b", "live from desktop B"],
+    ] as const) {
+      const prompt = await resolveAgentPrompt({ paseoHome: host.home, text });
+      await host.admitSend(agentId, () =>
+        workerAdmission.run(auth, () =>
+          sendWorkerMessage({
+            host,
+            agentId,
+            msg: {
+              type: "send_agent_message_request",
+              requestId: `req-${id}`,
+              agentId,
+              messageId: id,
+              text,
+              activeTurnBehavior: "queue",
+            },
+            prompt,
+            agentManager: runtime.agentManager,
+            agentMessages: runtime.agentMessages,
+            messageReceipts: runtime.messageReceipts,
+            prepare: async () => {},
+            logger: pino({ level: "silent" }),
+          }),
+        ),
+      );
+    }
+    const beforePromote = await runtime.agentMessages.list(agentId);
+    expect(beforePromote.items.map((item) => item.id)).toEqual(["p-a", "p-b"]);
+    inFlight = false;
+    const promoted = await workerAdmission.run(authorityB, () =>
+      runtime.agentMessages.promote(agentId, "p-b", "steer"),
+    );
+    expect(promoted.status).toBe("promoted");
+    if (promoted.status === "promoted") {
+      expect(await promoted.dispatched).toEqual(["p-a"]);
+    }
+    await vi.waitFor(() => expect(runs).toHaveLength(3), { timeout: 5_000 });
+    expect(String(runs[2]?.prompt)).toContain("live from desktop A");
+    expect(String(runs[2]?.prompt)).not.toContain("live from desktop B");
+    expect(runs[2]?.authority).toBe(authorityA);
+
+    runtime.agentMessages.notifyTurnEnded(agentId);
+    await vi.waitFor(() => expect(runs).toHaveLength(4), { timeout: 5_000 });
+    expect(String(runs[3]?.prompt)).toContain("live from desktop B");
+    expect(runs[3]?.authority).toBe(authorityB);
+
+    // 2. Desktop A queues a browser task -> Stop -> Host closes (idle retire) -> Desktop A reconnects
+    //    and re-registers browser -> explicit releaseHeld re-attaches new Desktop authority!
+    inFlight = true;
+    const browserPrompt = await resolveAgentPrompt({
+      paseoHome: host.home,
+      text: "check my browser tab after reconnect",
+    });
+    await host.admitSend(agentId, () =>
+      workerAdmission.run(authorityA, () =>
+        sendWorkerMessage({
+          host,
+          agentId,
+          msg: {
+            type: "send_agent_message_request",
+            requestId: "req-browser-held",
+            agentId,
+            messageId: "m-browser-held",
+            text: "check my browser tab after reconnect",
+            activeTurnBehavior: "queue",
+          },
+          prompt: browserPrompt,
+          agentManager: runtime.agentManager,
+          agentMessages: runtime.agentMessages,
+          messageReceipts: runtime.messageReceipts,
+          prepare: async () => {},
+          logger: pino({ level: "silent" }),
+        }),
+      ),
+    );
+    expect(await runtime.agentMessages.holdRecipient(agentId)).toBe(true);
+    await host.close();
+
+    // Rebuild Host (simulating idle retirement + Desktop reconnect).
+    host = createWorkerHost(root, a, "pod-1", ["codex"]);
+    const runtimeReconnected = host.getWorkerRuntime()!;
+    const authorityReconnected = new WorkerAuthority(host, [
+      "daemon.read",
+      "workspace.read",
+      "workspace.write",
+    ]);
+    runtimeReconnected.browserGrants.registerDesktop(
+      authorityReconnected,
+      makeDesktopClient("desktop-A-reconnected", runtimeReconnected) as never,
+      new AbortController().signal,
+    );
+
+    const reconnectedRuns: Array<{ prompt: unknown; authority: WorkerAuthority | undefined }> = [];
+    vi.spyOn(runtimeReconnected.agentManager, "hasInFlightRun").mockReturnValue(false);
+    vi.spyOn(runtimeReconnected.agentManager, "getAgent").mockReturnValue({
+      id: agentId,
+      provider: "codex",
+      cwd: "/workspace/app",
+      workspaceId,
+      lifecycle: "idle",
+      title: "Worker agent",
+    } as never);
+    vi.spyOn(runtimeReconnected.agentManager, "streamAgent").mockImplementation(
+      (_id, prompt, _opts, promptStart) => {
+        reconnectedRuns.push({ prompt, authority: workerAdmission.getStore() });
+        promptStart?.bind({
+          token: "tok-auth-reconnected",
+          kind: "foreground",
+          notificationOnly: false,
+          notificationOnlySources: null,
+          holdsRewind: false,
+          stagedEvents: [],
+          start: { status: "started", turnId: "turn-auth-reconnected" },
+          turnStartedPromise: Promise.resolve(),
+          resolveTurnStarted: () => {},
+          settled: false,
+          settledPromise: new Promise<void>(() => {}),
+          resolveSettled: () => {},
+        });
+        return (async function* () {})();
+      },
+    );
+
+    await host.start();
+    // Background start restores as held and NEVER auto-dispatches or auto-binds an online Desktop.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(reconnectedRuns).toEqual([]);
+
+    // User explicitly resumes from reconnected Desktop -> executes with desktop-A-reconnected!
+    await workerAdmission.run(authorityReconnected, () =>
+      runtimeReconnected.agentMessages.releaseHeld(agentId),
+    );
+    await vi.waitFor(() => expect(reconnectedRuns).toHaveLength(1), { timeout: 5_000 });
+    expect(String(reconnectedRuns[0]?.prompt)).toContain("check my browser tab after reconnect");
+    expect(reconnectedRuns[0]?.authority).toBe(authorityReconnected);
+    const resReconnected = await runtimeReconnected.browserGrants.execute(
+      reconnectedRuns[0]!.authority!,
+      { workspaceId, cwd: "/workspace/app", command: { command: "list_tabs", args: {} } },
+      () => {},
+    );
+    expect(resReconnected).toMatchObject({
+      ok: true,
+      result: { command: "list_tabs", tabs: [{ title: "desktop-A-reconnected" }] },
+    });
+    expect(executedBy).toEqual(["desktop-A", "desktop-B", "desktop-A-reconnected"]);
   } finally {
     await host.close();
     await removeTempDir(root);

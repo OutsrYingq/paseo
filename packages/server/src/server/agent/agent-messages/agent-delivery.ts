@@ -53,6 +53,20 @@ export function createManagedAgentMessageDelivery(
   const { agentManager, agentStorage, store, logger } = options;
   const capturedAuthorities = new Map<string, WorkerAuthority>();
 
+  const captureAuthority = (
+    recipientId: string,
+    messageId: string,
+    authority: WorkerAuthority,
+    dispatched: Promise<unknown>,
+  ) => {
+    const key = authorityKey(recipientId, messageId);
+    capturedAuthorities.set(key, authority);
+    const cleanup = () => {
+      if (capturedAuthorities.get(key) === authority) capturedAuthorities.delete(key);
+    };
+    dispatched.then(cleanup, cleanup);
+  };
+
   const resolveAuthority = (
     recipientId: string,
     messageIds: readonly string[],
@@ -79,6 +93,24 @@ export function createManagedAgentMessageDelivery(
     store,
     paseoHome: options.paseoHome,
     separateImagePrompts: options.separateImagePrompts ?? false,
+    batchScope: (recipientId, messageId) =>
+      capturedAuthorities.get(authorityKey(recipientId, messageId)) ??
+      options.defaultWorkerAuthority,
+    onMessagesReleased: (recipientId, messages) => {
+      const authority = workerAdmission.getStore();
+      if (!authority || authority === options.defaultWorkerAuthority || !authority.allowsWork) {
+        return;
+      }
+      if (
+        options.defaultWorkerAuthority &&
+        authority.host !== options.defaultWorkerAuthority.host
+      ) {
+        return;
+      }
+      for (const { id, dispatched } of messages) {
+        captureAuthority(recipientId, id, authority, dispatched);
+      }
+    },
     reconcileUnknownPolicy: options.reconcileUnknownPolicy,
     deferMarkDispatching: options.deferMarkDispatching,
     refreshWorkerBinding: options.refreshWorkerBinding,
@@ -188,10 +220,7 @@ export function createManagedAgentMessageDelivery(
       try {
         const receipt = await delivery.enqueue({ ...message, messageId });
         if (authority) {
-          const cleanup = () => {
-            if (capturedAuthorities.get(key) === authority) capturedAuthorities.delete(key);
-          };
-          receipt.dispatched.then(cleanup, cleanup);
+          captureAuthority(message.recipientId, messageId, authority, receipt.dispatched);
         }
         return receipt;
       } catch (error) {

@@ -261,6 +261,19 @@ export interface AgentMessageDeliveryDependencies {
     messages: readonly QueuedMessageRecoveryRecord[],
     error: unknown,
   ) => Promise<void> | void;
+  /**
+   * Optional grouping scope per queued message (e.g., Worker execution authority).
+   * Messages with different scopes are never coalesced into the same dispatch batch.
+   */
+  batchScope?: (recipientId: string, messageId: string) => unknown;
+  /**
+   * Called synchronously when held messages are explicitly released (`reopenHeld` / `promote`)
+   * so Worker mode can re-attach the resuming client's live authority when present.
+   */
+  onMessagesReleased?: (
+    recipientId: string,
+    messages: readonly { id: string; dispatched: Promise<unknown> }[],
+  ) => void;
   /** Called once a recipient's held state is durably persisted, reopened, or cleared. */
   onHoldCleared?: (recipientId: string, messageIds?: readonly string[]) => Promise<void> | void;
   /** What startup recovery may do with a recipient's saved messages. Absent: active. */
@@ -501,6 +514,7 @@ interface DispatchBoundary {
   readonly sessionMode?: string;
   readonly providerSwitch?: QueuedProviderSwitch;
   readonly attachments?: readonly AgentAttachment[];
+  readonly scope?: unknown;
 }
 
 function hasImageOrWorkerDocumentAttachment(
@@ -555,6 +569,7 @@ function dispatchGroups<Entry>(input: {
   const groups: Entry[][] = [];
   let group: Entry[] = [];
   let mode: string | undefined;
+  let scope: unknown;
   for (const entry of input.entries) {
     const boundary = input.boundaryOf(entry);
     if (travelsAlone(boundary, input.separateImagePrompts)) {
@@ -562,18 +577,22 @@ function dispatchGroups<Entry>(input: {
         groups.push(group);
         group = [];
         mode = undefined;
+        scope = undefined;
       }
       groups.push([entry]);
       continue;
     }
     if (
       group.length > 0 &&
-      hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode })
+      (scope !== boundary.scope ||
+        hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode }))
     ) {
       groups.push(group);
       group = [];
       mode = undefined;
+      scope = undefined;
     }
+    if (group.length === 0) scope = boundary.scope;
     group.push(entry);
     mode ??= boundary.sessionMode;
   }
@@ -581,20 +600,28 @@ function dispatchGroups<Entry>(input: {
   return groups;
 }
 
-function boundaryOfAdmitted(message: Admitted): DispatchBoundary {
+function boundaryOfAdmitted(
+  message: Admitted,
+  batchScope?: (recipientId: string, messageId: string) => unknown,
+): DispatchBoundary {
   return {
     prompt: message.text,
     source: message.source,
     sessionMode: message.sessionMode,
     providerSwitch: message.providerSwitch,
     attachments: message.attachments,
+    ...(batchScope ? { scope: batchScope(message.recipientId, message.id) } : {}),
   };
 }
 
-function modeGroups(messages: readonly Admitted[], separateImagePrompts = false): Admitted[][] {
+function modeGroups(
+  messages: readonly Admitted[],
+  separateImagePrompts = false,
+  batchScope?: (recipientId: string, messageId: string) => unknown,
+): Admitted[][] {
   return dispatchGroups({
     entries: messages,
-    boundaryOf: boundaryOfAdmitted,
+    boundaryOf: (message) => boundaryOfAdmitted(message, batchScope),
     separateImagePrompts,
   });
 }
@@ -1358,7 +1385,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     if (!head) return false;
     const now = head.providerSwitch
       ? [head]
-      : (modeGroups(released, dependencies.separateImagePrompts)[0] ?? []);
+      : (modeGroups(released, dependencies.separateImagePrompts, dependencies.batchScope)[0] ?? []);
     // A non-steering provider keeps agent/finish steer messages queued until turn end rather
     // than interrupting it. Human promotions ("Send now") and interrupts still replace it.
     if (running && behavior === "steer" && !replaceActiveTurn && !canSteer(recipientId)) {
@@ -1407,7 +1434,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       await offerOutOfBand(recipientId, beforeSwitch(eligible), stopped, running, onDispatched);
     // Later mode groups stay queued for the turn ends that follow.
     if (waiting() && !isRunning(recipientId)) {
-      const nextGroup = modeGroups(eligible, dependencies.separateImagePrompts)[0] ?? [];
+      const nextGroup =
+        modeGroups(eligible, dependencies.separateImagePrompts, dependencies.batchScope)[0] ?? [];
       if (nextGroup.length) {
         await deliver(recipientId, nextGroup, stopped, {
           idleOnly: true,
@@ -1698,7 +1726,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     if (inbox.phase !== "held" && !inbox.messages.some((message) => message.held)) return;
     unpersistedHolds.delete(recipientId);
     const updatedBindings = new Map<string, WorkerQueueBinding>();
+    const releasedMessages: Array<{ id: string; dispatched: Promise<unknown> }> = [];
     for (const message of inbox.messages) {
+      const wasHeld = message.held;
       message.held = false;
       if (dependencies.refreshWorkerBinding && message.workerBinding) {
         const refreshed = dependencies.refreshWorkerBinding(message.workerBinding);
@@ -1706,6 +1736,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         updatedBindings.set(message.id, refreshed);
       }
       acquireActiveLease(message);
+      if (wasHeld) {
+        releasedMessages.push({ id: message.id, dispatched: message.receipt.dispatched });
+      }
+    }
+    if (releasedMessages.length) {
+      dependencies.onMessagesReleased?.(recipientId, releasedMessages);
     }
     inbox.phase = "waiting";
     if (inbox.messages.length) {
@@ -2182,12 +2218,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         return { status: "promoted", dispatched: Promise.resolve([]) };
       }
       const promoted = new Set(result.promoted.map((record) => record.id));
+      const releasedMessages: Array<{ id: string; dispatched: Promise<unknown> }> = [];
       for (const message of inbox.messages) {
         if (!promoted.has(message.id)) continue;
+        const wasHeld = message.held;
         message.urgency = urgency;
         message.held = false;
         message.promoted = true;
         acquireActiveLease(message);
+        if (wasHeld) {
+          releasedMessages.push({ id: message.id, dispatched: message.receipt.dispatched });
+        }
+      }
+      if (releasedMessages.length) {
+        dependencies.onMessagesReleased?.(recipientId, releasedMessages);
       }
       if (dependencies.onHoldCleared && result.promoted.length) {
         const promotedIds = result.promoted.map((record) => record.id);
