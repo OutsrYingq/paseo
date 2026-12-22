@@ -1,5 +1,7 @@
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
+import { writeJsonFileAtomic } from "./atomic-file.js";
 import { loadAgentHistory } from "./agent/agent-loading.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { createManagedAgentMessageDelivery } from "./agent/agent-messages/agent-delivery.js";
@@ -145,6 +147,50 @@ export function createWorkerHostRuntime(
     }
   };
 
+  const holdGuardPath = join(host.home, "unpersisted-holds.json");
+  let holdGuardQueue: Promise<void> = Promise.resolve();
+  const readHoldGuards = async (): Promise<Record<string, string[]>> => {
+    try {
+      const raw = JSON.parse(await readFile(holdGuardPath, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      const entries: Record<string, string[]> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (Array.isArray(value)) {
+          entries[key] = value.filter((item): item is string => typeof item === "string");
+        }
+      }
+      return entries;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return {};
+      throw error;
+    }
+  };
+  const mutateHoldGuards = (
+    update: (guards: Record<string, string[]>) => boolean,
+  ): Promise<void> => {
+    const next = holdGuardQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const guards = await readHoldGuards();
+        if (!update(guards)) return;
+        if (Object.keys(guards).length === 0) {
+          await rm(holdGuardPath, { force: true });
+        } else {
+          await writeJsonFileAtomic(holdGuardPath, guards);
+        }
+      });
+    holdGuardQueue = next;
+    return next;
+  };
+  const isProtectedByHoldGuard = async (
+    recipientId: string,
+    messageId: string,
+  ): Promise<boolean> => {
+    await holdGuardQueue.catch(() => undefined);
+    const guards = await readHoldGuards();
+    return guards[recipientId]?.includes(messageId) === true;
+  };
+
   const agentMessages = createManagedAgentMessageDelivery({
     agentManager,
     agentStorage: host.agents,
@@ -173,6 +219,30 @@ export function createWorkerHostRuntime(
           hostAborted,
         ]).finally(cleanup),
       );
+    },
+    onHoldPersistFailed: async (recipientId, records) => {
+      if (!records.length) return;
+      await mutateHoldGuards((guards) => {
+        const merged = new Set([...(guards[recipientId] ?? []), ...records.map((r) => r.id)]);
+        guards[recipientId] = Array.from(merged);
+        return true;
+      });
+    },
+    onHoldCleared: async (recipientId, messageIds) => {
+      await mutateHoldGuards((guards) => {
+        const existing = guards[recipientId];
+        if (!existing?.length) return false;
+        if (!messageIds) {
+          delete guards[recipientId];
+          return true;
+        }
+        const remove = new Set(messageIds);
+        const remaining = existing.filter((id) => !remove.has(id));
+        if (remaining.length === existing.length) return false;
+        if (remaining.length === 0) delete guards[recipientId];
+        else guards[recipientId] = remaining;
+        return true;
+      });
     },
     defaultWorkerAuthority,
     awaitStartSignal: host.signal,
@@ -223,7 +293,7 @@ export function createWorkerHostRuntime(
         return "drop";
       }
       if (normalizedCwd !== binding.cwd) return "drop";
-      if (record.held) {
+      if (record.held || (await isProtectedByHoldGuard(recipientId, record.id))) {
         return "restore_held";
       }
       if (

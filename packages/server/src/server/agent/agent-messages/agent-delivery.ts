@@ -24,6 +24,8 @@ export interface ManagedAgentMessageDeliveryOptions {
   deferMarkDispatching?: boolean;
   refreshWorkerBinding?: AgentMessageDeliveryDependencies["refreshWorkerBinding"];
   onActiveDelivery?: AgentMessageDeliveryDependencies["onActiveDelivery"];
+  onHoldPersistFailed?: AgentMessageDeliveryDependencies["onHoldPersistFailed"];
+  onHoldCleared?: AgentMessageDeliveryDependencies["onHoldCleared"];
   checkPersistedReceipt?: AgentMessageDeliveryDependencies["checkPersistedReceipt"];
   onIndeterminateRecovery?: AgentMessageDeliveryDependencies["onIndeterminateRecovery"];
   classifyRestoredRecord?: AgentMessageDeliveryDependencies["classifyRestoredRecord"];
@@ -81,6 +83,8 @@ export function createManagedAgentMessageDelivery(
     deferMarkDispatching: options.deferMarkDispatching,
     refreshWorkerBinding: options.refreshWorkerBinding,
     onActiveDelivery: options.onActiveDelivery,
+    onHoldPersistFailed: options.onHoldPersistFailed,
+    onHoldCleared: options.onHoldCleared,
     checkPersistedReceipt: options.checkPersistedReceipt,
     onIndeterminateRecovery: options.onIndeterminateRecovery,
     classifyRestoredRecord: options.classifyRestoredRecord,
