@@ -617,6 +617,7 @@ export class DaemonConfigStore {
   private readonly applyListeners = new Set<ConfigApplyListener>();
   private readonly fieldChangeHandlers = new Map<string, Set<FieldChangeHandler>>();
   private readonly relayEnabledMutable: boolean;
+  private readonly installedWorkerProviders: readonly string[] | undefined;
   private readonly reloadSource: DaemonConfigReloadSource | undefined;
   private readonly startupPersisted: PersistedConfig;
   private readonly speechOwner: SpeechSettingsOwner | undefined;
@@ -630,6 +631,7 @@ export class DaemonConfigStore {
     logger?: LoggerLike,
     options: {
       relayEnabledMutable?: boolean;
+      installedWorkerProviders?: readonly string[];
       reloadSource?: DaemonConfigReloadSource;
       startupPersisted?: PersistedConfig;
       speech?: SpeechSettingsOwner;
@@ -638,6 +640,7 @@ export class DaemonConfigStore {
     this.paseoHome = paseoHome;
     this.logger = getLogger(logger);
     this.relayEnabledMutable = options.relayEnabledMutable ?? true;
+    this.installedWorkerProviders = options.installedWorkerProviders;
     this.reloadSource = options.reloadSource;
     this.speechOwner = options.speech;
     this.startupPersisted = options.startupPersisted ?? loadPersistedConfig(paseoHome, this.logger);
@@ -650,7 +653,19 @@ export class DaemonConfigStore {
   }
 
   public get(): MutableDaemonConfig {
-    return this.current;
+    return this.withEffectiveProviders(this.current);
+  }
+
+  private withEffectiveProviders(config: MutableDaemonConfig): MutableDaemonConfig {
+    if (!this.installedWorkerProviders) return config;
+    // Keep installed defaults in the effective view, never in the persisted overrides.
+    const providers = Object.fromEntries(
+      this.installedWorkerProviders.map((id) => {
+        const override = config.providers?.[id];
+        return [id, { ...override, enabled: override?.enabled !== false }];
+      }),
+    );
+    return { ...config, providers };
   }
 
   public patch(
@@ -728,7 +743,7 @@ export class DaemonConfigStore {
       speechPatch === undefined &&
       !profilesStaleOnDisk
     ) {
-      return this.current;
+      return this.get();
     }
 
     const { previous: persistedBeforePatch, knownNext } = await this.persistConfig(
@@ -747,7 +762,7 @@ export class DaemonConfigStore {
     this.lastKnownPersisted = knownNext;
     if (speechChanged) this.speechOwner?.apply(knownNext);
 
-    return this.current;
+    return this.get();
   }
 
   private readSpeech(
@@ -929,6 +944,8 @@ export class DaemonConfigStore {
     if (isEqualValue(this.current, next) && changeDetails.removedProviders.length === 0) return;
 
     const previous = this.current;
+    const effectiveNext = this.withEffectiveProviders(next);
+    const effectivePrevious = this.withEffectiveProviders(previous);
     const appliedFieldChanges: AppliedFieldChange[] = [];
     const applyRollbacks: ConfigApplyRollback[] = [];
     this.current = next;
@@ -946,7 +963,7 @@ export class DaemonConfigStore {
         }
       }
       for (const listener of this.applyListeners) {
-        applyRollbacks.push(listener(next, previous, changeDetails));
+        applyRollbacks.push(listener(effectiveNext, effectivePrevious, changeDetails));
       }
     } catch (error) {
       this.current = previous;
@@ -978,7 +995,7 @@ export class DaemonConfigStore {
 
     for (const listener of this.changeListeners) {
       try {
-        listener(next, changeDetails);
+        listener(effectiveNext, changeDetails);
       } catch (error) {
         this.logger?.info({ error }, "Daemon config change notification failed");
       }

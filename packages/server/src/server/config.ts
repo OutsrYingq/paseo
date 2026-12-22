@@ -1,4 +1,4 @@
-import { configurationEnvironment } from "./config-environment.js";
+import { configurationEnvironment, resolvePaseoAdmissionConfig } from "./config-environment.js";
 import { DEFAULT_DAEMON_PORT } from "./daemon-config-layout.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -718,6 +718,7 @@ export function resolveConfigFromPersisted(
     deprecatedConfigWarnings: collectDeprecatedConfigWarnings(env, persisted),
     webUi: resolveWebUiConfig(paseoHome, env, cli, persisted),
     auth: resolveAuthConfig(env, persisted),
+    paseoAdmission: resolvePaseoAdmissionConfig(options?.env ?? process.env),
     openai,
     speech,
     voiceLlmProvider: voiceLlm.provider,

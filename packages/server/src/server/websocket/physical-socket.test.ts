@@ -35,6 +35,23 @@ test("inbound activity renews a claimed lease", () => {
   expect(lease.listExpired()).toEqual([]);
 });
 
+test("a responsive transport survives an application timeout and an unanswered probe expires", () => {
+  let now = 0;
+  const lease = new ApplicationSocketLease<object>(() => now);
+  const socket = {};
+  lease.claim(socket);
+  now += APPLICATION_SOCKET_LEASE_MS;
+  expect(lease.listExpired()).toEqual([socket]);
+  expect(lease.beginProbe(socket)).toBe(true);
+  lease.acknowledgeProbe(socket);
+  expect(lease.listExpired()).toEqual([]);
+
+  now += APPLICATION_SOCKET_LEASE_MS;
+  expect(lease.beginProbe(socket)).toBe(true);
+  expect(lease.listExpired()).toEqual([socket]);
+  expect(lease.beginProbe(socket)).toBe(false);
+});
+
 test("an application ping claims a socket lease", () => {
   let now = 0;
   const lease = new ApplicationSocketLease<object>(() => now);

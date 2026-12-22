@@ -1,4 +1,5 @@
 import type { Server as HttpServer } from "node:http";
+import type { Server as HttpsServer } from "node:https";
 import { createServer, isIPv4, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 
@@ -93,7 +94,7 @@ function parseExtra(address: string) {
   return target;
 }
 
-export function createExtraListeners(http: HttpServer, retryMs = 2_000) {
+export function createExtraListeners(http: HttpServer | HttpsServer, retryMs = 2_000) {
   const active = new Map<string, ReturnType<typeof open>>();
   function open(address: string) {
     const { port, host } = parseExtra(address);
@@ -224,7 +225,7 @@ function mainTailscaleEndpoint(main: ListenTarget | null, addresses: readonly st
 }
 
 export function createDaemonListeners(options: {
-  http: HttpServer;
+  http: HttpServer | HttpsServer;
   listen: string;
   overridden: boolean;
   retryMs?: number;

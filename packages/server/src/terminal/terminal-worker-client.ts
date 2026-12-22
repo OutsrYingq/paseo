@@ -1,6 +1,6 @@
 import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { createConnection } from "node:net";
+import { createConnection, type Socket } from "node:net";
 import { attachFramedSocket, type FramedSocket } from "./terminal-worker-frames.js";
 import {
   TERMINAL_WORKER_PROTOCOL_VERSION,
@@ -22,6 +22,8 @@ export interface TerminalWorkerConnection {
   disconnect(): void;
   on(event: "message", listener: (message: TerminalWorkerToParentMessage) => void): this;
   on(event: "close", listener: () => void): this;
+  off(event: "message", listener: (message: TerminalWorkerToParentMessage) => void): this;
+  off(event: "close", listener: () => void): this;
 }
 
 export class TerminalWorkerConnectError extends Error {
@@ -70,7 +72,8 @@ function isHelloAck(message: unknown): message is TerminalWorkerHelloAck {
     typeof message === "object" &&
     message !== null &&
     (message as { type?: unknown }).type === "helloAck" &&
-    typeof (message as { pid?: unknown }).pid === "number"
+    typeof (message as { pid?: unknown }).pid === "number" &&
+    typeof (message as { protocolVersion?: unknown }).protocolVersion === "number"
   );
 }
 
@@ -83,9 +86,17 @@ export function connectTerminalWorker(input: {
   secret: string;
   timeoutMs?: number;
 }): Promise<TerminalWorkerConnection> {
-  const timeoutMs = input.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const socket = createConnection(input.socketPath);
+  return authenticateTerminalWorkerSocket(socket, input.secret, input.socketPath, input.timeoutMs);
+}
+
+export function authenticateTerminalWorkerSocket(
+  socket: Socket,
+  secret: string,
+  endpoint: string,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+): Promise<TerminalWorkerConnection> {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(input.socketPath);
     let connection: SocketTerminalWorkerConnection | null = null;
     let settled = false;
     const fail = (error: Error) => {
@@ -98,7 +109,7 @@ export function connectTerminalWorker(input: {
     const timer = setTimeout(() => {
       fail(
         new TerminalWorkerConnectError(
-          `Terminal worker at ${input.socketPath} did not answer within ${timeoutMs}ms`,
+          `Terminal worker at ${endpoint} did not answer within ${timeoutMs}ms`,
         ),
       );
     }, timeoutMs);
@@ -121,7 +132,7 @@ export function connectTerminalWorker(input: {
     socket.on("error", (error) => {
       fail(
         new TerminalWorkerConnectError(
-          `Cannot connect to terminal worker at ${input.socketPath}: ${error.message}`,
+          `Cannot connect to terminal worker at ${endpoint}: ${error.message}`,
           { cause: error },
         ),
       );
@@ -129,18 +140,20 @@ export function connectTerminalWorker(input: {
     socket.once("close", () => {
       fail(
         new TerminalWorkerConnectError(
-          `Terminal worker at ${input.socketPath} closed the connection during authentication`,
+          `Terminal worker at ${endpoint} closed the connection during authentication`,
         ),
       );
     });
-    socket.once("connect", () => {
+    const sendHello = () => {
       const hello: TerminalWorkerHello = {
         type: "hello",
-        secret: input.secret,
+        secret,
         protocolVersion: TERMINAL_WORKER_PROTOCOL_VERSION,
       };
       framed.send(hello);
-    });
+    };
+    if (socket.connecting) socket.once("connect", sendHello);
+    else sendHello();
   });
 }
 

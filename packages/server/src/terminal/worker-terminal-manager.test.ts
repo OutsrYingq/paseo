@@ -826,6 +826,37 @@ it.each([
   },
 );
 
+it("invokes onWorkerReattached after reconnecting and adopting terminals", async () => {
+  const first = new FakeTerminalWorker();
+  const recovered = new FakeTerminalWorker();
+  recovered.send = (message, callback) => {
+    recovered.sentMessages.push(message);
+    callback(null);
+    if (message.type === "listTerminals") {
+      queueMicrotask(() => {
+        recovered.emitWorkerMessage({
+          type: "response",
+          requestId: message.requestId,
+          ok: true,
+          result: [],
+        });
+      });
+    }
+    return true;
+  };
+  const reattached: unknown[] = [];
+  manager = createWorkerTerminalManager({
+    worker: first,
+    reconnect: async () => recovered,
+    onWorkerReattached: (worker) => reattached.push(worker),
+  });
+
+  first.disconnect();
+  await waitForCondition(() => reattached.length === 1, 2_000);
+  expect(reattached).toEqual([recovered]);
+  expect(recovered.sentMessages.some((message) => message.type === "listTerminals")).toBe(true);
+});
+
 it.skipIf(isPlatform("win32"))("keeps a manual title when bash sets a title after cd", async () => {
   const cwd = createTrackedTempDir("worker-terminal-manager-manual-title-");
   // Bash reports the resolved path (e.g. /private/var on macOS) in $PWD.

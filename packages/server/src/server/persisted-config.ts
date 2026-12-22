@@ -9,6 +9,7 @@ import {
 } from "./daemon-config-layout.js";
 
 import { BUNDLED_FORMER_ACP_PROVIDERS } from "./agent/former-acp-providers.js";
+import { BUILTIN_TOOL_METADATA } from "./agent/tools/tool-metadata.js";
 import {
   AgentProviderRuntimeSettingsMapSchema,
   migrateProviderSettings,
@@ -203,6 +204,37 @@ const AgentMetadataGenerationSchema = z
 
 const BUILTIN_PROVIDER_IDS = ["claude", "codex", "copilot", "opencode", "pi", "omp"] as const;
 
+const BROWSER_TOOL_NAMES = Object.entries(BUILTIN_TOOL_METADATA)
+  .filter(([, meta]) => meta.group === "browser")
+  .map(([name]) => name);
+
+function migrateLegacyWorkerBrowser(entry: Record<string, unknown>): Record<string, unknown> {
+  const paseoTools = configRecord(entry.paseoTools);
+  if (!paseoTools || !Object.hasOwn(paseoTools, "workerBrowser")) return entry;
+  const { workerBrowser, ...restPaseoTools } = paseoTools;
+  if (typeof workerBrowser !== "boolean") return entry;
+  if (workerBrowser === false) {
+    const existing = Array.isArray(restPaseoTools.disabledTools)
+      ? restPaseoTools.disabledTools
+      : restPaseoTools.disabledTools === undefined
+        ? []
+        : null;
+    return {
+      ...entry,
+      paseoTools: {
+        ...restPaseoTools,
+        ...(existing !== null
+          ? { disabledTools: Array.from(new Set([...existing, ...BROWSER_TOOL_NAMES])) }
+          : {}),
+      },
+    };
+  }
+  return {
+    ...entry,
+    paseoTools: restPaseoTools,
+  };
+}
+
 function isLegacyProviderEntry(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return false;
@@ -232,6 +264,13 @@ function normalizeAgentProviders(value: unknown): unknown {
       ...overrides,
       ...(command !== undefined && !usesDefaultCommand ? { command } : {}),
     };
+  }
+
+  for (const [providerId, providerValue] of Object.entries(rawProviders)) {
+    const entry = configRecord(providerValue);
+    if (entry) {
+      rawProviders[providerId] = migrateLegacyWorkerBrowser(entry);
+    }
   }
 
   const hasLegacyEntries = Object.values(rawProviders).some((entry) =>

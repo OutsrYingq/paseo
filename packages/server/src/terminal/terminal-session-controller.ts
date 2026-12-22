@@ -94,6 +94,7 @@ export interface TerminalSessionControllerOptions {
   isScriptTerminal?: (terminal: TerminalSession) => boolean;
   subscribeTerminalMetadata?: (listener: () => void) => () => void;
   listTerminalWorkspaceRefs?: () => Promise<readonly TerminalWorkspaceRef[]>;
+  requireRegisteredWorkspace?: boolean;
   listTerminalWorkspaceRoots?: () => Promise<readonly string[]>;
   // Drives the snapshot catch-up fallback: a keeping-up client reports ~0 and
   // keeps streaming; a backed-up client trips the snapshot path. Defaults to a
@@ -214,6 +215,39 @@ export class TerminalSessionController {
     if (!isTerminalMessage(msg)) {
       return undefined;
     }
+    if (
+      this.options.requireRegisteredWorkspace &&
+      (msg.type === "list_terminals_request" || msg.type === "subscribe_terminals_request")
+    ) {
+      return this.dispatchRegisteredWorkspaceMessage(msg, ownership);
+    }
+    return this.dispatchTerminalMessage(msg, ownership);
+  }
+
+  private async dispatchRegisteredWorkspaceMessage(
+    msg: ListTerminalsRequest | SubscribeTerminalsRequest,
+    ownership: SessionDelivery,
+  ): Promise<void> {
+    await this.requireRegisteredWorkspace(msg.workspaceId, msg.cwd);
+    await this.dispatchTerminalMessage(msg, ownership);
+  }
+
+  private async requireRegisteredWorkspace(workspaceId?: string, cwd?: string): Promise<void> {
+    if (
+      !workspaceId ||
+      !(await this.listTerminalWorkspaceRefs()).some(
+        (workspace) =>
+          workspace.workspaceId === workspaceId && (cwd === undefined || workspace.cwd === cwd),
+      )
+    ) {
+      throw new Error("Worker terminal requires a matching active workspace ID and directory");
+    }
+  }
+
+  private dispatchTerminalMessage(
+    msg: TerminalDispatchableMessage,
+    ownership: SessionDelivery,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "subscribe_terminals_request":
         return this.handleSubscribeTerminalsRequest(msg, ownership);
@@ -589,6 +623,9 @@ export class TerminalSessionController {
         return;
       }
 
+      if (this.options.requireRegisteredWorkspace) {
+        await this.requireRegisteredWorkspace(msg.workspaceId, msg.cwd);
+      }
       const workspaceId = msg.workspaceId ?? (await this.resolveLegacyTerminalWorkspaceId(msg.cwd));
       if (!workspaceId) {
         this.emit({
@@ -1236,6 +1273,6 @@ export class TerminalSessionController {
   }
 }
 
-function isTerminalMessage(msg: SessionInboundMessage): msg is TerminalDispatchableMessage {
+export function isTerminalMessage(msg: SessionInboundMessage): msg is TerminalDispatchableMessage {
   return TERMINAL_MESSAGE_TYPES.has(msg.type as TerminalDispatchableMessage["type"]);
 }

@@ -22,6 +22,7 @@ import {
   savePersistedConfig,
   savePersistedConfigAsync,
 } from "./persisted-config.js";
+import { BUILTIN_TOOL_METADATA } from "./agent/tools/tool-metadata.js";
 import { PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "./private-files.js";
 
 const MODE_MASK = 0o777;
@@ -1151,6 +1152,56 @@ test("loadPersistedConfig normalizes legacy mistral-vibe ACP entry in memory wit
     });
     // Disk file remains untouched so rolling back to an older daemon preserves extends: "acp".
     expect(readFileSync(path.join(home, "config.json"), "utf8")).toBe(originalRaw);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadPersistedConfig migrates legacy provider paseoTools.workerBrowser into disabledTools", () => {
+  const home = createTempHome();
+  try {
+    const browserTools = Object.entries(BUILTIN_TOOL_METADATA)
+      .filter(([, meta]) => meta.group === "browser")
+      .map(([name]) => name);
+    expect(browserTools.length).toBeGreaterThan(0);
+
+    writeFileSync(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        agents: {
+          providers: {
+            codex: {
+              paseoTools: {
+                enabled: true,
+                disabledTools: ["list_hosts", browserTools[0]],
+                workerBrowser: false,
+              },
+            },
+            omp: {
+              paseoTools: {
+                workerBrowser: true,
+              },
+            },
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const loaded = loadPersistedConfig(home);
+    const providers = loaded.agents?.providers as
+      | Record<string, { paseoTools?: Record<string, unknown> }>
+      | undefined;
+
+    expect(providers?.codex?.paseoTools).toEqual({
+      enabled: true,
+      disabledTools: ["list_hosts", ...browserTools],
+    });
+    expect(providers?.codex?.paseoTools).not.toHaveProperty("workerBrowser");
+
+    expect(providers?.omp?.paseoTools).toEqual({});
+    expect(providers?.omp?.paseoTools).not.toHaveProperty("workerBrowser");
+    expect(providers?.omp?.paseoTools?.disabledTools).toBeUndefined();
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
