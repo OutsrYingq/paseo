@@ -101,6 +101,175 @@ test("keeps the draft Fast control hidden when OMP does not report Fast state", 
   expect(runtime.latestSession().closed).toBe(true);
 });
 
+test("deduplicates concurrent listControls probes and caches within TTL", async () => {
+  vi.useFakeTimers();
+  try {
+    const runtime = new FakeOmp();
+    let releaseStart: (() => void) | undefined;
+    const origStart = runtime.startSession.bind(runtime);
+    vi.spyOn(runtime, "startSession").mockImplementation(async (input) => {
+      if (runtime.recordedLaunches.length === 0) {
+        await new Promise<void>((resolve) => {
+          releaseStart = resolve;
+        });
+      }
+      return origStart(input);
+    });
+    runtime.queueSessionSetup((session) => {
+      session.state = { ...session.state, fastModeEnabled: false, fastModeActive: false };
+    });
+    const client = new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime,
+    });
+
+    const p1 = client.listControls({
+      provider: "omp",
+      cwd: "/workspace",
+      model: "opencode-go/deepseek-v4.1-flash",
+      thinkingOptionId: "low",
+    });
+    const p2 = client.listControls({
+      provider: "omp",
+      cwd: "/workspace",
+      model: "opencode-go/deepseek-v4.1-flash",
+      thinkingOptionId: "high",
+      providerOptions: { fast_mode: true },
+    });
+    releaseStart?.();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(runtime.recordedLaunches).toHaveLength(1);
+    expect(runtime.recordedLaunches[0]).toMatchObject({ cwd: "/workspace", noSession: true });
+    expect(r1.options).toEqual({ fast_mode: false });
+    expect(r2.options).toEqual({ fast_mode: true });
+
+    // Sequential call within TTL reuses cached probe without starting OMP again.
+    const r3 = await client.listControls({
+      provider: "omp",
+      cwd: "/workspace",
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+    expect(runtime.recordedLaunches).toHaveLength(1);
+    expect(r3.options).toEqual({ fast_mode: false });
+
+    // Explicit invalidation forces a fresh probe.
+    runtime.queueSessionSetup((session) => {
+      session.state = { ...session.state, fastModeEnabled: true, fastModeActive: true };
+    });
+    client.invalidateControlsCache();
+    const r4 = await client.listControls({
+      provider: "omp",
+      cwd: "/workspace",
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+    expect(runtime.recordedLaunches).toHaveLength(2);
+    expect(r4.options).toEqual({ fast_mode: true });
+
+    // After TTL expiry, another probe runs.
+    runtime.queueSessionSetup((session) => {
+      session.state = { ...session.state, fastModeEnabled: false, fastModeActive: false };
+    });
+    vi.advanceTimersByTime(60_001);
+    const r5 = await client.listControls({
+      provider: "omp",
+      cwd: "/workspace",
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+    expect(runtime.recordedLaunches).toHaveLength(3);
+    expect(r5.options).toEqual({ fast_mode: false });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("does not cache failed listControls probes", async () => {
+  const runtime = new FakeOmp();
+  const origStart = runtime.startSession.bind(runtime);
+  let calls = 0;
+  vi.spyOn(runtime, "startSession").mockImplementation(async (input) => {
+    calls += 1;
+    if (calls === 1) throw new Error("transient bridge failure");
+    return origStart(input);
+  });
+  runtime.queueSessionSetup((session) => {
+    session.state = { ...session.state, fastModeEnabled: false, fastModeActive: false };
+  });
+  const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+  await expect(
+    client.listControls({ provider: "omp", cwd: process.cwd(), model: "openai-codex/gpt-5.6-sol" }),
+  ).rejects.toThrow("transient bridge failure");
+
+  const recovered = await client.listControls({
+    provider: "omp",
+    cwd: process.cwd(),
+    model: "openai-codex/gpt-5.6-sol",
+  });
+  expect(calls).toBe(2);
+  expect(recovered.controls).toHaveLength(1);
+});
+
+test("invalidates controls cache and in-flight probes on applyOptions and explicit invalidation", async () => {
+  const runtime = new FakeOmp();
+  let releaseFirstProbe!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirstProbe = resolve;
+  });
+  let notifyFirstStarted!: () => void;
+  const firstStarted = new Promise<void>((resolve) => {
+    notifyFirstStarted = resolve;
+  });
+  const origStart = runtime.startSession.bind(runtime);
+  let probeCount = 0;
+  vi.spyOn(runtime, "startSession").mockImplementation(async (input) => {
+    const session = await origStart(input);
+    if (input.noSession) {
+      probeCount += 1;
+      if (probeCount === 1) {
+        notifyFirstStarted();
+        await firstGate;
+      }
+    }
+    return session;
+  });
+  runtime.queueSessionSetup((session) => {
+    session.state = { ...session.state, fastModeEnabled: false, fastModeActive: false };
+  });
+  const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+  const cfg = { provider: "omp", cwd: process.cwd(), model: "openai-codex/gpt-5.6-sol" };
+
+  // Start a probe, invalidate while it is in flight, then launch a fresh probe that must not reuse the stale one.
+  const staleProbe = client.listControls(cfg);
+  await firstStarted;
+  client.invalidateControlsCache();
+  runtime.queueSessionSetup((session) => {
+    session.state = { ...session.state, fastModeEnabled: true, fastModeActive: true };
+  });
+  const freshProbe = client.listControls(cfg);
+  releaseFirstProbe();
+
+  await expect(staleProbe).resolves.toMatchObject({ options: { fast_mode: false } });
+  await expect(freshProbe).resolves.toMatchObject({ options: { fast_mode: true } });
+  expect(probeCount).toBe(2);
+
+  // Toggling fast_mode via applyOptions on a live session invalidates cached draft controls.
+  runtime.queueSessionSetup((session) => {
+    session.state = { ...session.state, fastModeEnabled: true, fastModeActive: true };
+    session.fastModeResult = { enabled: false, active: false };
+  });
+  const liveSession = await client.createSession(cfg);
+  onTestFinished(() => liveSession.close());
+  await liveSession.applyOptions?.({ fast_mode: false });
+
+  runtime.queueSessionSetup((session) => {
+    session.state = { ...session.state, fastModeEnabled: false, fastModeActive: false };
+  });
+  const afterToggle = await client.listControls(cfg);
+  expect(probeCount).toBe(3);
+  expect(afterToggle.options).toEqual({ fast_mode: false });
+});
+
 test("an idle follow-up is submitted as a prompt so OMP can start a turn", async () => {
   const runtime = new FakeOmp();
   const client = new OmpAgentClient({ logger: createTestLogger(), runtime });

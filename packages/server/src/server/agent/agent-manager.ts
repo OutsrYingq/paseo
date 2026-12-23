@@ -1631,6 +1631,7 @@ export class AgentManager {
       );
       this.providerAvailabilityCache.delete(provider);
       this.providerAvailabilityInFlight.delete(provider);
+      this.clients.get(provider)?.invalidateControlsCache?.();
       return;
     }
 
@@ -1648,6 +1649,9 @@ export class AgentManager {
     }
     this.providerAvailabilityCache.clear();
     this.providerAvailabilityInFlight.clear();
+    for (const client of this.clients.values()) {
+      client.invalidateControlsCache?.();
+    }
   }
 
   updateProviderRegistry(input: {
