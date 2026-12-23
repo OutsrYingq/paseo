@@ -10377,9 +10377,55 @@ export class Session {
     }
   }
 
+  private async handleWorkerProjectGithubCloneRequest(
+    request: Extract<SessionInboundMessage, { type: "project.github.clone.request" }>,
+  ): Promise<void> {
+    let repo = "GitHub repository";
+    let checkoutPath: string | null = null;
+    try {
+      const git = this.logicalHost?.workspaceGit;
+      if (!git) throw new Error("Worker GitHub clone is unavailable");
+      const cloned = await git.cloneGithubProject(request);
+      repo = cloned.repo;
+      checkoutPath = cloned.checkoutPath;
+      const register = () => {
+        workerAdmission.getStore()?.assertAllowed();
+        return this.workspaceProvisioning.findOrCreateProjectForDirectory(cloned.checkoutPath, {
+          workerGit: true,
+        });
+      };
+      const organization = this.logicalHost?.workspaceOrganization;
+      const project = organization
+        ? await organization.withProjectRecords(register)
+        : await register();
+      this.emit({
+        type: "project.github.clone.response",
+        payload: {
+          requestId: request.requestId,
+          repo,
+          checkoutPath,
+          project: await this.buildProjectDescriptor(project),
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "project.github.clone.response",
+        payload: {
+          requestId: request.requestId,
+          repo,
+          checkoutPath,
+          project: null,
+          error: error instanceof Error ? error.message : "Failed to clone GitHub repo",
+        },
+      });
+    }
+  }
+
   private async handleProjectGithubCloneRequest(
     request: Extract<SessionInboundMessage, { type: "project.github.clone.request" }>,
   ): Promise<void> {
+    if (this.workerHost) return this.handleWorkerProjectGithubCloneRequest(request);
     let normalizedRepo = request.repo;
     let checkoutPath: string | null = null;
     try {

@@ -11,6 +11,7 @@ import type { WorkerBridgeTarget } from "./logical-host-config.js";
 import { workerBridgeAgent } from "./worker-bridge-tls.js";
 
 const TIMEOUT_MS = 10_000;
+const CLONE_TIMEOUT_MS = 295_000;
 const MAX_FILE_BYTES = 1_048_576;
 const MAX_ENTRIES = 512;
 // Bounds the encoded listing as well as the number of decoded entries.
@@ -35,6 +36,7 @@ const STATUS_ERRORS = {
   413: "Worker workspace response exceeds its limit",
   500: "Worker workspace I/O failed",
   503: "Worker bridge unavailable",
+  504: "Worker Git clone timed out",
 } as const;
 
 export class WorkerWorkspaceReadError extends Error {
@@ -124,6 +126,7 @@ export interface WorkerWorkspaceGitCapabilities {
   worktrees: boolean;
   diff: boolean;
   switchBranch: boolean;
+  clone: boolean;
 }
 
 export function probeWorkerWorkspaceGitCapabilities(
@@ -142,6 +145,7 @@ export function probeWorkerWorkspaceGitCapabilities(
         worktrees: response.headers["x-ap-workspace-worktrees"] === "1",
         diff: response.headers["x-ap-workspace-git-diff"] === "1",
         switchBranch: response.headers["x-ap-workspace-git-switch-branch"] === "1",
+        clone: response.headers["x-ap-workspace-git-clone"] === "1",
       };
     },
   );
@@ -161,7 +165,11 @@ export async function probeWorkerWorkspaceWorktrees(
 
 export function requestWorkerWorkspaceGit(
   target: WorkerBridgeTarget,
-  input: { operation: string; cwd: string; project: string } & Record<string, unknown>,
+  input: (
+    | { operation: "clone"; cwd: string; url: string; project?: never }
+    | { operation: string; cwd: string; project: string }
+  ) &
+    Record<string, unknown>,
   signal: AbortSignal,
 ): Promise<unknown> {
   const body = JSON.stringify({ ...input, podUid: target.podUid });
@@ -172,9 +180,18 @@ export function requestWorkerWorkspaceGit(
   return requestWorkerWorkspace(
     target,
     "/v1/workspace/git",
-    { method: "POST", cwd: input.cwd, signal, body },
+    {
+      method: "POST",
+      cwd: input.cwd,
+      signal,
+      body,
+      ...(input.operation === "clone" ? { timeoutMs: CLONE_TIMEOUT_MS } : {}),
+    },
     async (response) => {
-      if (response.statusCode === 404) {
+      if (input.operation === "clone" && response.statusCode === 504) {
+        throw new WorkerWorkspaceReadError(504);
+      }
+      if (response.statusCode === 404 && input.operation !== "clone") {
         throw new WorkerWorkspaceGitUnavailableError();
       }
       if (response.statusCode === 422) {
@@ -317,7 +334,7 @@ async function requestWorkerWorkspace<T>(
     | "/v1/workspace/file"
     | "/v1/workspace/directory"
     | "/v1/workspace/git",
-  location: { cwd: string; signal: AbortSignal } & (
+  location: { cwd: string; signal: AbortSignal; timeoutMs?: number } & (
     | { method: "GET"; path: string; maxBytes?: number }
     | { method: "HEAD" }
     | { method: "POST"; name: string }
@@ -339,7 +356,8 @@ async function requestWorkerWorkspace<T>(
     url.searchParams.set("name", location.name);
   }
 
-  const signal = AbortSignal.any([location.signal, AbortSignal.timeout(TIMEOUT_MS)]);
+  const deadline = AbortSignal.timeout(location.timeoutMs ?? TIMEOUT_MS);
+  const signal = AbortSignal.any([location.signal, deadline]);
   let response: IncomingMessage | undefined;
   try {
     const agent = await workerBridgeAgent(target, signal);
@@ -372,6 +390,9 @@ async function requestWorkerWorkspace<T>(
       cause instanceof WorkerWorkspaceGitUnavailableError
     )
       throw cause;
+    if (location.timeoutMs !== undefined && deadline.aborted && !location.signal.aborted) {
+      throw new WorkerWorkspaceReadError(504);
+    }
     throw new WorkerWorkspaceReadError(503, undefined, { cause });
   } finally {
     if (location.method !== "HEAD" && response && !response.readableEnded) response.destroy();

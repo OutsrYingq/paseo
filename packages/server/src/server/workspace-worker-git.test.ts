@@ -96,6 +96,7 @@ test("WorkerWorkspaceGit probes capabilities once on legacy 204 or deterministic
     expect(git.existingWorktreesAvailable).toBe(false);
     expect(git.diffAvailable).toBe(false);
     expect(git.switchBranchAvailable).toBe(false);
+    expect(git.cloneAvailable).toBe(false);
 
     // After transient failure, next hello retries probing.
     bridgeMode = "legacy";
@@ -104,6 +105,13 @@ test("WorkerWorkspaceGit probes capabilities once on legacy 204 or deterministic
     expect(git.existingWorktreesAvailable).toBe(true);
     expect(git.diffAvailable).toBe(false);
     expect(git.switchBranchAvailable).toBe(false);
+
+    expect(git.cloneAvailable).toBe(false);
+    await expect(
+      workerAdmission.run(authority, () =>
+        git.cloneGithubProject({ repo: "example/repo", targetDirectory: "~" }),
+      ),
+    ).rejects.toThrow("Update the Worker image to clone GitHub repositories");
 
     // Sticky once a valid 204 response is received: must NOT re-probe on every hello.
     await workerAdmission.run(authority, () => git.probeCapabilities());

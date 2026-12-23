@@ -3045,6 +3045,7 @@ export class VoiceAssistantWebSocketServer {
         ...(logicalHost.workspaceGit?.diffAvailable
           ? { diffSubscription: true, checkoutDiffAll: true, checkoutRefresh: true }
           : {}),
+        ...(logicalHost.workspaceGit?.cloneAvailable ? { projectGithubClone: true } : {}),
         explicitEventSubscriptions: true,
         stableProjectIdentity: true,
         workspaceSortTimes: true,

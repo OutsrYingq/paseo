@@ -5,6 +5,7 @@ import type {
   SessionInboundMessage,
 } from "@getpaseo/protocol/messages";
 import { validateBranchSlug } from "@getpaseo/protocol/branch-slug";
+import { parseGitHubRemoteUrl } from "@getpaseo/protocol/git-remote";
 import {
   PaseoConfigSchema,
   type PaseoMetadataGeneration,
@@ -13,6 +14,7 @@ import { z } from "zod";
 import { MAX_PASEO_CONFIG_BYTES } from "../utils/paseo-config-file.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import { workerAdmission } from "./paseo-admission.js";
+import { resolveWorkerProjectDirectory } from "./project-directory-service.js";
 import type { CreateWorktreeWorkspaceInput } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import {
   probeWorkerWorkspaceGitCapabilities,
@@ -183,6 +185,7 @@ export class WorkerWorkspaceGit implements Pick<
   existingWorktreesAvailable = false;
   diffAvailable = false;
   switchBranchAvailable = false;
+  cloneAvailable = false;
   private capabilitiesProbed = false;
   private capabilitiesProbe?: Promise<void>;
 
@@ -212,6 +215,7 @@ export class WorkerWorkspaceGit implements Pick<
       this.existingWorktreesAvailable = capabilities.worktrees;
       this.diffAvailable = capabilities.diff;
       this.switchBranchAvailable = capabilities.switchBranch;
+      this.cloneAvailable = capabilities.clone;
       this.capabilitiesProbed = true;
     } catch (error) {
       const deterministic =
@@ -220,7 +224,80 @@ export class WorkerWorkspaceGit implements Pick<
       this.existingWorktreesAvailable = false;
       this.diffAvailable = false;
       this.switchBranchAvailable = false;
+      this.cloneAvailable = false;
     }
+  }
+
+  async cloneGithubProject(input: {
+    repo: string;
+    targetDirectory: string;
+    cloneProtocol?: "https" | "ssh";
+  }): Promise<{ repo: string; checkoutPath: string }> {
+    if (input.cloneProtocol === "ssh") {
+      throw new Error("Worker GitHub clone only supports HTTPS");
+    }
+    const raw = input.repo.trim();
+    const remote = raw.includes(":") ? raw : `https://github.com/${raw}`;
+    // The shared parser drops userinfo, port, query and fragment. Check the source first.
+    const identity =
+      /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)/i.test(remote) &&
+      !/[?#\\]/.test(remote)
+        ? parseGitHubRemoteUrl(remote)
+        : null;
+    if (
+      !identity ||
+      !/^[a-zA-Z0-9-]+$/.test(identity.owner) ||
+      !/^[a-zA-Z0-9._-]+$/.test(identity.name) ||
+      [".", "..", ".git", ".paseo-worktrees"].includes(identity.name.toLowerCase())
+    ) {
+      throw new Error(
+        "Enter a GitHub repository as owner/repo or a GitHub URL without credentials",
+      );
+    }
+    const { repo, name } = identity;
+    const cwd = resolveWorkerProjectDirectory(input.targetDirectory.trim());
+    const checkoutPath = posix.join(cwd, name);
+
+    const runtime = this.host.getWorkerRuntime();
+    const authority = workerAdmission.getStore();
+    if (!runtime || authority?.host !== this.host) {
+      throw new Error("Worker workspace Git requires a current admission");
+    }
+    await this.probeCapabilities();
+    if (!this.cloneAvailable) {
+      throw new WorkerWorkspaceGitUnavailableError(
+        "Update the Worker image to clone GitHub repositories",
+      );
+    }
+
+    const target = await runtime.resolveTarget();
+    let response: unknown;
+    try {
+      response = await requestWorkerWorkspaceGit(
+        target,
+        { operation: "clone", cwd, url: `https://github.com/${repo}.git` },
+        authority.signal,
+      );
+    } catch (error) {
+      if (error instanceof WorkerWorkspaceReadError) {
+        if (error.status === 404) {
+          throw new Error(`Parent directory not found: ${cwd}`, { cause: error });
+        }
+        if (error.gitErrorCode === "destination_exists") {
+          throw new Error(`Checkout path already exists: ${checkoutPath}`, { cause: error });
+        }
+        if (error.gitErrorCode === "clone_failed") {
+          throw new Error("Worker failed to clone GitHub repository", { cause: error });
+        }
+      }
+      throw error;
+    }
+    const result = z.object({ isGit: z.literal(true), repoRoot: z.string() }).safeParse(response);
+    if (!result.success || result.data.repoRoot !== checkoutPath) {
+      throw new Error("Invalid Worker Git clone response");
+    }
+    authority.assertAllowed();
+    return { repo, checkoutPath };
   }
 
   private findManagedOwner(
