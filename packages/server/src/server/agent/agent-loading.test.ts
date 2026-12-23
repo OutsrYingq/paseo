@@ -1221,3 +1221,78 @@ test("loadAgentHistory serves stored Worker native timelines without spawning pr
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("loadWorkerAgentSession flushes newly materialized Codex thread persistence instead of rejecting live session", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-codex-live-flush-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClient("codex");
+  let savedThreadId: string | null = null;
+  let emitStreamEvent: ((event: import("./agent-sdk-types.js").AgentStreamEvent) => void) | null =
+    null;
+  const codexClient: AgentClient = {
+    provider: "codex",
+    capabilities: base.capabilities,
+    createSession: async (config, launchContext, options) => {
+      const session = await base.createSession(config, launchContext, options);
+      const origSubscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        emitStreamEvent = callback;
+        return origSubscribe(callback);
+      };
+      session.describePersistence = () =>
+        savedThreadId ? { provider: "codex", sessionId: savedThreadId } : null;
+      session.getRuntimeInfo = async () => ({
+        provider: "codex",
+        sessionId: savedThreadId,
+        modeId: null,
+        model: null,
+      });
+      return session;
+    },
+    resumeSession: base.resumeSession.bind(base),
+    fetchCatalog: base.fetchCatalog.bind(base),
+    isAvailable: base.isAvailable.bind(base),
+  };
+  const manager = new AgentManager({
+    clients: { codex: codexClient },
+    registry: storage,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/project",
+    logger,
+  });
+
+  const agentId = "00000000-0000-4000-8000-000000000705";
+  try {
+    await manager.createAgent({ provider: "codex", cwd: "/workspace/project" }, agentId, {
+      workspaceId: "wks_1",
+    });
+    expect((await storage.get(agentId))?.persistence).toBeNull();
+
+    // Simulate Codex materializing its thread on first turn and calling loadWorkerAgentSession immediately without manual flush.
+    savedThreadId = "thread-materialized-1";
+    emitStreamEvent?.({
+      type: "thread_started",
+      provider: "codex",
+      sessionId: savedThreadId,
+    });
+
+    const loaded = await manager.loadWorkerAgentSession(agentId, { purpose: "interactive" });
+    expect(loaded.persistence?.sessionId).toBe(savedThreadId);
+    expect((await storage.get(agentId))?.persistence?.sessionId).toBe(savedThreadId);
+
+    // A genuine handle mismatch on disk must still fail closed.
+    const stored = await storage.get(agentId);
+    await storage.upsert({
+      ...stored!,
+      persistence: { provider: "codex", sessionId: "thread-other" },
+    });
+    await expect(
+      manager.loadWorkerAgentSession(agentId, { purpose: "interactive" }),
+    ).rejects.toThrow("Live agent no longer matches its saved native session");
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    await manager.flush().catch(() => undefined);
+    await storage.flush().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});

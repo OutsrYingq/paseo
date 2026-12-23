@@ -3809,7 +3809,9 @@ export class AgentManager {
 
   private async readWorkerAgentRecord(agentId: string): Promise<StoredAgentRecord> {
     if (!this.resolveWorkerWorkspaceCwd) throw new Error("Worker runtime is unavailable");
-    const record = await this.requireRegistry().get(agentId);
+    const registry = this.requireRegistry();
+    await registry.flush?.(agentId);
+    const record = await registry.get(agentId);
     if (
       !record ||
       record.internal ||
@@ -3844,6 +3846,16 @@ export class AgentManager {
     if (existing) {
       if (options?.resumeOverrides) {
         throw new Error("Cannot apply resume overrides to an open agent");
+      }
+      if (
+        !record.persistence &&
+        existing.persistence != null &&
+        !existing.internal &&
+        existing.workspaceId === record.workspaceId &&
+        existing.provider === record.provider
+      ) {
+        await this.persistSnapshot(existing);
+        record = await this.readWorkerAgentRecord(agentId);
       }
       if (
         existing.internal ||
