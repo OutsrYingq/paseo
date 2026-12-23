@@ -81,6 +81,7 @@ export class OmpHistoryMapper {
     private readonly hooks: OmpHistoryMapperHooks = {},
     private readonly bridgedTools: ReadonlyMap<string, McpToolIdentity> = new Map(),
     private readonly blobDirectory?: string,
+    private readonly options?: { renderToolResultImages?: boolean },
   ) {}
 
   async mapMessages(messages: readonly OmpAgentMessage[]): Promise<AgentStreamEvent[]> {
@@ -243,6 +244,9 @@ export class OmpHistoryMapper {
         tracked,
       ),
     };
+    if (this.options?.renderToolResultImages === false) {
+      return [event];
+    }
     return [
       event,
       ...(await renderOmpToolResultImages({

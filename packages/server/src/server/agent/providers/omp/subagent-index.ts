@@ -21,6 +21,8 @@ interface OmpSubagentState {
 export class OmpSubagentIndex {
   private readonly statesByParent = new WeakMap<object, Map<string, OmpSubagentState>>();
 
+  constructor(private readonly options?: { renderToolResultImages?: boolean }) {}
+
   handleLifecycle(parent: object, payload: OmpSubagentLifecyclePayload): AgentStreamEvent[] {
     const state = this.stateFor(parent, payload.id, payload.agent);
     state.title = payload.agent || state.title;
@@ -94,7 +96,14 @@ export class OmpSubagentIndex {
       resolvedModel: null,
       toolCallId: null,
       status: "running",
-      mapper: new OmpHistoryMapper("omp", [], OMP_HISTORY_MAPPER_HOOKS),
+      mapper: new OmpHistoryMapper(
+        "omp",
+        [],
+        OMP_HISTORY_MAPPER_HOOKS,
+        undefined,
+        undefined,
+        this.options,
+      ),
     };
     states.set(id, state);
     this.statesByParent.set(parent, states);

@@ -9718,9 +9718,17 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       order.push("hold");
       return true;
     });
-    const rewind = vi.fn(async () => {
-      order.push("rewind");
-    });
+    const rewind = vi.fn(
+      async (
+        _agentId: string,
+        _messageId: string,
+        _mode: string,
+        options?: { holdQueuedMessages?: () => Promise<void> },
+      ) => {
+        await options?.holdQueuedMessages?.();
+        order.push("rewind");
+      },
+    );
     let archivedWorkspace = false;
     const session = createSessionForTest({
       messages,

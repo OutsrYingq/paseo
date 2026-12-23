@@ -3771,4 +3771,51 @@ test("Worker OMP does not materialize tool result images into Central global pas
         (event.item.text ?? "").includes("paseo-attachments"),
     ),
   ).toBe(false);
+
+  // Worker OMP streamHistory() preserves user messageIds for rewind settlement and skips image materialization.
+  native.branchMessages = [{ entryId: "entry-u1", text: "take a screenshot" }];
+  native.messages = [
+    { role: "user", content: "take a screenshot" },
+    {
+      role: "toolResult",
+      toolCallId: "shot-1",
+      toolName: "browser_screenshot",
+      content: [
+        { type: "text", text: "Captured viewport PNG screenshot" },
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=",
+        },
+      ],
+      isError: false,
+    },
+  ];
+  const historyEvents: Array<{
+    type: string;
+    item?: { type?: string; text?: string; messageId?: string };
+  }> = [];
+  for await (const event of session.streamHistory()) {
+    historyEvents.push(
+      event as { type: string; item?: { type?: string; text?: string; messageId?: string } },
+    );
+  }
+  expect(historyEvents).toContainEqual(
+    expect.objectContaining({
+      type: "timeline",
+      item: expect.objectContaining({
+        type: "user_message",
+        text: "take a screenshot",
+        messageId: "entry-u1",
+      }),
+    }),
+  );
+  expect(
+    historyEvents.some(
+      (event) =>
+        event.type === "timeline" &&
+        event.item?.type === "assistant_message" &&
+        (event.item.text ?? "").includes("paseo-attachments"),
+    ),
+  ).toBe(false);
 });

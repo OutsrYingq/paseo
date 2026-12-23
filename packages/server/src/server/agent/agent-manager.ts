@@ -7469,7 +7469,12 @@ export class AgentManager {
     return iterator.done ? null : iterator.value;
   }
 
-  async rewind(agentId: string, messageId: string, mode: RewindMode): Promise<void> {
+  async rewind(
+    agentId: string,
+    messageId: string,
+    mode: RewindMode,
+    options?: { holdQueuedMessages?: () => Promise<void> },
+  ): Promise<void> {
     let agent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(agent.session)) {
       agent = await this.ensureInteractiveSession(agentId);
@@ -7490,6 +7495,7 @@ export class AgentManager {
       else await this.timeline.assertRewindTargetInActiveSegment(scope, messageId);
       providerMessageId = await this.resolveRewindTarget(agentId, messageId);
       if (mode !== "files") intent = await this.timeline.beginRewind(scope, messageId);
+      if (options?.holdQueuedMessages) await options.holdQueuedMessages();
       if (!heldFromCall) await this.cancelAgentRunBefore(agentId, "rewind");
     } catch (error) {
       if (intent) await this.timeline.abandonRewind(scope, intent.id);
@@ -7512,6 +7518,14 @@ export class AgentManager {
           await this.persistRewoundSession(agent);
         }
       } finally {
+        if (options?.holdQueuedMessages) {
+          await options.holdQueuedMessages().catch((error: unknown) => {
+            this.logger.warn(
+              { err: error, agentId },
+              "Failed to re-hold queued messages before releasing rewind lock",
+            );
+          });
+        }
         this.runs.settleForegroundRun(agentId, lock.token);
       }
       // Reloading takes the agent's lifecycle lane, so it runs after the rewind releases the run.

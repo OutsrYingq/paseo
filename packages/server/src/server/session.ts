@@ -6983,20 +6983,30 @@ export class Session {
           logger: this.sessionLogger,
           requirePersistence: true,
         });
-        const delivery = this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
-        let holdPersisted = true;
-        if ("holdRecipient" in delivery && typeof delivery.holdRecipient === "function") {
-          holdPersisted = await delivery.holdRecipient(msg.agentId);
-        }
-        await this.agentQueue.flush({ agentId: msg.agentId });
-        if (!holdPersisted) {
-          throw new Error(
-            "Cannot rewind because pausing queued messages could not be durably persisted",
-          );
-        }
       }
+      const holdQueuedMessages = this.workerHost
+        ? async () => {
+            const delivery =
+              this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
+            let holdPersisted = true;
+            if ("holdRecipient" in delivery && typeof delivery.holdRecipient === "function") {
+              holdPersisted = await delivery.holdRecipient(msg.agentId);
+            }
+            await this.agentQueue.flush({ agentId: msg.agentId });
+            if (!holdPersisted) {
+              throw new Error(
+                "Cannot rewind because pausing queued messages could not be durably persisted",
+              );
+            }
+          }
+        : undefined;
       this.rewindInitiators.set(msg.agentId, source);
-      await this.agentManager.rewind(msg.agentId, msg.messageId, msg.mode);
+      await this.agentManager.rewind(
+        msg.agentId,
+        msg.messageId,
+        msg.mode,
+        holdQueuedMessages ? { holdQueuedMessages } : undefined,
+      );
       this.emitForSource(
         {
           type: "agent.rewind.response",
@@ -7341,15 +7351,18 @@ export class Session {
         });
         return;
       }
-      const agent =
-        !stored?.archivedAt &&
-        ((existing && (!this.workerHost || !existing.internal)) || (!this.workerHost && stored))
-          ? await ensureAgentLoaded(agentId, {
-              agentManager: this.agentManager,
-              agentStorage: this.agentStorage,
-              logger: this.sessionLogger,
-            })
-          : null;
+      let agent: ManagedAgent | null = null;
+      if (!stored?.archivedAt) {
+        if (this.workerHost) {
+          agent = existing && !existing.internal ? existing : null;
+        } else if (existing || stored) {
+          agent = await ensureAgentLoaded(agentId, {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            logger: this.sessionLogger,
+          });
+        }
+      }
 
       if (agent?.session?.listCommands) {
         const commands = dedupeSlashCommands(await agent.session.listCommands());
