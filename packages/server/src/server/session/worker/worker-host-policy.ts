@@ -42,8 +42,7 @@ export const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"]
 };
 
 // Explicitly excludes unadapted v0.22.2 requests (agent.provider.switch.request,
-// agent.unarchive.request, agent.archive.sync.request,
-// workspace.archive.inspect/list/sync.request, agent.provider_subagents.archive.request,
+// workspace.archive.inspect.request, agent.provider_subagents.archive.request,
 // daemon.auth.password.set.request, daemon.clients.list.request, mcp_server.*, plugin.*).
 export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
   "file.upload.request": true,
@@ -64,6 +63,8 @@ export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"],
   "workspace.clear_attention.request": true,
   "workspace.mark_unread.request": true,
   archive_workspace_request: true,
+  "workspace.archive.list.request": true,
+  "workspace.archive.sync.request": true,
   "workspace.archive.undo.request": true,
   "workspace.recovery.inspect.request": true,
   "workspace.recovery.restore.request": true,
@@ -88,6 +89,8 @@ export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"],
   refresh_scoped_active_agent_request: true,
   directory_suggestions_request: true,
   archive_agent_request: true,
+  "agent.unarchive.request": true,
+  "agent.archive.sync.request": true,
   set_agent_model_request: true,
   set_agent_mode_request: true,
   set_agent_thinking_request: true,

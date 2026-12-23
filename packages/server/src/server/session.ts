@@ -5024,6 +5024,13 @@ export class Session {
       if ((!preRecord && !preLiveAgent) || preLiveAgent?.internal || preRecord?.internal) {
         throw new Error(`Unknown agent '${agentId}'`);
       }
+      if (this.workerHost) {
+        const workspaceId = preRecord?.workspaceId ?? preLiveAgent?.workspaceId;
+        if (!workspaceId || this.workspaceRegistry.isPublicationDeferred(workspaceId)) {
+          throw new Error("Worker agent requires an active workspace");
+        }
+        requireWorkerWorkspacePath(await this.workspaceRegistry.get(workspaceId), "interactive");
+      }
 
       await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
       const record = await this.agentStorage.get(agentId);

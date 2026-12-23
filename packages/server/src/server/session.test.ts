@@ -9828,4 +9828,195 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       await session.cleanup();
     }
   });
+
+  test("worker host supports archive list/sync and unarchive while guarding archived workspaces and excluding archive inspect", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-worker-archive-sync-"));
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      agentMessages: runtime.agentMessages,
+      workspaceRegistry: host.workspaces as unknown as SessionForTestOptions["workspaceRegistry"],
+      projectRegistry: {
+        list: () => host.projects.list(),
+        get: (id: string) => host.projects.get(id),
+      },
+      messages,
+    });
+    const source = {};
+    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, source, "0.22.2");
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    const request = (message: SessionInboundMessage) =>
+      workerAdmission.run(authority, () => session.handleMessage(message, source));
+    const now = "2026-04-01T00:00:00.000Z";
+    const activeWorkspaceId = "wks_active";
+    const archivedWorkspaceId = "wks_archived";
+    const activeWsAgentId = "00000000-0000-4000-8000-000000000891";
+    const archivedWsAgentId = "00000000-0000-4000-8000-000000000892";
+    try {
+      await host.projects.upsert({
+        projectId: "proj-1",
+        rootPath: "/workspace/demo",
+        displayName: "demo",
+        kind: "non_git",
+        archivedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.workspaces.upsert({
+        workspaceId: activeWorkspaceId,
+        projectId: "proj-1",
+        cwd: "/workspace/demo",
+        kind: "directory",
+        displayName: "active",
+        archivedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.workspaces.upsert({
+        workspaceId: archivedWorkspaceId,
+        projectId: "proj-1",
+        cwd: "/workspace/demo-old",
+        kind: "directory",
+        displayName: "archived",
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.agents.upsert({
+        id: activeWsAgentId,
+        provider: "omp",
+        cwd: "/workspace/demo",
+        workspaceId: activeWorkspaceId,
+        title: "Archived in active workspace",
+        config: {},
+        persistence: {
+          provider: "omp",
+          sessionId: "omp-a",
+          nativeHandle: "/run/omp-data/omp/sessions/omp-a.jsonl",
+        },
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      await host.agents.upsert({
+        id: archivedWsAgentId,
+        provider: "omp",
+        cwd: "/workspace/demo-old",
+        workspaceId: archivedWorkspaceId,
+        title: "Archived in archived workspace",
+        config: {},
+        persistence: {
+          provider: "omp",
+          sessionId: "omp-b",
+          nativeHandle: "/run/omp-data/omp/sessions/omp-b.jsonl",
+        },
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+
+      // workspace.archive.inspect.request stays unavailable (local backing inspection).
+      await request({
+        type: "workspace.archive.inspect.request",
+        requestId: "arch-inspect",
+        workspaceId: activeWorkspaceId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "arch-inspect", code: "unavailable" },
+      });
+
+      // workspace.archive.list.request returns the host-scoped archived workspace.
+      await request({
+        type: "workspace.archive.list.request",
+        requestId: "arch-list",
+        limit: 20,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "workspace.archive.list.response",
+        payload: {
+          requestId: "arch-list",
+          workspaces: [expect.objectContaining({ workspaceId: archivedWorkspaceId })],
+        },
+      });
+
+      // workspace.archive.sync.request & agent.archive.sync.request succeed on Worker Host.
+      await request({
+        type: "workspace.archive.sync.request",
+        requestId: "ws-arch-sync",
+        args: {},
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "workspace.archive.sync.response",
+        payload: { requestId: "ws-arch-sync", error: null },
+      });
+
+      await request({
+        type: "agent.archive.sync.request",
+        requestId: "ag-arch-sync",
+        args: { workspaceId: activeWorkspaceId },
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.archive.sync.response",
+        payload: { requestId: "ag-arch-sync", error: null },
+      });
+
+      // Unarchiving an OMP agent inside an archived workspace is rejected.
+      await request({
+        type: "agent.unarchive.request",
+        requestId: "unarch-blocked",
+        agentId: archivedWsAgentId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.unarchive.response",
+        payload: {
+          requestId: "unarch-blocked",
+          agentId: archivedWsAgentId,
+          error: expect.any(String),
+        },
+      });
+      expect((await host.agents.get(archivedWsAgentId))?.archivedAt).toBe(now);
+
+      // Unarchiving an OMP agent inside an active workspace succeeds.
+      await request({
+        type: "agent.unarchive.request",
+        requestId: "unarch-ok",
+        agentId: activeWsAgentId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.unarchive.response",
+        payload: { requestId: "unarch-ok", agentId: activeWsAgentId, error: null },
+      });
+      expect((await host.agents.get(activeWsAgentId))?.archivedAt).toBeNull();
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
