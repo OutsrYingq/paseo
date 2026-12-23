@@ -2735,8 +2735,23 @@ export class VoiceAssistantWebSocketServer {
       pending.admission = resolved.admission;
       return true;
     } catch (error) {
-      if (!this.logicalHosts)
+      if (!this.logicalHosts) {
         pending.connectionLogger.error({ err: error }, "Failed to resolve hello credential");
+      } else if (!(error instanceof AdmissionError)) {
+        pending.connectionLogger.error(
+          { err: error, host: pending.identity.host },
+          "Failed to admit Worker hello",
+        );
+      } else if (
+        error.code === "invalid_response" ||
+        error.code === "incompatible_admission_protocol" ||
+        error.code === "temporarily_unavailable"
+      ) {
+        pending.connectionLogger.warn(
+          { code: error.code, host: pending.identity.host },
+          "Worker hello admission failed",
+        );
+      }
       if (this.pendingConnections.get(ws) === pending) {
         this.clearPendingConnection(ws);
         const failure = this.logicalHosts ? this.workerAdmissionCloseReason(error) : null;
@@ -2995,9 +3010,21 @@ export class VoiceAssistantWebSocketServer {
               workspacePinning: true,
               workspaceMarkUnread: true,
               workspaceArchiveUndo: true,
+              workspaceArchiveList: true,
+              archiveHeads: true,
+              archivedAgentsFilter: true,
+              unarchiveAgent: true,
               workspaceRecovery: true,
               agentHistorySearch: true,
               agentTimelinePromptIndex: true,
+              rewind: true,
+              timelineRewindOperations: true,
+              providerSubagents: true,
+              projectedSubagentTimeline: true,
+              providerSubagentNesting: true,
+              providerSubagentArchive: true,
+              agentBackgroundWork: true,
+              agentBackgroundWorkStop: true,
               agentConfigApply: true,
               providerOptionControls: true,
               providersSnapshot: true,

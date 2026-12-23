@@ -628,8 +628,15 @@ test("legacy workerBrowser=false migrates to disabledTools and persists across r
     const ompPolicy = resolvePaseoToolPolicy("omp", host.configStore.get().providers);
     expect(isPaseoToolEnabled(codexPolicy, "browser_list_tabs")).toBe(false);
     expect(isPaseoToolEnabled(codexPolicy, "browser_click")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_navigate")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_reload")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_back")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_forward")).toBe(false);
+    expect(isPaseoToolEnabled(codexPolicy, "browser_screenshot")).toBe(false);
     expect(isPaseoToolEnabled(codexPolicy, "list_profiles")).toBe(true);
     expect(isPaseoToolEnabled(ompPolicy, "browser_list_tabs")).toBe(true);
+    expect(isPaseoToolEnabled(ompPolicy, "browser_navigate")).toBe(true);
+    expect(isPaseoToolEnabled(ompPolicy, "browser_screenshot")).toBe(true);
 
     // Client writes attempting to set retired workerBrowser are rejected strictly.
     expect(() =>

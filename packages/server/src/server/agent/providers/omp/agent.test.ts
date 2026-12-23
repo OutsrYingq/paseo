@@ -114,9 +114,9 @@ test("an idle follow-up is submitted as a prompt so OMP can start a turn", async
   ]);
 });
 
-test("OMP ready timeout defaults to 20 seconds and RPC timeout overrides both", () => {
+test("OMP ready timeout defaults to 45 seconds and RPC timeout overrides both", () => {
   expect(resolveOmpProviderOptions({}).runtimeOptions).toMatchObject({
-    readyTimeoutMs: 20_000,
+    readyTimeoutMs: 45_000,
     rpcTimeoutMs: 60_000,
   });
   expect(resolveOmpProviderOptions({ rpcTimeoutMs: 90_000 }).runtimeOptions).toMatchObject({
@@ -3700,4 +3700,122 @@ test("Worker OMP resume fallback probe retries without noSkills/noTitle on legac
       model: "openai/gpt-5.4",
     },
   ]);
+});
+
+test("Worker OMP does not materialize tool result images into Central global paseo-attachments", async () => {
+  const runtime = new FakeOmp();
+  const start = vi
+    .spyOn(OmpCliRuntime.prototype, "startSession")
+    .mockImplementation((input) => runtime.startSession(input));
+  onTestFinished(() => start.mockRestore());
+
+  const client = new OmpAgentClient({
+    logger: createTestLogger(),
+    launchWorker: () => {
+      throw new Error("unexpected launch");
+    },
+  });
+  const session = await client.createSession(
+    { provider: "omp", cwd: "/workspace/project" },
+    { agentId: "worker-omp-screenshot" },
+  );
+  onTestFinished(() => session.close());
+
+  const emitted: Array<{ type: string; item?: { type?: string; text?: string } }> = [];
+  const unsubscribe = session.subscribe((event) => {
+    emitted.push(event as { type: string; item?: { type?: string; text?: string } });
+  });
+  onTestFinished(() => unsubscribe());
+
+  const native = runtime.sessions.at(-1)!;
+  native.emit({
+    type: "tool_execution_start",
+    toolCallId: "shot-1",
+    toolName: "browser_screenshot",
+    args: { browserId: "11111111-1111-4111-8111-111111111111" },
+  });
+  native.emit({
+    type: "tool_execution_end",
+    toolCallId: "shot-1",
+    toolName: "browser_screenshot",
+    result: {
+      content: [
+        { type: "text", text: "Captured viewport PNG screenshot" },
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=",
+        },
+      ],
+    },
+    isError: false,
+  });
+
+  await vi.waitFor(() =>
+    expect(
+      emitted.some(
+        (event) =>
+          event.type === "timeline" &&
+          event.item?.type === "tool_call" &&
+          (event.item as { status?: string }).status === "completed",
+      ),
+    ).toBe(true),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  expect(
+    emitted.some(
+      (event) =>
+        event.type === "timeline" &&
+        event.item?.type === "assistant_message" &&
+        (event.item.text ?? "").includes("paseo-attachments"),
+    ),
+  ).toBe(false);
+
+  // Worker OMP streamHistory() preserves user messageIds for rewind settlement and skips image materialization.
+  native.branchMessages = [{ entryId: "entry-u1", text: "take a screenshot" }];
+  native.messages = [
+    { role: "user", content: "take a screenshot" },
+    {
+      role: "toolResult",
+      toolCallId: "shot-1",
+      toolName: "browser_screenshot",
+      content: [
+        { type: "text", text: "Captured viewport PNG screenshot" },
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=",
+        },
+      ],
+      isError: false,
+    },
+  ];
+  const historyEvents: Array<{
+    type: string;
+    item?: { type?: string; text?: string; messageId?: string };
+  }> = [];
+  for await (const event of session.streamHistory()) {
+    historyEvents.push(
+      event as { type: string; item?: { type?: string; text?: string; messageId?: string } },
+    );
+  }
+  expect(historyEvents).toContainEqual(
+    expect.objectContaining({
+      type: "timeline",
+      item: expect.objectContaining({
+        type: "user_message",
+        text: "take a screenshot",
+        messageId: "entry-u1",
+      }),
+    }),
+  );
+  expect(
+    historyEvents.some(
+      (event) =>
+        event.type === "timeline" &&
+        event.item?.type === "assistant_message" &&
+        (event.item.text ?? "").includes("paseo-attachments"),
+    ),
+  ).toBe(false);
 });

@@ -113,11 +113,13 @@ import {
   withStoredClaudePromptSnapshot,
 } from "./persistence-hooks.js";
 import {
+  AgentNotFoundError,
   ensureAgentLoaded,
   ensureUnarchivedAgentLoaded,
   loadAgentHistory,
   type AgentHistorySource,
 } from "./agent/agent-loading.js";
+import { RewindCapabilityError } from "./agent/rewind/rewind.js";
 import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
@@ -149,6 +151,7 @@ import { sendWorkerMessage } from "./worker-message-send.js";
 import { workerAdmission } from "./paseo-admission.js";
 import {
   checkWorkerTextUpload,
+  normalizeWorkerUploadFileName,
   workerDocumentBlock,
   workerDocumentText,
 } from "./agent/worker-text-input.js";
@@ -4634,10 +4637,12 @@ export class Session {
         return this.handleProjectIconGetRequest(msg.projectId, msg.requestId);
       case "file_download_token_request":
         return this.workspaceFilesSession.handleFileDownloadTokenRequest(msg);
-      case "file.upload.request":
+      case "file.upload.request": {
+        let uploadMsg = msg;
         if (this.workerHost) {
+          const fileName = normalizeWorkerUploadFileName(msg.fileName);
           try {
-            checkWorkerTextUpload(msg.fileName, msg.size);
+            checkWorkerTextUpload(fileName, msg.size);
           } catch (err) {
             this.emit({
               type: "file.upload.response",
@@ -4645,9 +4650,17 @@ export class Session {
             });
             return;
           }
+          if (fileName !== msg.fileName) {
+            uploadMsg = { ...msg, fileName };
+          }
         }
-        this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery, this.workerHost);
+        this.workspaceFilesSession.handleFileUploadRequest(
+          uploadMsg,
+          this.delivery,
+          this.workerHost,
+        );
         return undefined;
+      }
       default:
         return undefined;
     }
@@ -5010,6 +5023,13 @@ export class Session {
       const preLiveAgent = this.agentManager.getAgent(agentId);
       if ((!preRecord && !preLiveAgent) || preLiveAgent?.internal || preRecord?.internal) {
         throw new Error(`Unknown agent '${agentId}'`);
+      }
+      if (this.workerHost) {
+        const workspaceId = preRecord?.workspaceId ?? preLiveAgent?.workspaceId;
+        if (!workspaceId || this.workspaceRegistry.isPublicationDeferred?.(workspaceId)) {
+          throw new Error("Worker agent requires an active workspace");
+        }
+        requireWorkerWorkspacePath(await this.workspaceRegistry.get(workspaceId), "interactive");
       }
 
       await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
@@ -6936,15 +6956,57 @@ export class Session {
     source?: object,
   ): Promise<void> {
     try {
-      if (this.workerHost) {
-        throw new Error("Timeline rewind is unavailable on a Worker Host");
-      }
       assertNotApConversationAction(
         await this.apConversations.readStoredApAgent(this.agentStorage, msg.agentId),
         "rewind",
       );
+      if (this.workerHost) {
+        if (msg.mode !== "conversation") {
+          throw new RewindCapabilityError(msg.mode);
+        }
+        const record = await this.agentStorage.get(msg.agentId);
+        const live = this.agentManager.getAgent(msg.agentId);
+        if ((!record && !live) || record?.internal || live?.internal) {
+          throw new AgentNotFoundError(msg.agentId);
+        }
+        if (record?.archivedAt) {
+          throw new Error(`Agent is archived: ${msg.agentId}`);
+        }
+        const workspaceId = record?.workspaceId ?? live?.workspaceId;
+        if (!workspaceId || this.workspaceRegistry.isPublicationDeferred?.(workspaceId)) {
+          throw new Error("Worker agent requires an active workspace");
+        }
+        requireWorkerWorkspacePath(await this.workspaceRegistry.get(workspaceId), "interactive");
+        await ensureUnarchivedAgentLoaded(msg.agentId, {
+          agentManager: this.agentManager,
+          agentStorage: this.agentStorage,
+          logger: this.sessionLogger,
+          requirePersistence: true,
+        });
+      }
+      const holdQueuedMessages = this.workerHost
+        ? async () => {
+            const delivery =
+              this.logicalHost?.getWorkerRuntime()?.agentMessages ?? this.agentMessages;
+            let holdPersisted = true;
+            if ("holdRecipient" in delivery && typeof delivery.holdRecipient === "function") {
+              holdPersisted = await delivery.holdRecipient(msg.agentId);
+            }
+            await this.agentQueue.flush({ agentId: msg.agentId });
+            if (!holdPersisted) {
+              throw new Error(
+                "Cannot rewind because pausing queued messages could not be durably persisted",
+              );
+            }
+          }
+        : undefined;
       this.rewindInitiators.set(msg.agentId, source);
-      await this.agentManager.rewind(msg.agentId, msg.messageId, msg.mode);
+      await this.agentManager.rewind(
+        msg.agentId,
+        msg.messageId,
+        msg.mode,
+        holdQueuedMessages ? { holdQueuedMessages } : undefined,
+      );
       this.emitForSource(
         {
           type: "agent.rewind.response",
@@ -7289,19 +7351,47 @@ export class Session {
         });
         return;
       }
-      const agent =
-        !stored?.archivedAt &&
-        ((existing && (!this.workerHost || !existing.internal)) ||
-          (stored && (!this.workerHost || !stored.internal)))
-          ? await ensureAgentLoaded(agentId, {
-              agentManager: this.agentManager,
-              agentStorage: this.agentStorage,
-              logger: this.sessionLogger,
-            })
-          : null;
+      let agent: ManagedAgent | null = null;
+      if (!stored?.archivedAt) {
+        if (this.workerHost) {
+          agent = existing && !existing.internal ? existing : null;
+        } else if (existing || stored) {
+          agent = await ensureAgentLoaded(agentId, {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            logger: this.sessionLogger,
+          });
+        }
+      }
 
       if (agent?.session?.listCommands) {
         const commands = dedupeSlashCommands(await agent.session.listCommands());
+        this.emit({
+          type: "list_commands_response",
+          payload: {
+            agentId,
+            commands,
+            error: null,
+            requestId,
+          },
+        });
+        return;
+      }
+
+      if (!agent && this.workerHost && stored && !stored.archivedAt && !stored.internal) {
+        const commands = dedupeSlashCommands(
+          await this.agentManager.listDraftCommands({
+            provider: stored.provider,
+            cwd: stored.cwd,
+            ...((stored.lastModeId ?? stored.config?.modeId)
+              ? { modeId: stored.lastModeId ?? stored.config?.modeId ?? undefined }
+              : {}),
+            ...(stored.config?.model ? { model: stored.config.model } : {}),
+            ...(stored.config?.thinkingOptionId
+              ? { thinkingOptionId: stored.config.thinkingOptionId }
+              : {}),
+          }),
+        );
         this.emit({
           type: "list_commands_response",
           payload: {
@@ -11364,31 +11454,47 @@ export class Session {
    * Provider children are part of their parent's history: a stored parent, archived or not, is
    * read without resuming its provider.
    */
-  private async loadProviderSubagentParent(parentAgentId: string): Promise<void> {
-    const source = await loadAgentHistory(parentAgentId, {
-      agentManager: this.agentManager,
-      agentStorage: this.agentStorage,
-      logger: this.sessionLogger,
-      purpose: "history",
-    });
-    if (source.kind === "stored" && source.record.internal) {
+  private async loadProviderSubagentParent(parentAgentId: string): Promise<"ap" | "native"> {
+    if (this.workerHost) {
+      const apAgent = await this.apConversations.readApConversationAgent(
+        this.workerHost,
+        this.agentStorage,
+        parentAgentId,
+      );
+      if (apAgent) {
+        if (apAgent.internal) {
+          throw new Error(`Unknown agent '${parentAgentId}'`);
+        }
+        return "ap";
+      }
+    }
+    const source = await this.resolveAgentHistorySource(parentAgentId);
+    if (
+      (source.kind === "stored" && source.record.internal) ||
+      (source.kind === "live" && source.agent.internal)
+    ) {
       throw new Error(`Unknown agent '${parentAgentId}'`);
     }
+    return "native";
   }
 
   private async handleProviderSubagentListRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.provider_subagents.list.request" }>,
   ): Promise<void> {
     try {
-      await this.loadProviderSubagentParent(msg.parentAgentId);
+      const parentKind = await this.loadProviderSubagentParent(msg.parentAgentId);
+      const subagents =
+        parentKind === "ap"
+          ? []
+          : await this.agentManager.listProviderSubagents(msg.parentAgentId, {
+              includeArchived: msg.includeArchived === true,
+            });
       this.emit({
         type: "agent.provider_subagents.list.response",
         payload: {
           requestId: msg.requestId,
           parentAgentId: msg.parentAgentId,
-          subagents: await this.agentManager.listProviderSubagents(msg.parentAgentId, {
-            includeArchived: msg.includeArchived === true,
-          }),
+          subagents,
           error: null,
         },
       });
@@ -11409,14 +11515,16 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.provider_subagents.archive.request" }>,
   ): Promise<void> {
     try {
-      await this.loadProviderSubagentParent(msg.parentAgentId);
-      const { archived, skippedIds } = await this.agentManager.archiveProviderSubagents(
-        msg.parentAgentId,
-        {
-          ...(msg.subagentIds !== undefined ? { subagentIds: msg.subagentIds } : {}),
-          ...(msg.parentSubagentId !== undefined ? { parentSubagentId: msg.parentSubagentId } : {}),
-        },
-      );
+      const parentKind = await this.loadProviderSubagentParent(msg.parentAgentId);
+      const { archived, skippedIds } =
+        parentKind === "ap"
+          ? { archived: [], skippedIds: [] }
+          : await this.agentManager.archiveProviderSubagents(msg.parentAgentId, {
+              ...(msg.subagentIds !== undefined ? { subagentIds: msg.subagentIds } : {}),
+              ...(msg.parentSubagentId !== undefined
+                ? { parentSubagentId: msg.parentSubagentId }
+                : {}),
+            });
       this.emit({
         type: "agent.provider_subagents.archive.response",
         payload: {
@@ -11705,11 +11813,11 @@ export class Session {
   ): Promise<void> {
     const direction: AgentTimelineFetchDirection = msg.direction ?? (msg.cursor ? "after" : "tail");
     try {
-      await this.loadProviderSubagentParent(msg.parentAgentId);
-      const descriptor = await this.agentManager.getProviderSubagent(
-        msg.parentAgentId,
-        msg.subagentId,
-      );
+      const parentKind = await this.loadProviderSubagentParent(msg.parentAgentId);
+      const descriptor =
+        parentKind === "ap"
+          ? null
+          : await this.agentManager.getProviderSubagent(msg.parentAgentId, msg.subagentId);
       if (!descriptor) {
         throw new Error("Provider subagent not found");
       }
@@ -11859,6 +11967,7 @@ export class Session {
       agentManager: this.agentManager,
       agentStorage: this.agentStorage,
       logger: this.sessionLogger,
+      requirePersistence: this.workerHost,
     });
     const stored = await this.agentStorage.get(agentId);
     if (stored && !stored.title && !stored.lastUserMessageAt) {

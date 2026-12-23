@@ -34,8 +34,11 @@ import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 
-function createTestServer(httpServer: HTTPServer, logicalHosts: CentralWorkerHosts) {
-  const logger = pino({ level: "silent" });
+function createTestServer(
+  httpServer: HTTPServer,
+  logicalHosts: CentralWorkerHosts,
+  logger: pino.Logger = pino({ level: "silent" }),
+) {
   const workspaceFileObserver = new FileObserver();
   const projectConfigStore = new ProjectConfigStore({
     fileObserver: workspaceFileObserver,
@@ -412,9 +415,21 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       workspacePinning: true,
       workspaceMarkUnread: true,
       workspaceArchiveUndo: true,
+      workspaceArchiveList: true,
+      archiveHeads: true,
+      archivedAgentsFilter: true,
+      unarchiveAgent: true,
       workspaceRecovery: true,
       agentHistorySearch: true,
       agentTimelinePromptIndex: true,
+      rewind: true,
+      timelineRewindOperations: true,
+      providerSubagents: true,
+      projectedSubagentTimeline: true,
+      providerSubagentNesting: true,
+      providerSubagentArchive: true,
+      agentBackgroundWork: true,
+      agentBackgroundWorkStop: true,
       agentConfigApply: true,
       providerOptionControls: true,
       providersSnapshot: true,
@@ -440,15 +455,8 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       "daemonToolsConfig",
       "uploadedImageAttachments",
       "providerSwitching",
-      "timelineRewindOperations",
-      "rewind",
       "projectlessWorkspaces",
       "workspaceArchiveWarnings",
-      "workspaceArchiveList",
-      "archiveHeads",
-      "archivedAgentsFilter",
-      "unarchiveAgent",
-      "providerSubagentArchive",
       "mcpServer",
       "mcpServerOAuth",
       "daemonPasswordManagement",
@@ -582,6 +590,84 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       expect(result.closed.code).toBe(1013);
       expect(result.closed.reason).toMatch(expectedReason);
     }
+  } finally {
+    for (const socket of sockets) {
+      socket.terminate();
+    }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});
+
+test("logs unexpected Worker hello admission failures without leaking credentials", async () => {
+  const root = await createTempDir("paseo-worker-hello-error-log-");
+  const errorLogs: Array<{ bindings: Record<string, unknown>; msg: string }> = [];
+  const baseLogger = pino({ level: "silent" });
+  const captureLogger = {
+    child(bindings: Record<string, unknown>) {
+      const child = baseLogger.child(bindings);
+      const origError = child.error.bind(child);
+      child.error = ((obj: unknown, msg?: string, ...args: unknown[]) => {
+        errorLogs.push({
+          bindings: typeof obj === "object" && obj !== null ? (obj as Record<string, unknown>) : {},
+          msg: typeof msg === "string" ? msg : String(obj),
+        });
+        return origError(obj as never, msg as never, ...(args as never[]));
+      }) as typeof child.error;
+      return child;
+    },
+  };
+  const logger = Object.assign(Object.create(baseLogger), captureLogger) as pino.Logger;
+
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => {
+      throw new Error('Invalid persisted config: providers: Unrecognized key: "omp"');
+    }),
+    root,
+    baseLogger,
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts, logger);
+  const sockets: WebSocket[] = [];
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+
+    const sock = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { Host: "worker-bad-cfg.test" },
+    });
+    sockets.push(sock);
+    await new Promise<void>((resolve, reject) => {
+      sock.once("open", () => resolve());
+      sock.once("error", reject);
+    });
+    const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+      sock.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    sock.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: 1,
+        clientId: "bad-cfg-client",
+        clientType: "browser",
+        auth: { kind: "password", password: "super-secret-password" },
+        capabilities: { [CLIENT_CAPS.evolvableHelloRejection]: true },
+      }),
+    );
+
+    const result = await closed;
+    expect(result.code).toBe(1013);
+    expect(result.reason).toBe("Worker is unavailable. Try again shortly.");
+    expect(errorLogs).toHaveLength(1);
+    expect(errorLogs[0]?.msg).toBe("Failed to admit Worker hello");
+    expect(errorLogs[0]?.bindings.host).toBe("worker-bad-cfg.test");
+    expect(String((errorLogs[0]?.bindings.err as Error | undefined)?.message)).toContain(
+      "Unrecognized key",
+    );
+    expect(JSON.stringify(errorLogs)).not.toContain("super-secret-password");
   } finally {
     for (const socket of sockets) {
       socket.terminate();

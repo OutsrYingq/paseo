@@ -834,7 +834,7 @@ export class OmpAgentSession implements AgentSession {
   private manualCompactionRunning = false;
   private autoCompactionEnabled: boolean | undefined;
   private commandCache: AgentSlashCommand[] | null = null;
-  private readonly subagentIndex = new OmpSubagentIndex();
+  private readonly subagentIndex: OmpSubagentIndex;
   private readonly subagentCardTracker: OmpSubagentCardTracker;
   private lastTodoItem: Extract<AgentTimelineItem, { type: "todo" }> | null = null;
   private readonly mountNotices: OmpMountNoticeLedgers;
@@ -901,6 +901,7 @@ export class OmpAgentSession implements AgentSession {
     this.runtimeSettings = options.runtimeSettings;
     this.commandProfile = options.commandProfile;
     this.worker = options.worker === true;
+    this.subagentIndex = new OmpSubagentIndex({ renderToolResultImages: !this.worker });
     this.observeModelCall = createOmpModelUsageObserver(
       options.observeModelUsage,
       options.agentId,
@@ -1253,7 +1254,19 @@ export class OmpAgentSession implements AgentSession {
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
     if (this.worker) {
-      const mapper = new OmpHistoryMapper(this.provider, [], OMP_HISTORY_MAPPER_HOOKS);
+      const branchMessages = await this.runtimeSession.getBranchMessages().catch(() => []);
+      const userEntries = branchMessages.map((entry) => ({
+        id: entry.entryId,
+        text: entry.text,
+      }));
+      const mapper = new OmpHistoryMapper(
+        this.provider,
+        userEntries,
+        OMP_HISTORY_MAPPER_HOOKS,
+        this.hostTools?.bridge?.toolIdentities(),
+        undefined,
+        { renderToolResultImages: false },
+      );
       for (const message of await this.runtimeSession.getMessages()) {
         for (const event of await mapper.mapMessages([message])) yield event;
       }
@@ -2612,7 +2625,7 @@ export class OmpAgentSession implements AgentSession {
     const error = failed ? toolFailureMessage(result) : null;
     const status = failed ? "failed" : "completed";
     this.emitToolCallEvent(event.toolCallId, toolCall, status, result, error);
-    if (images.length > 0) {
+    if (images.length > 0 && !this.worker) {
       this.emitAsync(() =>
         renderOmpToolResultImages({
           images,

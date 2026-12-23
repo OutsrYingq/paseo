@@ -11,6 +11,7 @@ import {
   WorkerRefreshScopeChangedError,
 } from "./agent-manager.js";
 import { AgentNotFoundError, ensureAgentLoaded, loadAgentHistory } from "./agent-loading.js";
+import { WorkerBridgeStartError } from "../worker-bridge-process.js";
 import { startAgentRun } from "./agent-prompt.js";
 import { AgentStorage } from "./agent-storage.js";
 import type {
@@ -1038,6 +1039,185 @@ test("Worker refresh classifies stopped error sessions and read-only history vie
     await manager.closeAgent(activeIdleId).catch(() => undefined);
     await manager.flush();
     await storage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadWorkerAgentSession recreates unmaterialized empty Worker OMP sessions on invalid_launch but fails closed for non-empty sessions", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-empty-omp-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClient("omp");
+  let createdCount = 0;
+  let failCreate = false;
+  let failResume = false;
+  const ompClient: AgentClient = {
+    provider: "omp",
+    capabilities: base.capabilities,
+    createSession: async (config, launchContext, options) => {
+      if (failCreate) {
+        throw new WorkerBridgeStartError(
+          "invalid_launch",
+          "Worker bridge START failed: invalid_launch",
+        );
+      }
+      createdCount += 1;
+      const session = await base.createSession(config, launchContext, options);
+      const sessionId = `omp-session-${createdCount}`;
+      const nativeHandle = `/run/omp-data/omp/sessions/--workspace--/${sessionId}.jsonl`;
+      session.describePersistence = () => ({
+        provider: "omp",
+        sessionId,
+        nativeHandle,
+        metadata: { cwd: config.cwd },
+      });
+      return session;
+    },
+    resumeSession: async (handle, overrides, launchContext, options) => {
+      if (failResume) {
+        throw new WorkerBridgeStartError(
+          "invalid_launch",
+          "Worker bridge START failed: invalid_launch",
+        );
+      }
+      return base.resumeSession(handle, overrides, launchContext, options);
+    },
+    fetchCatalog: async (options) => await base.fetchCatalog(options),
+    isAvailable: async () => await base.isAvailable(),
+  };
+  const manager = new AgentManager({
+    clients: { omp: ompClient },
+    registry: storage,
+    resolveWorkerWorkspaceCwd: async () => "/workspace/project",
+    logger,
+  });
+
+  const emptyId = "00000000-0000-4000-8000-000000000701";
+  const nonEmptyId = "00000000-0000-4000-8000-000000000702";
+  const brokenExtId = "00000000-0000-4000-8000-000000000703";
+  try {
+    // 1. Empty OMP agent: never received a user message and timeline is empty -> recovers with fresh session, preserving createdAt.
+    const createdEmpty = await manager.createAgent(
+      { provider: "omp", cwd: "/workspace/project", title: "Empty OMP" },
+      emptyId,
+      { workspaceId: "wks_1", labels: { team: "ap" } },
+    );
+    const originalCreatedAt = createdEmpty.createdAt.toISOString();
+    await manager.closeAgent(emptyId);
+    await manager.flush();
+
+    failResume = true;
+    const recovered = await manager.loadWorkerAgentSession(emptyId, { purpose: "interactive" });
+    expect(recovered.id).toBe(emptyId);
+    expect(recovered.createdAt.toISOString()).toBe(originalCreatedAt);
+    expect(recovered.labels).toEqual({ team: "ap" });
+    expect(recovered.persistence?.sessionId).toBe("omp-session-2");
+    await manager.flush();
+    expect((await storage.get(emptyId))?.persistence?.sessionId).toBe("omp-session-2");
+
+    // 2. Non-empty OMP agent (has timeline / lastUserMessageAt): MUST fail closed on invalid_launch.
+    failResume = false;
+    await manager.createAgent({ provider: "omp", cwd: "/workspace/project" }, nonEmptyId, {
+      workspaceId: "wks_1",
+    });
+    await manager.runAgent(nonEmptyId, "hello");
+    await manager.closeAgent(nonEmptyId);
+    await manager.flush();
+
+    failResume = true;
+    const countBeforeNonEmpty = createdCount;
+    await expect(
+      manager.loadWorkerAgentSession(nonEmptyId, { purpose: "interactive" }),
+    ).rejects.toBeInstanceOf(WorkerBridgeStartError);
+    expect(createdCount).toBe(countBeforeNonEmpty);
+
+    // 3. Empty OMP agent when fresh create ALSO fails invalid_launch (e.g. missing extension): surfaces invalid_launch.
+    failResume = false;
+    await manager.createAgent({ provider: "omp", cwd: "/workspace/project" }, brokenExtId, {
+      workspaceId: "wks_1",
+    });
+    await manager.closeAgent(brokenExtId);
+    await manager.flush();
+
+    failResume = true;
+    failCreate = true;
+    await expect(
+      manager.loadWorkerAgentSession(brokenExtId, { purpose: "interactive" }),
+    ).rejects.toBeInstanceOf(WorkerBridgeStartError);
+  } finally {
+    await Promise.all([
+      manager.closeAgent(emptyId).catch(() => undefined),
+      manager.closeAgent(nonEmptyId).catch(() => undefined),
+      manager.closeAgent(brokenExtId).catch(() => undefined),
+    ]);
+    await manager.flush().catch(() => undefined);
+    await storage.flush().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadAgentHistory serves stored Worker native timelines without spawning provider sessions and still enforces workspace checks", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-stored-history-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClient("omp");
+  let resumeCalls = 0;
+  let workspaceAllowed = true;
+  const ompClient: AgentClient = {
+    provider: "omp",
+    capabilities: base.capabilities,
+    createSession: base.createSession.bind(base),
+    resumeSession: async (...args) => {
+      resumeCalls += 1;
+      return base.resumeSession(...args);
+    },
+    fetchCatalog: base.fetchCatalog.bind(base),
+    isAvailable: base.isAvailable.bind(base),
+  };
+  const manager = new AgentManager({
+    clients: { omp: ompClient },
+    registry: storage,
+    resolveWorkerWorkspaceCwd: async () => {
+      if (!workspaceAllowed) throw new Error("Untrusted Worker workspace");
+      return "/workspace/project";
+    },
+    logger,
+  });
+
+  const agentId = "00000000-0000-4000-8000-000000000704";
+  try {
+    await manager.createAgent({ provider: "omp", cwd: "/workspace/project" }, agentId, {
+      workspaceId: "wks_1",
+    });
+    await manager.runAgent(agentId, "hello");
+    await manager.closeAgent(agentId);
+    await manager.flush();
+
+    const stored = await loadAgentHistory(agentId, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      requirePersistence: true,
+    });
+    expect(stored).toMatchObject({ kind: "stored", record: { id: agentId } });
+    expect(resumeCalls).toBe(0);
+    expect(manager.getAgent(agentId)).toBeNull();
+
+    // Workspace rejection is still enforced even when SQLite holds the timeline.
+    workspaceAllowed = false;
+    await expect(
+      loadAgentHistory(agentId, {
+        agentManager: manager,
+        agentStorage: storage,
+        logger,
+        requirePersistence: true,
+      }),
+    ).rejects.toThrow("Untrusted Worker workspace");
+    expect(resumeCalls).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    await manager.flush().catch(() => undefined);
+    await storage.flush().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
 });

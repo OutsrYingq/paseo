@@ -4900,11 +4900,27 @@ export class CodexAppServerAgentSession implements AgentSession {
         }),
       );
       turn.controller.signal.throwIfAborted();
+      const contentItems: Array<
+        { type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string }
+      > = [];
+      for (const item of result.content) {
+        if (typeof item.text === "string") {
+          contentItems.push({ type: "inputText", text: item.text });
+        } else if (
+          item.type === "image" &&
+          typeof item.data === "string" &&
+          typeof item.mimeType === "string" &&
+          item.mimeType.startsWith("image/")
+        ) {
+          contentItems.push({
+            type: "inputImage",
+            imageUrl: `data:${item.mimeType};base64,${item.data}`,
+          });
+        }
+      }
       return {
         success: !result.isError,
-        contentItems: result.content.flatMap((item) =>
-          typeof item.text === "string" ? [{ type: "inputText", text: item.text }] : [],
-        ),
+        contentItems,
       };
     } catch (error) {
       return failure(error instanceof Error ? error.message : "Worker tool failed");

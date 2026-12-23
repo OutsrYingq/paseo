@@ -9,6 +9,7 @@ import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./pr
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
+import { WorkerBridgeStartError } from "../worker-bridge-process.js";
 import { sameWorkerOmpFile } from "./providers/omp/runtime.js";
 import {
   AgentModeUnavailableError,
@@ -738,6 +739,10 @@ export interface CreateAgentOptions {
 interface CreateAgentRegistrationOptions {
   history: "discard" | "keep";
   publishWhenReady?: boolean;
+  restoring?: boolean;
+  createdAt?: Date;
+  updatedAt?: Date;
+  attention?: AttentionState;
 }
 
 export interface AgentManagerOptions {
@@ -2729,14 +2734,21 @@ export class AgentManager {
     config: AgentSessionConfig,
     resolvedAgentId: string,
     options: CreateAgentOptions,
-    { history, publishWhenReady }: CreateAgentRegistrationOptions,
+    {
+      history,
+      publishWhenReady,
+      restoring,
+      createdAt,
+      updatedAt,
+      attention,
+    }: CreateAgentRegistrationOptions,
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     if (this.resolveWorkerWorkspaceCwd) {
       config = { ...config, cwd: await this.resolveWorkerWorkspaceCwd(options.workspaceId) };
     }
     config = this.withConvertedOptions(config);
-    if (this.pluginLifecycle && !config.internal) {
+    if (this.pluginLifecycle && !config.internal && !restoring) {
       const sent = exposeFeatureValuesToHook(config);
       const request = await this.pluginLifecycle.before("agent.create.before", {
         config: sent,
@@ -2805,9 +2817,13 @@ export class AgentManager {
       background: options.background,
       launchEnv: options.env ? { ...options.env } : undefined,
       publishWhenReady,
+      ...(restoring ? { restoring: true } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+      ...(attention ? { attention } : {}),
     });
     this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
-    if (!agent.internal) {
+    if (!agent.internal && !restoring) {
       this.pluginLifecycle?.emit("agent.create.after", {
         agent: describeHookAgent({ ...agent, title: agent.config.title }),
       });
@@ -3716,6 +3732,14 @@ export class AgentManager {
     );
   }
 
+  async tryReadStoredWorkerHistory(agentId: string): Promise<StoredAgentRecord | null> {
+    const record = await this.readWorkerAgentRecord(agentId);
+    await this.resolveWorkerWorkspaceCwd!(record.workspaceId, "history");
+    if (record.provider === AP_CONVERSATION_PROVIDER) return null;
+    if (!(await this.hasStoredHistory(agentId))) return null;
+    return record;
+  }
+
   restoreWorkerAgentSession(
     agentId: string,
     options?: WorkerRestoreOptions,
@@ -3843,6 +3867,24 @@ export class AgentManager {
     return { ...this.requireAgent(agentId) };
   }
 
+  private canRecreateUnmaterializedWorkerOmpSession(
+    record: StoredAgentRecord,
+    timelineHead: { size: number } | null,
+    restoringArchive: boolean,
+    error: unknown,
+  ): boolean {
+    return (
+      record.provider === "omp" &&
+      !record.archivedAt &&
+      !restoringArchive &&
+      record.lastUserMessageAt == null &&
+      record.lastSettledTurnId == null &&
+      (timelineHead === null || timelineHead.size === 0) &&
+      error instanceof WorkerBridgeStartError &&
+      error.code === "invalid_launch"
+    );
+  }
+
   private async resumeStoredWorkerSession(
     record: StoredAgentRecord,
     purpose: AgentResumePurpose,
@@ -3850,19 +3892,59 @@ export class AgentManager {
     restoringArchive: boolean,
   ): Promise<void> {
     const isApConversation = record.provider === AP_CONVERSATION_PROVIDER;
-    const hadTimeline = (await this.timeline.describe({ agentId: record.id })) !== null;
-    await this.resumeAgentFromPersistenceInternal(
-      this.requireWorkerResumeHandle(record),
-      { ...buildConfigOverrides(record), ...options?.resumeOverrides },
-      record.id,
-      {
-        ...extractTimestamps(record),
-        ...(isApConversation ? { background: false } : {}),
-        attention: extractAttention(record),
-      },
-      { purpose, workerOverrides: options?.resumeOverrides, signal: options?.signal },
-      restoringArchive,
-    );
+    const timelineHead = await this.timeline.describe({ agentId: record.id });
+    const hadTimeline = timelineHead !== null;
+    try {
+      await this.resumeAgentFromPersistenceInternal(
+        this.requireWorkerResumeHandle(record),
+        { ...buildConfigOverrides(record), ...options?.resumeOverrides },
+        record.id,
+        {
+          ...extractTimestamps(record),
+          ...(isApConversation ? { background: false } : {}),
+          attention: extractAttention(record),
+        },
+        { purpose, workerOverrides: options?.resumeOverrides, signal: options?.signal },
+        restoringArchive,
+      );
+    } catch (error) {
+      if (
+        !this.canRecreateUnmaterializedWorkerOmpSession(
+          record,
+          timelineHead,
+          restoringArchive,
+          error,
+        )
+      ) {
+        throw error;
+      }
+      this.logger.warn(
+        { agentId: record.id },
+        "Recreating unmaterialized empty Worker OMP session after invalid_launch",
+      );
+      await this.createAgentInternal(
+        { ...toResumeConfigFromStored(record), ...options?.resumeOverrides },
+        record.id,
+        {
+          approveProjectResources: true,
+          labels: record.labels,
+          metadata: record.metadata,
+          initialTitle: record.title ?? undefined,
+          workspaceId: record.workspaceId,
+          owner: record.owner,
+          background: record.background,
+          env: record.launchEnv,
+        },
+        {
+          history: "keep",
+          publishWhenReady: purpose === "history",
+          restoring: true,
+          createdAt: new Date(record.createdAt),
+          updatedAt: new Date(record.updatedAt),
+          attention: extractAttention(record),
+        },
+      );
+    }
     await this.syncWorkerTimelineFromProviderUnlocked(record.id, {
       force: isApConversation,
       broadcast: options?.broadcastTimeline,
@@ -7387,7 +7469,12 @@ export class AgentManager {
     return iterator.done ? null : iterator.value;
   }
 
-  async rewind(agentId: string, messageId: string, mode: RewindMode): Promise<void> {
+  async rewind(
+    agentId: string,
+    messageId: string,
+    mode: RewindMode,
+    options?: { holdQueuedMessages?: () => Promise<void> },
+  ): Promise<void> {
     let agent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(agent.session)) {
       agent = await this.ensureInteractiveSession(agentId);
@@ -7408,6 +7495,7 @@ export class AgentManager {
       else await this.timeline.assertRewindTargetInActiveSegment(scope, messageId);
       providerMessageId = await this.resolveRewindTarget(agentId, messageId);
       if (mode !== "files") intent = await this.timeline.beginRewind(scope, messageId);
+      if (options?.holdQueuedMessages) await options.holdQueuedMessages();
       if (!heldFromCall) await this.cancelAgentRunBefore(agentId, "rewind");
     } catch (error) {
       if (intent) await this.timeline.abandonRewind(scope, intent.id);
@@ -7430,6 +7518,14 @@ export class AgentManager {
           await this.persistRewoundSession(agent);
         }
       } finally {
+        if (options?.holdQueuedMessages) {
+          await options.holdQueuedMessages().catch((error: unknown) => {
+            this.logger.warn(
+              { err: error, agentId },
+              "Failed to re-hold queued messages before releasing rewind lock",
+            );
+          });
+        }
         this.runs.settleForegroundRun(agentId, lock.token);
       }
       // Reloading takes the agent's lifecycle lane, so it runs after the rewind releases the run.

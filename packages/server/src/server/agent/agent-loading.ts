@@ -30,7 +30,10 @@ export type AgentLoaderManager = Pick<
   Partial<
     Pick<
       AgentManager,
-      "waitForAgentClose" | "reconcilePendingProviderSwitch" | "loadWorkerAgentSession"
+      | "waitForAgentClose"
+      | "reconcilePendingProviderSwitch"
+      | "loadWorkerAgentSession"
+      | "tryReadStoredWorkerHistory"
     >
   >;
 
@@ -65,6 +68,10 @@ export async function loadAgentHistory(
   deps: LoadAgentHistoryDeps,
 ): Promise<AgentHistorySource> {
   if (deps.requirePersistence) {
+    if (!deps.agentManager.getAgent(agentId) && deps.agentManager.tryReadStoredWorkerHistory) {
+      const storedRecord = await deps.agentManager.tryReadStoredWorkerHistory(agentId);
+      if (storedRecord) return { kind: "stored", record: storedRecord };
+    }
     return {
       kind: "live",
       agent: await ensureAgentLoaded(agentId, { ...deps, purpose: deps.purpose ?? "history" }),

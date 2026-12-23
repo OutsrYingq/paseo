@@ -41,6 +41,7 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { filterLogicalHostEvents } from "./session/worker/worker-host-policy.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   createAgentMessageDelivery,
@@ -1677,6 +1678,76 @@ describe("workspace file access (behavior preservation)", () => {
     expect(response.payload.error).toBeNull();
     expect(response.payload.file?.fileName).toBe("notes.txt");
     expect(response.payload.file?.size).toBe(11);
+  });
+
+  test("worker host file upload strips Windows path prefix before validation and storage", async () => {
+    const paseoHome = makeDir("file-access-worker-upload-");
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ messages, paseoHome, workerHost: true });
+    const source = {};
+    const content = "# Hello from Windows\n";
+    const bytes = new TextEncoder().encode(content);
+
+    await session.handleMessage(
+      {
+        type: "file.upload.request",
+        fileName: "C:\\Users\\demo\\notes.md",
+        mimeType: "text/markdown",
+        size: bytes.length,
+        modifiedAt: "2026-05-02T00:00:00.000Z",
+        requestId: "req-win-upload",
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileBegin,
+          requestId: "req-win-upload",
+          metadata: {
+            mime: "text/markdown",
+            size: bytes.length,
+            encoding: "binary",
+            modifiedAt: "2026-05-02T00:00:00.000Z",
+            fileName: "C:\\Users\\demo\\notes.md",
+          },
+        }),
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileChunk,
+          requestId: "req-win-upload",
+          payload: bytes,
+        }),
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileEnd,
+          requestId: "req-win-upload",
+        }),
+      },
+      source,
+    );
+
+    const response = messages.find(
+      (message) =>
+        message.type === "file.upload.response" && message.payload.requestId === "req-win-upload",
+    );
+    if (response?.type !== "file.upload.response") {
+      throw new Error("expected a file.upload.response message");
+    }
+    expect(response.payload.error).toBeNull();
+    expect(response.payload.file?.fileName).toBe("notes.md");
+    expect(response.payload.file?.size).toBe(bytes.length);
   });
 });
 
@@ -8991,9 +9062,13 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       expect(messages.filter((m) => m.type === "activity_log").length).toBe(activityCountBefore);
 
       // 3. Scope mismatch -> agent_refresh_scope_changed
-      const original = await agentManager.createAgent({ provider: "omp", cwd, title: "a" }, agentId, {
-        workspaceId,
-      });
+      const original = await agentManager.createAgent(
+        { provider: "omp", cwd, title: "a" },
+        agentId,
+        {
+          workspaceId,
+        },
+      );
       await call(first, {
         type: "refresh_scoped_active_agent_request",
         requestId: "scope-mismatch",
@@ -9077,7 +9152,10 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
     const broker = new BrowserToolsBroker({});
     const ordinaryMessages: SessionOutboundMessage[] = [];
     const workerMessages: SessionOutboundMessage[] = [];
-    const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+    const ordinary = createSessionForTest({
+      browserToolsBroker: broker,
+      messages: ordinaryMessages,
+    });
     const worker = createSessionForTest({ logicalHost, messages: workerMessages });
     try {
       const ordinarySocket = {};
@@ -9221,7 +9299,11 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
     const source = {};
     const other = {};
     for (const socket of [source, other]) {
-      session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.22.2");
+      session.updateClientCapabilities(
+        { [CLIENT_CAPS.ownedSubscriptions]: true },
+        socket,
+        "0.22.2",
+      );
     }
     const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
     const request = (message: SessionInboundMessage, socket = source) =>
@@ -9297,19 +9379,21 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
         requestId: "ap-rewind-worker",
         agentId,
         messageId: "rw1",
-        mode: "chat_only",
+        mode: "conversation",
       });
       expect(messages.at(-1)).toMatchObject({
-        type: "rpc_error",
-        payload: { requestId: "ap-rewind-worker", code: "unavailable" },
+        type: "agent.rewind.response",
+        payload: {
+          requestId: "ap-rewind-worker",
+          ok: false,
+          error: expect.stringContaining("AP conversations"),
+        },
       });
 
       // Fetch timeline on source so source observes R1 running; other socket has NO delivered evidence
       await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-1" });
       // Retry on first temporarily_unavailable happened inside fetch/load if needed; ensure snapshot observed r1
-      if (
-        (messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error
-      ) {
+      if ((messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error) {
         await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-2" });
       }
       expect(messages.at(-1)).toMatchObject({
@@ -9547,6 +9631,606 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       await session.cleanup();
       await host.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("worker host list_commands_request uses draft commands for closed stored agents without waking them", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000889";
+    const listDraftCommands = vi.fn(async () => [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ]);
+    const loadWorkerAgentSession = vi.fn();
+    const resumeAgentFromPersistence = vi.fn();
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        listDraftCommands,
+        loadWorkerAgentSession,
+        resumeAgentFromPersistence,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) =>
+          id === agentId
+            ? {
+                id: agentId,
+                provider: "omp",
+                cwd: "/workspace/demo",
+                workspaceId: "wks_demo",
+                title: "Closed OMP",
+                config: { model: "opencode-go/deepseek-v4.1-flash" },
+                persistence: {
+                  provider: "omp",
+                  sessionId: "omp-1",
+                  nativeHandle: "/run/omp-data/omp/sessions/omp-1.jsonl",
+                },
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+                lastStatus: "idle",
+                labels: {},
+                metadata: {},
+              }
+            : null,
+        ),
+      },
+    });
+    try {
+      await session.handleMessage({
+        type: "list_commands_request",
+        agentId,
+        requestId: "worker-closed-cmds",
+      });
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(resumeAgentFromPersistence).not.toHaveBeenCalled();
+      expect(listDraftCommands).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "omp",
+          cwd: "/workspace/demo",
+          model: "opencode-go/deepseek-v4.1-flash",
+        }),
+      );
+      expect(messages).toContainEqual({
+        type: "list_commands_response",
+        payload: expect.objectContaining({
+          requestId: "worker-closed-cmds",
+          agentId,
+          error: null,
+          commands: [{ name: "compact", description: "Compact context", argumentHint: "" }],
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("worker host agent.rewind.request holds queued messages, loads dormant agent, rejects file rewind, and rewinds conversation", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000890";
+    const workspaceId = "wks_rewind";
+    const order: string[] = [];
+    const loadWorkerAgentSession = vi.fn(async () => {
+      order.push("load");
+      return { id: agentId, workspaceId, provider: "omp" };
+    });
+    const holdRecipient = vi.fn(async () => {
+      order.push("hold");
+      return true;
+    });
+    const rewind = vi.fn(
+      async (
+        _agentId: string,
+        _messageId: string,
+        _mode: string,
+        options?: { holdQueuedMessages?: () => Promise<void> },
+      ) => {
+        await options?.holdQueuedMessages?.();
+        order.push("rewind");
+      },
+    );
+    let archivedWorkspace = false;
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        loadWorkerAgentSession,
+        rewind,
+      },
+      agentMessages: {
+        holdRecipient,
+        onChange: () => () => {},
+        list: () => [],
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) =>
+          id === agentId
+            ? {
+                id: agentId,
+                provider: "omp",
+                cwd: "/workspace/demo",
+                workspaceId,
+                title: "Rewind OMP",
+                config: {},
+                persistence: {
+                  provider: "omp",
+                  sessionId: "omp-1",
+                  nativeHandle: "/run/omp-data/omp/sessions/omp-1.jsonl",
+                },
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+                lastStatus: "idle",
+                labels: {},
+                metadata: {},
+              }
+            : null,
+        ),
+      },
+      workspaceRegistry: {
+        get: vi.fn(async (id: string) =>
+          id === workspaceId
+            ? {
+                id: workspaceId,
+                projectId: "proj-1",
+                cwd: "/workspace/demo",
+                kind: "directory",
+                displayName: "demo",
+                archivedAt: archivedWorkspace ? "2026-04-02T00:00:00.000Z" : null,
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+              }
+            : null,
+        ),
+        isPublicationDeferred: () => false,
+      } as unknown as SessionForTestOptions["workspaceRegistry"],
+    });
+    try {
+      // File rewind is rejected before loading or holding the queue.
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-files",
+        agentId,
+        messageId: "m-1",
+        mode: "files",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: {
+          requestId: "rw-files",
+          ok: false,
+          error: expect.stringContaining("does not support rewinding files"),
+        },
+      });
+      expect(order).toEqual([]);
+
+      // Archived workspace is rejected.
+      archivedWorkspace = true;
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-archived-ws",
+        agentId,
+        messageId: "m-1",
+        mode: "conversation",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: { requestId: "rw-archived-ws", ok: false },
+      });
+      expect(order).toEqual([]);
+
+      // Active workspace loads dormant Worker agent, holds queue, then rewinds conversation.
+      archivedWorkspace = false;
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-ok",
+        agentId,
+        messageId: "m-1",
+        mode: "conversation",
+      });
+      expect(order).toEqual(["load", "hold", "rewind"]);
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: { requestId: "rw-ok", agentId, ok: true, error: null },
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("worker host supports archive list/sync and unarchive while guarding archived workspaces and excluding archive inspect", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-worker-archive-sync-"));
+    const host = new LogicalHost(
+      { hostname: "worker.test", scope: "worker", serverId: "srv_worker" },
+      root,
+      pino({ level: "silent" }),
+      {
+        providers: ["omp"],
+        target: {
+          url: "wss://worker.test/v1/process",
+          podUid: "test-pod",
+          tlsServerName: "worker.test",
+          workerCaFile: "unused",
+          clientCertFile: "unused",
+          clientKeyFile: "unused",
+        },
+      },
+    );
+    const runtime = host.getWorkerRuntime()!;
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      logicalHost: host,
+      agentManager: runtime.agentManager,
+      agentStorage: host.agents,
+      agentMessages: runtime.agentMessages,
+      workspaceRegistry: host.workspaces as unknown as SessionForTestOptions["workspaceRegistry"],
+      projectRegistry: {
+        list: () => host.projects.list(),
+        get: (id: string) => host.projects.get(id),
+      },
+      messages,
+    });
+    const source = {};
+    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, source, "0.22.2");
+    const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
+    const request = (message: SessionInboundMessage) =>
+      workerAdmission.run(authority, () => session.handleMessage(message, source));
+    const now = "2026-04-01T00:00:00.000Z";
+    const activeWorkspaceId = "wks_active";
+    const archivedWorkspaceId = "wks_archived";
+    const activeWsAgentId = "00000000-0000-4000-8000-000000000891";
+    const archivedWsAgentId = "00000000-0000-4000-8000-000000000892";
+    try {
+      await host.projects.upsert({
+        projectId: "proj-1",
+        rootPath: "/workspace/demo",
+        displayName: "demo",
+        kind: "non_git",
+        archivedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.workspaces.upsert({
+        workspaceId: activeWorkspaceId,
+        projectId: "proj-1",
+        cwd: "/workspace/demo",
+        kind: "directory",
+        displayName: "active",
+        archivedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.workspaces.upsert({
+        workspaceId: archivedWorkspaceId,
+        projectId: "proj-1",
+        cwd: "/workspace/demo-old",
+        kind: "directory",
+        displayName: "archived",
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await host.agents.upsert({
+        id: activeWsAgentId,
+        provider: "omp",
+        cwd: "/workspace/demo",
+        workspaceId: activeWorkspaceId,
+        title: "Archived in active workspace",
+        config: {},
+        persistence: {
+          provider: "omp",
+          sessionId: "omp-a",
+          nativeHandle: "/run/omp-data/omp/sessions/omp-a.jsonl",
+        },
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+      await host.agents.upsert({
+        id: archivedWsAgentId,
+        provider: "omp",
+        cwd: "/workspace/demo-old",
+        workspaceId: archivedWorkspaceId,
+        title: "Archived in archived workspace",
+        config: {},
+        persistence: {
+          provider: "omp",
+          sessionId: "omp-b",
+          nativeHandle: "/run/omp-data/omp/sessions/omp-b.jsonl",
+        },
+        archivedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        lastStatus: "idle",
+        labels: {},
+        metadata: {},
+      });
+
+      // workspace.archive.inspect.request stays unavailable (local backing inspection).
+      await request({
+        type: "workspace.archive.inspect.request",
+        requestId: "arch-inspect",
+        workspaceId: activeWorkspaceId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "rpc_error",
+        payload: { requestId: "arch-inspect", code: "unavailable" },
+      });
+
+      // workspace.archive.list.request returns the host-scoped archived workspace.
+      await request({
+        type: "workspace.archive.list.request",
+        requestId: "arch-list",
+        limit: 20,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "workspace.archive.list.response",
+        payload: {
+          requestId: "arch-list",
+          workspaces: [expect.objectContaining({ workspaceId: archivedWorkspaceId })],
+        },
+      });
+
+      // workspace.archive.sync.request & agent.archive.sync.request succeed on Worker Host.
+      await request({
+        type: "workspace.archive.sync.request",
+        requestId: "ws-arch-sync",
+        args: {},
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "workspace.archive.sync.response",
+        payload: { requestId: "ws-arch-sync", error: null },
+      });
+
+      await request({
+        type: "agent.archive.sync.request",
+        requestId: "ag-arch-sync",
+        args: { workspaceId: activeWorkspaceId },
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.archive.sync.response",
+        payload: { requestId: "ag-arch-sync", error: null },
+      });
+
+      // Unarchiving an OMP agent inside an archived workspace is rejected.
+      await request({
+        type: "agent.unarchive.request",
+        requestId: "unarch-blocked",
+        agentId: archivedWsAgentId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.unarchive.response",
+        payload: {
+          requestId: "unarch-blocked",
+          agentId: archivedWsAgentId,
+          error: expect.any(String),
+        },
+      });
+      expect((await host.agents.get(archivedWsAgentId))?.archivedAt).toBe(now);
+
+      // Unarchiving an OMP agent inside an active workspace succeeds.
+      await request({
+        type: "agent.unarchive.request",
+        requestId: "unarch-ok",
+        agentId: activeWsAgentId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.unarchive.response",
+        payload: { requestId: "unarch-ok", agentId: activeWsAgentId, error: null },
+      });
+      expect((await host.agents.get(activeWsAgentId))?.archivedAt).toBeNull();
+    } finally {
+      await session.cleanup();
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("worker host supports background work, provider subagent RPCs/events, requirePersistence parent loading, and AP short-circuit", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const nativeId = "00000000-0000-4000-8000-000000000893";
+    const apId = "00000000-0000-4000-8000-000000000894";
+    const now = "2026-04-01T00:00:00.000Z";
+    const nativeRecord = {
+      id: nativeId,
+      provider: "omp" as const,
+      cwd: "/workspace/demo",
+      workspaceId: "wks_demo",
+      title: "Native OMP",
+      config: {},
+      persistence: {
+        provider: "omp" as const,
+        sessionId: "omp-sub",
+        nativeHandle: "/run/omp-data/omp/sessions/omp-sub.jsonl",
+      },
+      createdAt: now,
+      updatedAt: now,
+      lastStatus: "idle" as const,
+      labels: {},
+      metadata: {},
+    };
+    const apRecord = {
+      ...nativeRecord,
+      id: apId,
+      provider: "ap-custom" as const,
+      title: "AP Custom",
+      persistence: {
+        provider: "ap-custom" as const,
+        sessionId: "ap-conv-1",
+      },
+    };
+    const tryReadStoredWorkerHistory = vi.fn(async (id: string) =>
+      id === nativeId ? nativeRecord : null,
+    );
+    const loadWorkerAgentSession = vi.fn();
+    const listProviderSubagents = vi.fn(async () => [
+      {
+        id: "sub-1",
+        parentAgentId: nativeId,
+        provider: "omp" as const,
+        title: "Subagent 1",
+        status: "completed" as const,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const archiveProviderSubagents = vi.fn(async () => ({
+      archived: ["sub-1"],
+      skippedIds: [],
+    }));
+    const stopAgentBackgroundWork = vi.fn(async () => undefined);
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        tryReadStoredWorkerHistory,
+        loadWorkerAgentSession,
+        listProviderSubagents,
+        archiveProviderSubagents,
+        getAgentBackgroundWorkSummary: (id: string) =>
+          id === nativeId ? { activeCount: 1, totalCount: 1 } : undefined,
+        listAgentBackgroundWork: (id: string) =>
+          id === nativeId
+            ? [
+                {
+                  id: "job-1",
+                  kind: "provider_job",
+                  title: "Background build",
+                  status: "running",
+                  stopToken: "tok-1",
+                  stoppable: true,
+                },
+              ]
+            : [],
+        stopAgentBackgroundWork,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) => {
+          if (id === nativeId) return nativeRecord;
+          if (id === apId) return apRecord;
+          return null;
+        }),
+      },
+    });
+    const source = {};
+    try {
+      // Event subscription keeps both update events on Worker Host.
+      await session.handleMessage(
+        {
+          type: "session.events.set_subscription.request",
+          requestId: "ev-sub",
+          events: [
+            "agent.background_work.update",
+            "agent.provider_subagents.update",
+            "status.server_info",
+          ],
+        },
+        source,
+      );
+      expect(messages.at(-1)).toMatchObject({
+        type: "session.events.set_subscription.response",
+        payload: { requestId: "ev-sub" },
+      });
+      expect(
+        filterLogicalHostEvents(
+          ["agent.background_work.update", "agent.provider_subagents.update", "status.server_info"],
+          true,
+        ),
+      ).toEqual([
+        "agent.background_work.update",
+        "agent.provider_subagents.update",
+        "status.server_info",
+      ]);
+
+      // Native Worker agent loads parent via requirePersistence/stored history without waking provider.
+      await session.handleMessage({
+        type: "agent.provider_subagents.list.request",
+        requestId: "sub-list",
+        parentAgentId: nativeId,
+      });
+      expect(tryReadStoredWorkerHistory).toHaveBeenCalledWith(nativeId);
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.list.response",
+        payload: {
+          requestId: "sub-list",
+          subagents: [expect.objectContaining({ id: "sub-1" })],
+          error: null,
+        },
+      });
+
+      await session.handleMessage({
+        type: "agent.provider_subagents.archive.request",
+        requestId: "sub-arch",
+        parentAgentId: nativeId,
+        subagentIds: ["sub-1"],
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.archive.response",
+        payload: { requestId: "sub-arch", archived: ["sub-1"], error: null },
+      });
+
+      // AP custom agent short-circuits without calling CP / loadWorkerAgentSession.
+      await session.handleMessage({
+        type: "agent.provider_subagents.list.request",
+        requestId: "ap-sub-list",
+        parentAgentId: apId,
+      });
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.list.response",
+        payload: { requestId: "ap-sub-list", subagents: [], error: null },
+      });
+
+      await session.handleMessage({
+        type: "agent.provider_subagents.timeline.get.request",
+        requestId: "ap-sub-tl",
+        parentAgentId: apId,
+        subagentId: "sub-1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.timeline.get.response",
+        payload: {
+          requestId: "ap-sub-tl",
+          error: expect.stringContaining("Provider subagent not found"),
+        },
+      });
+
+      // Background work list & stop succeed on Worker Host.
+      await session.handleMessage({
+        type: "agent.background_work.list.request",
+        requestId: "bg-list",
+        agentId: nativeId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.background_work.list.response",
+        payload: {
+          requestId: "bg-list",
+          items: [expect.objectContaining({ id: "job-1" })],
+          error: null,
+        },
+      });
+
+      await session.handleMessage({
+        type: "agent.background_work.stop.request",
+        requestId: "bg-stop",
+        agentId: nativeId,
+        itemId: "job-1",
+        stopToken: "tok-1",
+      });
+      expect(stopAgentBackgroundWork).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: nativeId, itemId: "job-1", stopToken: "tok-1" }),
+      );
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.background_work.stop.response",
+        payload: { requestId: "bg-stop", agentId: nativeId, itemId: "job-1", error: null },
+      });
+    } finally {
+      await session.cleanup();
     }
   });
 });

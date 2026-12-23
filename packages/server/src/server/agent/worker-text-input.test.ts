@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { checkWorkerTextUpload, workerDocumentText } from "./worker-text-input.js";
+import {
+  checkWorkerTextUpload,
+  normalizeWorkerUploadFileName,
+  workerDocumentText,
+} from "./worker-text-input.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -45,4 +49,33 @@ test("rejects a partial message rather than stripping unreadable files", async (
   const { home, file } = await fixture(Buffer.alloc(33 * 1024, 65));
   await expect(workerDocumentText(home, "", [file, file])).rejects.toThrow(/64 KiB/);
   expect(() => checkWorkerTextUpload("report.pdf", 3)).toThrow(/Markdown/);
+});
+
+test("normalizes Windows and POSIX upload paths to safe basenames without relaxing checks", () => {
+  expect(normalizeWorkerUploadFileName("C:\\Users\\demo\\notes.md")).toBe("notes.md");
+  expect(normalizeWorkerUploadFileName("C:notes.md")).toBe("notes.md");
+  expect(normalizeWorkerUploadFileName("/tmp/docs/readme.md")).toBe("readme.md");
+  expect(normalizeWorkerUploadFileName("..\\nested\\Dockerfile")).toBe("Dockerfile");
+  expect(normalizeWorkerUploadFileName("C:\\Users\\演示\\笔记.md")).toBe("笔记.md");
+  expect(() =>
+    checkWorkerTextUpload(normalizeWorkerUploadFileName("C:\\Users\\demo\\notes.md"), 12),
+  ).not.toThrow();
+  expect(() =>
+    checkWorkerTextUpload(normalizeWorkerUploadFileName("C:notes.md"), 12),
+  ).not.toThrow();
+
+  for (const rejected of [
+    "C:\\Users\\demo\\",
+    "/tmp/dir/",
+    "C:\\Users\\demo\\.md",
+    "C:\\Users\\demo\\   .md",
+    "C:\\Users\\demo\\evil.exe",
+    "C:\\Users\\demo\\a:b.md",
+    "foo:bar.md",
+    "C:\\Users\\bad\n\\notes.md",
+  ]) {
+    expect(() => checkWorkerTextUpload(normalizeWorkerUploadFileName(rejected), 12)).toThrow(
+      /Markdown/,
+    );
+  }
 });

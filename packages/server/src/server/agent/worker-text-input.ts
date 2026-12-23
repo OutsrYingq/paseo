@@ -19,6 +19,13 @@ export function hasWorkerDocument(prompt: AgentPromptInput): boolean {
   );
 }
 
+export function normalizeWorkerUploadFileName(raw: string): string {
+  if (/\p{Cc}/u.test(raw)) return raw;
+  const withoutDrive = raw.replace(/^[A-Za-z]:/, "");
+  const sep = Math.max(withoutDrive.lastIndexOf("/"), withoutDrive.lastIndexOf("\\"));
+  return (sep >= 0 ? withoutDrive.slice(sep + 1) : withoutDrive).trim();
+}
+
 export function checkWorkerTextUpload(name: string, size: number): void {
   if (!textName.test(name)) throw new Error("Worker attachments must be Markdown or source files");
   if (size > MAX_BYTES) throw new Error("Worker text input exceeds 64 KiB");

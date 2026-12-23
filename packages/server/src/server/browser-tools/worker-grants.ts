@@ -19,6 +19,11 @@ export const WORKER_BROWSER_COMMANDS = [
   "wait",
   "type",
   "keypress",
+  "navigate",
+  "back",
+  "forward",
+  "reload",
+  "screenshot",
   "select",
   "hover",
   "drag",
@@ -68,6 +73,17 @@ export class WorkerBrowserGrants {
     const { workspaceId, command } = input;
     if (!workspaceId || !commands.has(command.command)) {
       throw new Error("This browser command is unavailable to Worker agents");
+    }
+    if (command.command === "navigate") {
+      let protocol: string | null = null;
+      try {
+        protocol = new URL(command.args.url).protocol;
+      } catch {
+        protocol = null;
+      }
+      if (protocol !== "http:" && protocol !== "https:") {
+        throw new Error("Worker browser navigation only supports http and https URLs");
+      }
     }
     const cwd = requireWorkerWorkspacePath(await this.host.workspaces.get(workspaceId));
     if (input.cwd !== cwd) throw new Error("The Worker browser workspace changed");

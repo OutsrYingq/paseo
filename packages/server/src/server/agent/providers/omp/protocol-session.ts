@@ -2,7 +2,7 @@ import { addAbortListener } from "node:events";
 import type { Logger } from "pino";
 import { JSONL_RPC_DEFAULT_TIMEOUT_MS, supportsJsonlRpcProtocolV2 } from "../jsonl-rpc-process.js";
 
-const OMP_READY_TIMEOUT_MS = 20_000;
+const OMP_READY_TIMEOUT_MS = 45_000;
 
 export interface OmpProtocolTransport {
   onMessage(callback: (message: Record<string, unknown>) => void): () => void;

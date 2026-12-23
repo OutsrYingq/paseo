@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
 
 const DEFAULT_OMP_MODE_ID = "full";
-const DEFAULT_OMP_READY_TIMEOUT_MS = 20_000;
+const DEFAULT_OMP_READY_TIMEOUT_MS = 45_000;
 const DEFAULT_OMP_RPC_TIMEOUT_MS = 60_000;
 
 export const MIN_SUPPORTED_OMP_VERSION = "16.3.9";
