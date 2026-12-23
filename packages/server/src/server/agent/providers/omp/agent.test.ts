@@ -114,9 +114,9 @@ test("an idle follow-up is submitted as a prompt so OMP can start a turn", async
   ]);
 });
 
-test("OMP ready timeout defaults to 20 seconds and RPC timeout overrides both", () => {
+test("OMP ready timeout defaults to 45 seconds and RPC timeout overrides both", () => {
   expect(resolveOmpProviderOptions({}).runtimeOptions).toMatchObject({
-    readyTimeoutMs: 20_000,
+    readyTimeoutMs: 45_000,
     rpcTimeoutMs: 60_000,
   });
   expect(resolveOmpProviderOptions({ rpcTimeoutMs: 90_000 }).runtimeOptions).toMatchObject({
