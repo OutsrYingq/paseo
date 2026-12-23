@@ -597,7 +597,9 @@ export class AgentStorage {
       previousSessions?: StoredPersistenceHandle[];
     },
   ): Promise<void> {
-    await this.load();
+    if (!this.loaded) {
+      await this.load();
+    }
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
     const hasInternalOverride =
@@ -654,8 +656,16 @@ export class AgentStorage {
     await this.upsert({ ...record, title });
   }
 
-  async flush(): Promise<void> {
-    await this.load().catch(() => undefined);
+  async flush(agentId?: string): Promise<void> {
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    if (agentId) {
+      while (this.pendingWrites.has(agentId)) {
+        await this.waitForPendingWrite(agentId);
+      }
+      return;
+    }
     const writes = Array.from(this.pendingWrites.values());
     await Promise.allSettled(writes);
   }
