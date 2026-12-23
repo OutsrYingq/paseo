@@ -42,8 +42,8 @@ export const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"]
 };
 
 // Explicitly excludes unadapted v0.22.2 requests (agent.provider.switch.request,
-// workspace.archive.inspect.request, agent.provider_subagents.archive.request,
-// daemon.auth.password.set.request, daemon.clients.list.request, mcp_server.*, plugin.*).
+// workspace.archive.inspect.request, daemon.auth.password.set.request,
+// daemon.clients.list.request, mcp_server.*, plugin.*).
 export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
   "file.upload.request": true,
   "browser.host.register.request": true,
@@ -104,6 +104,11 @@ export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"],
   "agent.timeline.list_prompts.request": true,
   "agent.timeline.set_subscription.request": true,
   "agent.rewind.request": true,
+  "agent.background_work.list.request": true,
+  "agent.background_work.stop.request": true,
+  "agent.provider_subagents.list.request": true,
+  "agent.provider_subagents.archive.request": true,
+  "agent.provider_subagents.timeline.get.request": true,
   list_commands_request: true,
   list_provider_models_request: true,
   list_provider_modes_request: true,
@@ -115,6 +120,8 @@ export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"],
 export const WORKER_HOST_EVENTS = new Set<SessionEventSubscription>([
   "agent_permission_request",
   "agent_permission_resolved",
+  "agent.background_work.update",
+  "agent.provider_subagents.update",
   "checkout_status_update",
   "providers_snapshot_update",
   "project.update",

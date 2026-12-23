@@ -41,6 +41,7 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { filterLogicalHostEvents } from "./session/worker/worker-host-policy.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   createAgentMessageDelivery,
@@ -10017,6 +10018,211 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       await session.cleanup();
       await host.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("worker host supports background work, provider subagent RPCs/events, requirePersistence parent loading, and AP short-circuit", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const nativeId = "00000000-0000-4000-8000-000000000893";
+    const apId = "00000000-0000-4000-8000-000000000894";
+    const now = "2026-04-01T00:00:00.000Z";
+    const nativeRecord = {
+      id: nativeId,
+      provider: "omp" as const,
+      cwd: "/workspace/demo",
+      workspaceId: "wks_demo",
+      title: "Native OMP",
+      config: {},
+      persistence: {
+        provider: "omp" as const,
+        sessionId: "omp-sub",
+        nativeHandle: "/run/omp-data/omp/sessions/omp-sub.jsonl",
+      },
+      createdAt: now,
+      updatedAt: now,
+      lastStatus: "idle" as const,
+      labels: {},
+      metadata: {},
+    };
+    const apRecord = {
+      ...nativeRecord,
+      id: apId,
+      provider: "ap-custom" as const,
+      title: "AP Custom",
+      persistence: {
+        provider: "ap-custom" as const,
+        sessionId: "ap-conv-1",
+      },
+    };
+    const tryReadStoredWorkerHistory = vi.fn(async (id: string) =>
+      id === nativeId ? nativeRecord : null,
+    );
+    const loadWorkerAgentSession = vi.fn();
+    const listProviderSubagents = vi.fn(async () => [
+      {
+        id: "sub-1",
+        parentAgentId: nativeId,
+        provider: "omp" as const,
+        title: "Subagent 1",
+        status: "completed" as const,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const archiveProviderSubagents = vi.fn(async () => ({
+      archived: ["sub-1"],
+      skippedIds: [],
+    }));
+    const stopAgentBackgroundWork = vi.fn(async () => undefined);
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        tryReadStoredWorkerHistory,
+        loadWorkerAgentSession,
+        listProviderSubagents,
+        archiveProviderSubagents,
+        getAgentBackgroundWorkSummary: (id: string) =>
+          id === nativeId ? { activeCount: 1, totalCount: 1 } : undefined,
+        listAgentBackgroundWork: (id: string) =>
+          id === nativeId
+            ? [
+                {
+                  id: "job-1",
+                  kind: "provider_job",
+                  title: "Background build",
+                  status: "running",
+                  stopToken: "tok-1",
+                  stoppable: true,
+                },
+              ]
+            : [],
+        stopAgentBackgroundWork,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) => {
+          if (id === nativeId) return nativeRecord;
+          if (id === apId) return apRecord;
+          return null;
+        }),
+      },
+    });
+    const source = {};
+    try {
+      // Event subscription keeps both update events on Worker Host.
+      await session.handleMessage(
+        {
+          type: "session.events.set_subscription.request",
+          requestId: "ev-sub",
+          events: [
+            "agent.background_work.update",
+            "agent.provider_subagents.update",
+            "status.server_info",
+          ],
+        },
+        source,
+      );
+      expect(messages.at(-1)).toMatchObject({
+        type: "session.events.set_subscription.response",
+        payload: { requestId: "ev-sub" },
+      });
+      expect(
+        filterLogicalHostEvents(
+          ["agent.background_work.update", "agent.provider_subagents.update", "status.server_info"],
+          true,
+        ),
+      ).toEqual([
+        "agent.background_work.update",
+        "agent.provider_subagents.update",
+        "status.server_info",
+      ]);
+
+      // Native Worker agent loads parent via requirePersistence/stored history without waking provider.
+      await session.handleMessage({
+        type: "agent.provider_subagents.list.request",
+        requestId: "sub-list",
+        parentAgentId: nativeId,
+      });
+      expect(tryReadStoredWorkerHistory).toHaveBeenCalledWith(nativeId);
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.list.response",
+        payload: {
+          requestId: "sub-list",
+          subagents: [expect.objectContaining({ id: "sub-1" })],
+          error: null,
+        },
+      });
+
+      await session.handleMessage({
+        type: "agent.provider_subagents.archive.request",
+        requestId: "sub-arch",
+        parentAgentId: nativeId,
+        subagentIds: ["sub-1"],
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.archive.response",
+        payload: { requestId: "sub-arch", archived: ["sub-1"], error: null },
+      });
+
+      // AP custom agent short-circuits without calling CP / loadWorkerAgentSession.
+      await session.handleMessage({
+        type: "agent.provider_subagents.list.request",
+        requestId: "ap-sub-list",
+        parentAgentId: apId,
+      });
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.list.response",
+        payload: { requestId: "ap-sub-list", subagents: [], error: null },
+      });
+
+      await session.handleMessage({
+        type: "agent.provider_subagents.timeline.get.request",
+        requestId: "ap-sub-tl",
+        parentAgentId: apId,
+        subagentId: "sub-1",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.provider_subagents.timeline.get.response",
+        payload: {
+          requestId: "ap-sub-tl",
+          error: expect.stringContaining("Provider subagent not found"),
+        },
+      });
+
+      // Background work list & stop succeed on Worker Host.
+      await session.handleMessage({
+        type: "agent.background_work.list.request",
+        requestId: "bg-list",
+        agentId: nativeId,
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.background_work.list.response",
+        payload: {
+          requestId: "bg-list",
+          items: [expect.objectContaining({ id: "job-1" })],
+          error: null,
+        },
+      });
+
+      await session.handleMessage({
+        type: "agent.background_work.stop.request",
+        requestId: "bg-stop",
+        agentId: nativeId,
+        itemId: "job-1",
+        stopToken: "tok-1",
+      });
+      expect(stopAgentBackgroundWork).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: nativeId, itemId: "job-1", stopToken: "tok-1" }),
+      );
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.background_work.stop.response",
+        payload: { requestId: "bg-stop", agentId: nativeId, itemId: "job-1", error: null },
+      });
+    } finally {
+      await session.cleanup();
     }
   });
 });
