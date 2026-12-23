@@ -2612,7 +2612,7 @@ export class OmpAgentSession implements AgentSession {
     const error = failed ? toolFailureMessage(result) : null;
     const status = failed ? "failed" : "completed";
     this.emitToolCallEvent(event.toolCallId, toolCall, status, result, error);
-    if (images.length > 0) {
+    if (images.length > 0 && !this.worker) {
       this.emitAsync(() =>
         renderOmpToolResultImages({
           images,

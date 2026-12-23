@@ -36,6 +36,11 @@ test("Worker Desktop browser access requires the admitted Host, exact socket, al
     "wait",
     "type",
     "keypress",
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "screenshot",
     "select",
     "hover",
     "drag",
@@ -87,12 +92,27 @@ test("Worker Desktop browser access requires the admitted Host, exact socket, al
     );
     await expect(execute(readonly)).rejects.toThrow("workspace.write");
     await expect(execute(sibling)).resolves.toMatchObject(BROWSER_NOT_CONNECTED);
-    await expect(
-      execute(owner, { ...input, cwd: "/workspace/other" }),
-    ).rejects.toThrow("workspace changed");
+    await expect(execute(owner, { ...input, cwd: "/workspace/other" })).rejects.toThrow(
+      "workspace changed",
+    );
     await expect(
       execute(owner, { ...input, command: { command: "new_tab", args: {} } }),
     ).rejects.toThrow("unavailable to Worker agents");
+    await expect(
+      execute(owner, {
+        ...input,
+        command: { command: "evaluate", args: { browserId: BROWSER_ID, function: "() => 1" } },
+      }),
+    ).rejects.toThrow("unavailable to Worker agents");
+    await expect(
+      execute(owner, {
+        ...input,
+        command: {
+          command: "navigate",
+          args: { browserId: BROWSER_ID, url: "file:///etc/passwd" },
+        },
+      }),
+    ).rejects.toThrow("http and https");
 
     const revokeSecondDesktop = grants.registerDesktop(sibling, secondDesktop, pod.signal);
     const pending = execute(owner);
@@ -174,6 +194,64 @@ test("Worker Desktop browser access requires the admitted Host, exact socket, al
     );
     await retired;
     await expect(execute(owner)).rejects.toThrow("admitted Host");
+  } finally {
+    pod.abort();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Worker Desktop browser forwards navigate, back, forward, reload, and screenshot for http/https tabs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-worker-browser-nav-"));
+  const pod = new AbortController();
+  try {
+    const workspaces = new FileBackedWorkspaceRegistry(
+      join(root, "workspaces.json"),
+      pino({ level: "silent" }),
+    );
+    await workspaces.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId: "one",
+        projectId: "project",
+        cwd: "/workspace/one",
+        kind: "directory",
+        displayName: "one",
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+      }),
+    );
+    const host = createStub<LogicalHost>({ workspaces, signal: pod.signal });
+    const owner = new WorkerAuthority(host, ["workspace.write"]);
+    const grants = new WorkerBrowserGrants(host);
+    const desktop = new FakeBrowserHostClient("stock-desktop");
+    grants.registerDesktop(owner, desktop, pod.signal);
+
+    for (const command of [
+      { command: "navigate", args: { browserId: BROWSER_ID, url: "https://example.com" } },
+      { command: "back", args: { browserId: BROWSER_ID } },
+      { command: "forward", args: { browserId: BROWSER_ID } },
+      { command: "reload", args: { browserId: BROWSER_ID } },
+      { command: "screenshot", args: { browserId: BROWSER_ID, fullPage: false } },
+    ] as const) {
+      const pending = grants.execute(
+        owner,
+        { workspaceId: "one", cwd: "/workspace/one", command },
+        () => {},
+      );
+      await vi.waitFor(() => expect(desktop.receivedRequests.at(-1)?.command).toEqual(command));
+      const req = desktop.receivedRequests.at(-1)!;
+      grants.receiveResponse(
+        {
+          type: "browser.automation.execute.response",
+          payload: {
+            requestId: req.requestId,
+            ok: true,
+            result: { command: "list_tabs", tabs: [] },
+          },
+        },
+        [desktop.id],
+      );
+      await expect(pending).resolves.toMatchObject({ ok: true });
+    }
   } finally {
     pod.abort();
     await rm(root, { recursive: true, force: true });

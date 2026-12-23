@@ -777,7 +777,10 @@ test("registers Worker Codex dynamicTools, guards item/tool/call with workerAdmi
     },
   });
   const executeTool = vi.fn(async (_name: string, args: unknown, ctx?: unknown) => ({
-    content: [{ type: "text", text: JSON.stringify({ args, hasContext: Boolean(ctx) }) }],
+    content: [
+      { type: "text" as const, text: JSON.stringify({ args, hasContext: Boolean(ctx) }) },
+      { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" },
+    ],
   }));
   const toolCatalog: PaseoToolCatalog = {
     tools: new Map([
@@ -835,6 +838,10 @@ test("registers Worker Codex dynamicTools, guards item/tool/call with workerAdmi
     expect(wrongTurn.success).toBe(false);
     const ok = await invoke(1002, "parent-turn");
     expect(ok.success).toBe(true);
+    expect(ok.contentItems).toContainEqual({
+      type: "inputImage",
+      imageUrl: "data:image/png;base64,iVBORw0KGgo=",
+    });
     expect(executeTool).toHaveBeenCalledOnce();
     expect(executeTool.mock.calls[0]?.[2]).toMatchObject({ workerAuthority: fakeAuthority });
 
