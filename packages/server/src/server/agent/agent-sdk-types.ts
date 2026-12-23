@@ -1123,6 +1123,8 @@ export interface AgentClient {
    * natively for the ones nobody set.
    */
   listControls?(config: AgentSessionConfig): Promise<AgentDraftControls>;
+  /** Clears any cached draft control probe results for this client. */
+  invalidateControlsCache?(): void;
   /** Effective options: provider defaults from `config.json` deep-merged with the agent's own. */
   effectiveOptions?(own: ProviderOptions | undefined): ProviderOptions;
   /**

@@ -1301,9 +1301,17 @@ export class Session {
       logger: this.sessionLogger,
     });
     this.workspaceRecovery = this.createWorkspaceRecovery();
-    this.diffSession = new DiffSession(checkoutDiffManager.streams, this.sessionLogger, {
-      retainWorkspaceDemand: (key, cwd) => this.workspaceObservation.retainCwdDemand(key, cwd),
-    });
+    const workerDiffs = this.logicalHost?.workspaceDiffs;
+    const retainWorkspaceDemand = this.logicalHost
+      ? () => () => {}
+      : (key: string, cwd: string) => this.workspaceObservation.retainCwdDemand(key, cwd);
+    this.diffSession = new DiffSession(
+      workerDiffs ?? checkoutDiffManager.streams,
+      this.sessionLogger,
+      {
+        retainWorkspaceDemand,
+      },
+    );
     this.checkoutSession = new CheckoutSession({
       host: {
         emit: (msg) => this.emit(msg),
@@ -1313,7 +1321,7 @@ export class Session {
         isWorkspaceObserved: (cwd) => this.workspaceObservation.isObservingCwd(cwd),
         noteWorkspaceDemand: (cwd, demandOptions) =>
           this.workspaceObservation.noteCwdDemand(cwd, demandOptions),
-        retainWorkspaceDemand: (key, cwd) => this.workspaceObservation.retainCwdDemand(key, cwd),
+        retainWorkspaceDemand,
         renameCurrentBranch: async (cwd, branch) =>
           (await resolveManagedWorkspaceScopeAsync(cwd, this.paseoHome))
             ? this.renameCurrentBranch(cwd, branch, {
@@ -1326,7 +1334,9 @@ export class Session {
       workspaceGitService: this.workspaceGitService,
       workerWorkspaceGit: this.workerWorkspaceGit,
       github: this.github,
-      checkoutDiffManager,
+      checkoutDiffManager: workerDiffs
+        ? workerDiffs.asCheckoutDiffSubscriber()
+        : checkoutDiffManager,
       gitMetadataGenerator: createGitMetadataGenerator({
         workspaceGitService: this.workspaceGitService,
         projectConfigStore: this.projectConfigStore,
@@ -2277,6 +2287,9 @@ export class Session {
           if (snapshot) {
             this.checkoutSession.emitStatusUpdate(workspace.cwd, snapshot, { force: true });
           }
+        }
+        if (workspace.kind !== "directory") {
+          this.logicalHost.workspaceDiffs?.invalidateForCwd(workspace.cwd);
         }
         await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
         return;

@@ -387,6 +387,21 @@ export function highlightDiffFromHunks(file: ParsedDiffFile): ParsedDiffFile {
 }
 
 /**
+ * Budgeted, non-blocking hunk-only syntax highlighting that never reads local disk.
+ */
+export async function highlightDiffFromHunksWithBudget(
+  file: ParsedDiffFile,
+  signal?: AbortSignal,
+): Promise<ParsedDiffFile> {
+  if (signal?.aborted || !isLanguageSupported(file.path) || hasOversizedDiffLine(file)) {
+    return file;
+  }
+  const reconstructed = await buildBudgetedReconstructedTokens(file, signal);
+  if (!reconstructed || signal?.aborted) return file;
+  return applyTokensToHunks(file, reconstructed.newTokensByLine, reconstructed.oldTokensByLine);
+}
+
+/**
  * Apply syntax highlighting to diff hunks using actual file content.
  * This provides better context for the parser.
  */

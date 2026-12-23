@@ -15,10 +15,12 @@ import type { LogicalHost } from "./logical-hosts.js";
 import { workerAdmission } from "./paseo-admission.js";
 import type { CreateWorktreeWorkspaceInput } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import {
-  probeWorkerWorkspaceWorktrees,
+  probeWorkerWorkspaceGitCapabilities,
   readWorkerCheckoutConfig,
+  readWorkerWorkspaceFile,
   requestWorkerWorkspaceGit,
   WorkerWorkspaceGitUnavailableError,
+  WorkerWorkspaceReadError,
 } from "./worker-workspace-reader.js";
 import type {
   WorkspaceGitBranchSuggestionsOptions,
@@ -36,6 +38,64 @@ type WorktreeSource = Extract<
 >;
 
 const MANAGED_WORKTREES_ROOT = "/workspace/.paseo-worktrees";
+const SAFE_GIT_REF_PATTERN = /^[A-Za-z0-9._/-]+$/;
+
+function assertSafeWorkerGitRef(ref: string, label: string): void {
+  if (
+    !ref ||
+    ref.startsWith("-") ||
+    !SAFE_GIT_REF_PATTERN.test(ref) ||
+    ref.includes("..") ||
+    ref.includes("@{")
+  ) {
+    throw new Error(`Invalid ${label}: ${ref}`);
+  }
+}
+
+const WorkerGitDiffMetaPayloadSchema = z.object({
+  baseSha: z.string().default(""),
+  headSha: z.string().default(""),
+  mergeBaseSha: z.string().default(""),
+  raw: z.string().default(""),
+  numstat: z.string().default(""),
+  untracked: z
+    .union([z.array(z.string()), z.string()])
+    .default([])
+    .transform((value) => (Array.isArray(value) ? value : value.split("\0").filter(Boolean))),
+});
+
+const WorkerGitDiffMetaResultSchema = z.discriminatedUnion("isGit", [
+  z.object({ isGit: z.literal(false) }),
+  z.object({
+    isGit: z.literal(true),
+    repoRoot: z.string(),
+    worktreeRoot: z.string(),
+    cwd: z.string(),
+    diffMeta: WorkerGitDiffMetaPayloadSchema,
+  }),
+]);
+
+const WorkerGitDiffPatchResultSchema = z.object({
+  isGit: z.literal(true),
+  repoRoot: z.string(),
+  worktreeRoot: z.string(),
+  cwd: z.string(),
+  patch: z.string().default(""),
+});
+
+const WorkerGitSwitchBranchResultSchema = z.object({
+  isGit: z.literal(true),
+  repoRoot: z.string(),
+  worktreeRoot: z.string(),
+  cwd: z.string(),
+  branch: z.string(),
+  head: z.string(),
+  source: z.enum(["local", "remote"]),
+});
+
+export type WorkerGitDiffMetaResult = z.output<typeof WorkerGitDiffMetaResultSchema>;
+export type WorkerGitDiffPatchResult = z.output<typeof WorkerGitDiffPatchResultSchema>;
+export type WorkerGitSwitchBranchResult = z.output<typeof WorkerGitSwitchBranchResultSchema>;
 const ExistingWorktrees = z
   .array(
     z.object({
@@ -121,29 +181,45 @@ export class WorkerWorkspaceGit implements Pick<
   "getSnapshot" | "getGitSnapshot" | "suggestBranchesForCwd" | "validateBranchRef"
 > {
   existingWorktreesAvailable = false;
-  private existingWorktreesProbe?: Promise<void>;
+  diffAvailable = false;
+  switchBranchAvailable = false;
+  private capabilitiesProbed = false;
+  private capabilitiesProbe?: Promise<void>;
 
   constructor(private readonly host: LogicalHost) {}
 
-  probeExistingWorktrees(): Promise<void> {
-    if (this.existingWorktreesAvailable) return Promise.resolve();
-    return (this.existingWorktreesProbe ??= this.probeExistingWorktreesForTarget().finally(() => {
-      this.existingWorktreesProbe = undefined;
+  probeCapabilities(): Promise<void> {
+    if (this.capabilitiesProbed) return Promise.resolve();
+    return (this.capabilitiesProbe ??= this.probeCapabilitiesForTarget().finally(() => {
+      this.capabilitiesProbe = undefined;
     }));
   }
 
-  private async probeExistingWorktreesForTarget(): Promise<void> {
+  probeExistingWorktrees(): Promise<void> {
+    return this.probeCapabilities();
+  }
+
+  private async probeCapabilitiesForTarget(): Promise<void> {
     const runtime = this.host.getWorkerRuntime();
     const authority = workerAdmission.getStore();
     if (!runtime || authority?.host !== this.host) return;
     try {
       const target = await runtime.resolveTarget();
-      this.existingWorktreesAvailable = await probeWorkerWorkspaceWorktrees(
+      const capabilities = await probeWorkerWorkspaceGitCapabilities(
         target,
         AbortSignal.any([authority.signal, AbortSignal.timeout(2_000)]),
       );
-    } catch {
+      this.existingWorktreesAvailable = capabilities.worktrees;
+      this.diffAvailable = capabilities.diff;
+      this.switchBranchAvailable = capabilities.switchBranch;
+      this.capabilitiesProbed = true;
+    } catch (error) {
+      const deterministic =
+        error instanceof WorkerWorkspaceReadError && (error.status === 404 || error.status === 400);
+      this.capabilitiesProbed = deterministic;
       this.existingWorktreesAvailable = false;
+      this.diffAvailable = false;
+      this.switchBranchAvailable = false;
     }
   }
 
@@ -296,6 +372,50 @@ export class WorkerWorkspaceGit implements Pick<
     return { cwd, project, workspace };
   }
 
+  private async callRaw(
+    project: PersistedProjectRecord,
+    request: {
+      operation:
+        | "snapshot"
+        | "branches"
+        | "validate-branch"
+        | "create"
+        | "rename-first-agent"
+        | "worktrees"
+        | "attach"
+        | "diff-meta"
+        | "diff-patch"
+        | "switch-branch";
+      cwd: string;
+      workspaceId?: string;
+      slug?: string;
+      action?: "branch-off" | "checkout";
+      ref?: string;
+      base?: string;
+      branch?: string;
+      expectedBranch?: string;
+      mode?: "uncommitted" | "base" | "all";
+      ignoreWhitespace?: boolean;
+      paths?: string[];
+    },
+  ): Promise<unknown> {
+    const runtime = this.host.getWorkerRuntime();
+    const authority = workerAdmission.getStore();
+    if (!runtime || authority?.host !== this.host) {
+      throw new Error("Worker workspace Git requires a current admission");
+    }
+    const target = await runtime.resolveTarget();
+    return requestWorkerWorkspaceGit(
+      target,
+      {
+        ...request,
+        project: workerPath(project.rootPath),
+        cwd: workerPath(request.cwd),
+      },
+      authority.signal,
+    );
+  }
+
   private async call(
     project: PersistedProjectRecord,
     request: {
@@ -317,23 +437,137 @@ export class WorkerWorkspaceGit implements Pick<
       expectedBranch?: string;
     },
   ) {
+    return Result.parse(await this.callRaw(project, request));
+  }
+
+  private async resolveDiffScope(
+    raw: string,
+    options: { mode: "uncommitted" | "base" | "all"; base?: string },
+  ) {
+    if (!this.diffAvailable) {
+      throw new WorkerWorkspaceGitUnavailableError("Update the Worker image to view diffs");
+    }
+    const { cwd, project, workspace } = await this.readLocation(raw);
+    const placement = await this.bridgeWorkspace(project, cwd, workspace);
+    const base =
+      options.mode === "uncommitted"
+        ? undefined
+        : options.base?.trim() || placement?.baseBranch || undefined;
+    if (base !== undefined) assertSafeWorkerGitRef(base, "base");
+    return { cwd, project, placement, base };
+  }
+
+  async diffMeta(
+    raw: string,
+    options: {
+      mode: "uncommitted" | "base" | "all";
+      base?: string;
+      ignoreWhitespace?: boolean;
+    },
+  ): Promise<WorkerGitDiffMetaResult> {
+    const { cwd, project, placement, base } = await this.resolveDiffScope(raw, options);
+    const rawResult = await this.callRaw(project, {
+      operation: "diff-meta",
+      cwd,
+      workspaceId: placement?.workspaceId,
+      mode: options.mode,
+      ...(base !== undefined ? { base } : {}),
+      ...(options.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+    });
+    return WorkerGitDiffMetaResultSchema.parse(rawResult);
+  }
+
+  async diffPatch(
+    raw: string,
+    options: {
+      mode: "uncommitted" | "base" | "all";
+      base?: string;
+      ignoreWhitespace?: boolean;
+      paths: string[];
+    },
+  ): Promise<WorkerGitDiffPatchResult> {
+    if (options.paths.length === 0 || options.paths.length > 128) {
+      throw new Error("Invalid Worker diff patch path batch size");
+    }
+    const { cwd, project, placement, base } = await this.resolveDiffScope(raw, options);
+    const rawResult = await this.callRaw(project, {
+      operation: "diff-patch",
+      cwd,
+      workspaceId: placement?.workspaceId,
+      mode: options.mode,
+      ...(base !== undefined ? { base } : {}),
+      ...(options.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+      paths: options.paths,
+    });
+    return WorkerGitDiffPatchResultSchema.parse(rawResult);
+  }
+
+  async readUntrackedFile(
+    worktreeRoot: string,
+    path: string,
+    maxBytes: number,
+  ): Promise<Uint8Array | "too_large" | null> {
     const runtime = this.host.getWorkerRuntime();
     const authority = workerAdmission.getStore();
     if (!runtime || authority?.host !== this.host) {
       throw new Error("Worker workspace Git requires a current admission");
     }
     const target = await runtime.resolveTarget();
-    return Result.parse(
-      await requestWorkerWorkspaceGit(
-        target,
-        {
-          ...request,
-          project: workerPath(project.rootPath),
-          cwd: workerPath(request.cwd),
-        },
-        authority.signal,
-      ),
+    try {
+      const file = await readWorkerWorkspaceFile(target, {
+        cwd: workerPath(worktreeRoot),
+        path,
+        signal: authority.signal,
+        maxBytes,
+      });
+      return file.bytes;
+    } catch (error) {
+      if (error instanceof WorkerWorkspaceReadError) {
+        if (error.status === 413) return "too_large";
+        if (error.status === 400 || error.status === 404) return null;
+      }
+      throw error;
+    }
+  }
+
+  async switchBranch(raw: string, rawBranch: string): Promise<WorkerGitSwitchBranchResult> {
+    if (!this.switchBranchAvailable) {
+      throw new WorkerWorkspaceGitUnavailableError("Update the Worker image to switch branches");
+    }
+    const branch = rawBranch.trim();
+    assertSafeWorkerGitRef(branch, "branch");
+    const { cwd, project, workspace } = await this.readLocation(raw);
+    const placement = await this.bridgeWorkspace(project, cwd, workspace);
+    const rawResult = await this.callRaw(project, {
+      operation: "switch-branch",
+      cwd,
+      workspaceId: placement?.workspaceId,
+      branch,
+    });
+    const result = WorkerGitSwitchBranchResultSchema.parse(rawResult);
+    const matchingWorktrees = (await this.host.workspaces.listActive()).filter(
+      (record) =>
+        record.kind === "worktree" &&
+        (record.cwd === cwd || record.workspaceId === placement?.workspaceId),
     );
+    for (const record of matchingWorktrees) {
+      await this.host.workspaces.update(record.workspaceId, (current) => {
+        if (
+          current.archivedAt ||
+          current.kind !== "worktree" ||
+          (current.cwd !== cwd && current.workspaceId !== placement?.workspaceId) ||
+          current.branch === result.branch
+        ) {
+          return current;
+        }
+        return {
+          ...current,
+          branch: result.branch,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    }
+    return result;
   }
 
   async provisionWorktree(input: {
@@ -405,6 +639,9 @@ export class WorkerWorkspaceGit implements Pick<
       branch,
       expectedBranch,
     });
+    if (result.branch) {
+      this.host.workspaceDiffs?.invalidateForCwd(workspace.cwd);
+    }
     return result.branch ?? null;
   }
 
@@ -449,6 +686,7 @@ export class WorkerWorkspaceGit implements Pick<
         return { ...current, baseBranch: baseRef, updatedAt: new Date().toISOString() };
       });
       if (!updated) throw new Error("Workspace is unavailable");
+      this.host.workspaceDiffs?.invalidateForCwd(workspace.cwd);
       return baseRef;
     });
   }

@@ -300,6 +300,8 @@ interface OmpAgentSessionOptions {
   providerIdleDeadlineMs?: number;
   /** Shared by every session of the client so a relaunched agent keeps its ledger. */
   mountNotices: OmpMountNoticeLedgers;
+  /** Invoked when a live session observes a persisted Fast mode toggle. */
+  onFastModeChanged?: () => void;
   /** The Paseo agent whose projection this session feeds; absent for direct client use. */
   agentId?: string;
   /**
@@ -921,6 +923,7 @@ export class OmpAgentSession implements AgentSession {
     this.logger = options.logger;
     this.live = options.live ?? true;
     this.mountNotices = options.mountNotices;
+    this.onFastModeChanged = options.onFastModeChanged;
     this.agentId = options.agentId;
     this.providerIdleScheduler = options.providerIdleScheduler ?? createOmpProviderIdleScheduler();
     this.providerIdleDeadlineMs = options.providerIdleDeadlineMs ?? OMP_PROVIDER_IDLE_DEADLINE_MS;
@@ -990,6 +993,7 @@ export class OmpAgentSession implements AgentSession {
   private runtimeSession: OmpRuntimeSession;
   private hostTools?: OmpHostToolRouter;
   private readonly restartRuntime: OmpAgentSessionOptions["restartRuntime"];
+  private readonly onFastModeChanged?: () => void;
   private readonly config: AgentSessionConfig;
   private readonly logger: Logger;
 
@@ -1031,6 +1035,7 @@ export class OmpAgentSession implements AgentSession {
         fastModeEnabled: result.enabled,
         fastModeActive: result.active,
       };
+      this.onFastModeChanged?.();
     }
     if (typeof this.state.fastModeEnabled === "boolean") {
       this.rememberFastMode(this.state.fastModeEnabled);
@@ -3027,6 +3032,7 @@ export class OmpAgentSession implements AgentSession {
     this.state = state;
     if (this.state.fastModeEnabled !== before && typeof this.state.fastModeEnabled === "boolean") {
       this.rememberFastMode(this.state.fastModeEnabled);
+      this.onFastModeChanged?.();
       this.emit({
         type: "options_changed",
         provider: this.provider,
@@ -3042,6 +3048,14 @@ export class OmpAgentSession implements AgentSession {
 
 function isRemovedRecordedModelError(error: unknown): boolean {
   return error instanceof Error && /Could not restore model \S+/.test(error.message);
+}
+
+const OMP_CONTROLS_CACHE_TTL_MS = 60_000;
+const OMP_CONTROLS_CACHE_MAX_ENTRIES = 64;
+
+interface OmpControlsProbeResult {
+  hasFastMode: boolean;
+  fastModeEnabled: boolean;
 }
 
 export class OmpAgentClient implements AgentClient {
@@ -3062,6 +3076,12 @@ export class OmpAgentClient implements AgentClient {
   private readonly workerPodUid?: string;
   private workerCatalogFlagsUnsupported = false;
   private readonly mountNotices = new OmpMountNoticeLedgers();
+  private readonly controlsCache = new Map<
+    string,
+    { value: OmpControlsProbeResult; expiresAt: number }
+  >();
+  private readonly controlsInFlight = new Map<string, Promise<OmpControlsProbeResult>>();
+  private controlsCacheEpoch = 0;
 
   constructor(options: OmpAgentClientOptions) {
     const runtimeSettings = mergeOmpRuntimeSettings(
@@ -3139,6 +3159,7 @@ export class OmpAgentClient implements AgentClient {
     if (typeof value !== "boolean" || !hasOmpFastMode(state) || value === state.fastModeEnabled)
       return state;
     const result = await runtimeSession.setFastMode(value);
+    this.invalidateControlsCache();
     return { ...state, fastModeEnabled: result.enabled, fastModeActive: result.active };
   }
 
@@ -3199,6 +3220,7 @@ export class OmpAgentClient implements AgentClient {
         observeModelUsage: this.observeModelUsage,
         providerIdleDeadlineMs: this.providerIdleDeadlineMs,
         mountNotices: this.mountNotices,
+        onFastModeChanged: () => this.invalidateControlsCache(),
         agentId: launchContext?.agentId,
       });
     } catch (error) {
@@ -3299,6 +3321,7 @@ export class OmpAgentClient implements AgentClient {
         observeModelUsage: this.observeModelUsage,
         providerIdleDeadlineMs: this.providerIdleDeadlineMs,
         mountNotices: this.mountNotices,
+        onFastModeChanged: () => this.invalidateControlsCache(),
         agentId: launchContext?.agentId,
         live: false,
       });
@@ -3611,14 +3634,83 @@ export class OmpAgentClient implements AgentClient {
     }
   }
 
+  invalidateControlsCache(): void {
+    this.controlsCacheEpoch += 1;
+    this.controlsCache.clear();
+    this.controlsInFlight.clear();
+  }
+
   async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
     const options = config.providerOptions ?? {};
     const launchMode = this.resolveLaunchMode(config.modeId, options);
+    const { runtimeOptions } = resolveOmpProviderOptions(options);
+    // Worker OMP capabilities are Pod-scoped and shared across workspaces, matching fetchCatalog().
+    const probeCwd = this.launchWorker ? "/workspace" : config.cwd;
+    const cacheKey = JSON.stringify([
+      probeCwd,
+      config.model ?? null,
+      launchMode.modeId,
+      runtimeOptions.sessionDir ?? null,
+      runtimeOptions.rpcTimeoutMs ?? null,
+      launchMode.modelRoles ?? null,
+    ]);
+    const formatControls = (probe: OmpControlsProbeResult): AgentDraftControls =>
+      probe.hasFastMode
+        ? {
+            controls: [OMP_FAST_CONTROL],
+            options: { fast_mode: probe.fastModeEnabled, ...options },
+          }
+        : { controls: [], options: { ...options } };
+
+    const cached = this.controlsCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return formatControls(cached.value);
+      }
+      this.controlsCache.delete(cacheKey);
+    }
+
+    const existing = this.controlsInFlight.get(cacheKey);
+    if (existing) {
+      return formatControls(await existing);
+    }
+
+    const epoch = this.controlsCacheEpoch;
+    const probePromise = this.probeControls(probeCwd, config.model, launchMode, options)
+      .then((result) => {
+        if (this.controlsCacheEpoch === epoch) {
+          this.controlsCache.delete(cacheKey);
+          if (this.controlsCache.size >= OMP_CONTROLS_CACHE_MAX_ENTRIES) {
+            const oldestKey = this.controlsCache.keys().next().value;
+            if (oldestKey !== undefined) this.controlsCache.delete(oldestKey);
+          }
+          this.controlsCache.set(cacheKey, {
+            value: result,
+            expiresAt: Date.now() + OMP_CONTROLS_CACHE_TTL_MS,
+          });
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.controlsInFlight.get(cacheKey) === probePromise) {
+          this.controlsInFlight.delete(cacheKey);
+        }
+      });
+    this.controlsInFlight.set(cacheKey, probePromise);
+    return formatControls(await probePromise);
+  }
+
+  private async probeControls(
+    cwd: string,
+    model: string | undefined,
+    launchMode: ReturnType<OmpAgentClient["resolveLaunchMode"]>,
+    options: ProviderOptions,
+  ): Promise<OmpControlsProbeResult> {
     const startProbe = (includeLightFlags: boolean) =>
       this.resolveRuntime(options).startSession({
-        cwd: config.cwd,
+        cwd,
         protocolMode: "rpc-ui",
-        model: config.model,
+        model,
         modeId: launchMode.modeId,
         noSession: true,
         ...(this.launchWorker
@@ -3646,12 +3738,10 @@ export class OmpAgentClient implements AgentClient {
     }
     try {
       const state = await probe.getState();
-      if (!hasOmpFastMode(state)) return { controls: [], options };
-
-      return {
-        controls: [OMP_FAST_CONTROL],
-        options: { fast_mode: state.fastModeEnabled, ...options },
-      };
+      if (!hasOmpFastMode(state)) {
+        return { hasFastMode: false, fastModeEnabled: false };
+      }
+      return { hasFastMode: true, fastModeEnabled: Boolean(state.fastModeEnabled) };
     } finally {
       await probe.close();
     }

@@ -33,6 +33,11 @@ import type {
   WorkspaceGitService,
   WorkspaceGitSnapshotOptions,
 } from "../../workspace-git-service.js";
+import {
+  WorkerWorkspaceGitUnavailableError,
+  WorkerWorkspaceReadError,
+} from "../../worker-workspace-reader.js";
+import type { WorkerGitSwitchBranchResult } from "../../workspace-worker-git.js";
 import { assertSafeGitRef } from "../../worktree-session.js";
 import type { GitMutationService } from "../git-mutation/git-mutation-service.js";
 import type {
@@ -138,6 +143,8 @@ export interface CheckoutSessionOptions {
     "getSnapshot" | "getGitSnapshot" | "validateBranchRef" | "suggestBranchesForCwd"
   > & {
     listExistingWorktrees(cwd: string): Promise<Awaited<ReturnType<typeof listGitWorktrees>>>;
+    switchBranchAvailable: boolean;
+    switchBranch(cwd: string, branch: string): Promise<WorkerGitSwitchBranchResult>;
   };
   github: ForgeService;
   checkoutDiffManager: CheckoutDiffSubscriber;
@@ -506,8 +513,9 @@ export class CheckoutSession {
   async handleReadDiffRequest(
     msg: Extract<SessionInboundMessage, { type: "checkout.diff.get.request" }>,
   ): Promise<void> {
+    const resolvedCwd = this.workerWorkspaceGit ? msg.cwd : expandTilde(msg.cwd);
     const snapshot = await this.checkoutDiffManager.read({
-      cwd: expandTilde(msg.cwd),
+      cwd: resolvedCwd,
       compare: msg.compare,
     });
     this.host.emit({
@@ -520,7 +528,7 @@ export class CheckoutSession {
     msg: SubscribeCheckoutDiffRequest,
     ownership: SessionDelivery,
   ): Promise<void> {
-    const resolvedCwd = expandTilde(msg.cwd);
+    const resolvedCwd = this.workerWorkspaceGit ? msg.cwd : expandTilde(msg.cwd);
     let bootstrap: Promise<CheckoutDiffSubscription> | undefined;
     let releaseDemand: (() => void) | undefined;
     const owner = ownership.begin(
@@ -594,6 +602,7 @@ export class CheckoutSession {
           reason: "manual-refresh",
         });
         this.emitStatusUpdate(cwd, snapshot, { force: true });
+        await this.checkoutDiffManager.scheduleRefreshForCwd(resolvedCwd);
       } else {
         await this.host.noteWorkspaceDemand(resolvedCwd);
         (await this.resolveForgeService(resolvedCwd))?.service.invalidate({ cwd: resolvedCwd });
@@ -675,6 +684,67 @@ export class CheckoutSession {
     msg: Extract<SessionInboundMessage, { type: "checkout_switch_branch_request" }>,
   ): Promise<void> {
     const { cwd, branch, requestId } = msg;
+
+    if (this.workerWorkspaceGit) {
+      if (!this.workerWorkspaceGit.switchBranchAvailable) {
+        this.host.emit({
+          type: "checkout_switch_branch_response",
+          payload: {
+            cwd,
+            success: false,
+            branch,
+            error: {
+              code: "NOT_ALLOWED",
+              message: "Update the Worker image to switch branches",
+            },
+            requestId,
+          },
+        });
+        return;
+      }
+      try {
+        const result = await this.workerWorkspaceGit.switchBranch(cwd, branch);
+        try {
+          const snapshot = await this.workerWorkspaceGit.getSnapshot(cwd, {
+            force: true,
+            includeForge: true,
+            reason: "switch-branch",
+          });
+          this.emitStatusUpdate(cwd, snapshot, { force: true });
+        } catch (snapshotError) {
+          this.logger.warn(
+            { err: snapshotError, cwd },
+            "Failed to refresh checkout status after Worker branch switch",
+          );
+        }
+        await this.host.emitWorkspaceUpdateForCwd(cwd);
+        await this.scheduleDiffRefresh(cwd);
+
+        this.host.emit({
+          type: "checkout_switch_branch_response",
+          payload: {
+            cwd,
+            success: true,
+            branch: result.branch,
+            source: result.source,
+            error: null,
+            requestId,
+          },
+        });
+      } catch (error) {
+        this.host.emit({
+          type: "checkout_switch_branch_response",
+          payload: {
+            cwd,
+            success: false,
+            branch,
+            error: toWorkerSwitchBranchError(error, branch),
+            requestId,
+          },
+        });
+      }
+      return;
+    }
 
     try {
       await this.ensureCheckoutGitRepository(cwd);
@@ -1630,4 +1700,29 @@ function toPullRequestTimelinePayloadItem(
   item: PullRequestTimelineItem,
 ): PullRequestTimelinePayloadItem {
   return item;
+}
+
+function toWorkerSwitchBranchError(
+  error: unknown,
+  branch: string,
+): ReturnType<typeof toCheckoutError> {
+  if (error instanceof WorkerWorkspaceGitUnavailableError) {
+    return { code: "NOT_ALLOWED", message: "Update the Worker image to switch branches" };
+  }
+  if (error instanceof WorkerWorkspaceReadError) {
+    if (error.gitErrorCode === "dirty_working_tree") {
+      return {
+        code: "NOT_ALLOWED",
+        message:
+          "Working tree has local modifications. Commit or clean them in the terminal before switching branches.",
+      };
+    }
+    if (error.gitErrorCode === "branch_not_found") {
+      return {
+        code: "UNKNOWN",
+        message: `Branch not found: ${branch}`,
+      };
+    }
+  }
+  return toCheckoutError(error);
 }

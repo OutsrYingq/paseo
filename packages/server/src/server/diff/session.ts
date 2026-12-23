@@ -18,7 +18,7 @@ export class DiffSession {
   private readonly retainWorkspaceDemand: (key: string, cwd: string) => () => void;
 
   constructor(
-    private subscriptions: DiffSubscriptions,
+    private subscriptions: Pick<DiffSubscriptions, "subscribe">,
     private logger: Pick<Logger, "debug" | "error">,
     options: DiffSessionOptions,
   ) {
