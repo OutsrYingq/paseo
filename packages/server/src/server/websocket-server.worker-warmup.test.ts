@@ -679,3 +679,80 @@ test("logs unexpected Worker hello admission failures without leaking credential
     await removeTempDir(root);
   }
 });
+
+test("worker server_info advertises diffSubscription, checkoutDiffAll, and checkoutRefresh only when diffAvailable is true", async () => {
+  const root = await createTempDir("paseo-ws-worker-diff-features-", { cleanup: "manual" });
+  const admissionData: PaseoAdmission = {
+    workerId: "ctr-00000000000c",
+    version: { epoch: 1, sequence: 1 },
+    revision: 1,
+    serverId: "srv_00000000000c",
+    target: { url: "wss://worker.test/v1/process", tlsServerName: "worker.test", podUid: "pod-c" },
+    workerProviders: ["codex"],
+    permissions: ["daemon.read", "workspace.read", "workspace.write"],
+  };
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => admissionData),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+
+    const admitted = await hosts.admit("c.test", "worker-password", new AbortController().signal);
+    const workspaceGit = admitted.host.workspaceGit!;
+    const probeSpy = vi.spyOn(workspaceGit, "probeCapabilities").mockImplementation(async () => {
+      workspaceGit.existingWorktreesAvailable = true;
+      workspaceGit.diffAvailable = false;
+      workspaceGit.switchBranchAvailable = false;
+    });
+
+    // Legacy Worker: worktrees=true, diff=false -> omit diffSubscription, checkoutDiffAll, checkoutRefresh.
+    const legacyClient = await connectAndHello({
+      port,
+      hostHeader: "c.test",
+      clientId: "legacy-check",
+      clientType: "browser",
+    });
+    sockets.push(legacyClient.ws);
+    expect(legacyClient.serverInfo.features?.checkoutWorktreeList).toBe(true);
+    expect(legacyClient.serverInfo.features).not.toHaveProperty("diffSubscription");
+    expect(legacyClient.serverInfo.features).not.toHaveProperty("checkoutDiffAll");
+    expect(legacyClient.serverInfo.features).not.toHaveProperty("checkoutRefresh");
+
+    // Modern Worker: diff=true -> advertise diffSubscription, checkoutDiffAll, checkoutRefresh.
+    probeSpy.mockImplementation(async () => {
+      workspaceGit.existingWorktreesAvailable = true;
+      workspaceGit.diffAvailable = true;
+      workspaceGit.switchBranchAvailable = true;
+    });
+    const modernClient = await connectAndHello({
+      port,
+      hostHeader: "c.test",
+      clientId: "modern-check",
+      clientType: "browser",
+    });
+    sockets.push(modernClient.ws);
+    expect(modernClient.serverInfo.features).toMatchObject({
+      checkoutWorktreeList: true,
+      diffSubscription: true,
+      checkoutDiffAll: true,
+      checkoutRefresh: true,
+    });
+
+    admitted.release();
+  } finally {
+    for (const socket of sockets) {
+      socket.terminate();
+    }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});

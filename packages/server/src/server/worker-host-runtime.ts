@@ -362,7 +362,11 @@ export function createWorkerHostRuntime(
 
   agentManager.setQueuedFollowUpHook({
     hasReadyFollowUp: (agentId) => agentMessages.hasReadyFollowUp(agentId),
-    onForegroundTurnFinalized: (agentId) => agentMessages.notifyTurnEnded(agentId),
+    onForegroundTurnFinalized: (agentId) => {
+      agentMessages.notifyTurnEnded(agentId);
+      const cwd = agentManager.getAgent(agentId)?.cwd ?? host.agents.getCached(agentId)?.cwd;
+      if (cwd) host.workspaceDiffs?.invalidateForCwd(cwd);
+    },
   });
   agentManager.setAgentRemovedCallback(async (agentId) => {
     await agentMessages

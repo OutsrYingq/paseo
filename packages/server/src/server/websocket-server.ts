@@ -2565,7 +2565,7 @@ export class VoiceAssistantWebSocketServer {
     const workspaceGit = host.workspaceGit;
     if (!workspaceGit) return;
     await workerAdmission.run(new WorkerAuthority(host, admission.permissions), () =>
-      workspaceGit.probeExistingWorktrees(),
+      workspaceGit.probeCapabilities(),
     );
   }
 
@@ -3041,6 +3041,9 @@ export class VoiceAssistantWebSocketServer {
         ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
         ...(logicalHost.workspaceGit?.existingWorktreesAvailable
           ? { checkoutWorktreeList: true, workspaceBaseBranch: true, worktreeRefActions: true }
+          : {}),
+        ...(logicalHost.workspaceGit?.diffAvailable
+          ? { diffSubscription: true, checkoutDiffAll: true, checkoutRefresh: true }
           : {}),
         explicitEventSubscriptions: true,
         stableProjectIdentity: true,

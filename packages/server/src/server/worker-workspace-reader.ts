@@ -15,6 +15,7 @@ const MAX_FILE_BYTES = 1_048_576;
 const MAX_ENTRIES = 512;
 // Bounds the encoded listing as well as the number of decoded entries.
 const MAX_ENTRIES_BYTES = 1_048_576;
+const MAX_DIFF_BYTES = 2 * 1_048_576;
 const ModifiedAt = z.iso.datetime({ offset: true });
 const Entries = z.object({
   entries: z.array(
@@ -36,19 +37,21 @@ const STATUS_ERRORS = {
   503: "Worker bridge unavailable",
 } as const;
 
-class WorkerWorkspaceReadError extends Error {
+export class WorkerWorkspaceReadError extends Error {
+  readonly gitErrorCode?: string;
   constructor(
     readonly status: keyof typeof STATUS_ERRORS,
     message: string = STATUS_ERRORS[status],
-    options?: ErrorOptions,
+    options?: ErrorOptions & { gitErrorCode?: string },
   ) {
     super(message, options);
+    this.gitErrorCode = options?.gitErrorCode;
   }
 }
 
 export class WorkerWorkspaceGitUnavailableError extends Error {
-  constructor() {
-    super("Worker workspace Git is unavailable");
+  constructor(message = "Worker workspace Git is unavailable") {
+    super(message);
   }
 }
 
@@ -117,10 +120,16 @@ export function createWorkerWorkspaceDirectory(
   );
 }
 
-export function probeWorkerWorkspaceWorktrees(
+export interface WorkerWorkspaceGitCapabilities {
+  worktrees: boolean;
+  diff: boolean;
+  switchBranch: boolean;
+}
+
+export function probeWorkerWorkspaceGitCapabilities(
   target: WorkerBridgeTarget,
   signal: AbortSignal,
-): Promise<boolean> {
+): Promise<WorkerWorkspaceGitCapabilities> {
   const body = JSON.stringify({ podUid: target.podUid, operation: "worktrees-capability" });
   return requestWorkerWorkspace(
     target,
@@ -128,17 +137,38 @@ export function probeWorkerWorkspaceWorktrees(
     { method: "POST", cwd: "/workspace", signal, body },
     (response) => {
       response.resume();
-      return response.statusCode === 204 && response.headers["x-ap-workspace-worktrees"] === "1";
+      checkStatus(response, 204);
+      return {
+        worktrees: response.headers["x-ap-workspace-worktrees"] === "1",
+        diff: response.headers["x-ap-workspace-git-diff"] === "1",
+        switchBranch: response.headers["x-ap-workspace-git-switch-branch"] === "1",
+      };
     },
   );
 }
 
+export async function probeWorkerWorkspaceWorktrees(
+  target: WorkerBridgeTarget,
+  signal: AbortSignal,
+): Promise<boolean> {
+  try {
+    return (await probeWorkerWorkspaceGitCapabilities(target, signal)).worktrees;
+  } catch (error) {
+    if (error instanceof WorkerWorkspaceReadError && error.status !== 503) return false;
+    throw error;
+  }
+}
+
 export function requestWorkerWorkspaceGit(
   target: WorkerBridgeTarget,
-  input: { operation: string; cwd: string; project: string },
+  input: { operation: string; cwd: string; project: string } & Record<string, unknown>,
   signal: AbortSignal,
 ): Promise<unknown> {
   const body = JSON.stringify({ ...input, podUid: target.podUid });
+  const maxBytes =
+    input.operation === "diff-meta" || input.operation === "diff-patch"
+      ? MAX_DIFF_BYTES
+      : MAX_ENTRIES_BYTES;
   return requestWorkerWorkspace(
     target,
     "/v1/workspace/git",
@@ -148,14 +178,19 @@ export function requestWorkerWorkspaceGit(
         throw new WorkerWorkspaceGitUnavailableError();
       }
       if (response.statusCode === 422) {
-        throw new WorkerWorkspaceReadError(400, "Worker rejected the workspace Git operation");
+        const rawCode = response.headers["x-ap-workspace-git-error"];
+        const gitErrorCode =
+          typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
+        throw new WorkerWorkspaceReadError(400, "Worker rejected the workspace Git operation", {
+          gitErrorCode,
+        });
       }
       checkStatus(response, 200);
       let size = 0;
       const chunks: Buffer[] = [];
       for await (const chunk of response as AsyncIterable<Buffer>) {
         size += chunk.length;
-        if (size > MAX_ENTRIES_BYTES) throw new WorkerWorkspaceReadError(413);
+        if (size > maxBytes) throw new WorkerWorkspaceReadError(413);
         chunks.push(chunk);
       }
       try {

@@ -27,6 +27,7 @@ import {
 import { AP_CONVERSATION_PROVIDER, type ApConversationTransport } from "./ap-conversations.js";
 import { DaemonConfigStore } from "./daemon-config-store.js";
 import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
+import { WorkerDiffSubscriptions } from "./diff/worker-subscriptions.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import type { LogicalHostConfig, WorkerBridgeTarget } from "./logical-host-config.js";
 import type { ModelUsageRegistry } from "./model-usage/registry.js";
@@ -65,6 +66,7 @@ export class LogicalHost {
   readonly directorySync = new DirectorySyncService();
   readonly workspaceOrganization?: WorkerWorkspaceOrganization;
   readonly workspaceGit?: WorkerWorkspaceGit;
+  readonly workspaceDiffs?: WorkerDiffSubscriptions;
   readonly terminals?: ApTerminalManager;
   terminalAvailable = false;
   skillsAvailable = false;
@@ -196,6 +198,11 @@ export class LogicalHost {
           worker.modelUsage,
         );
         this.workspaceGit = new WorkerWorkspaceGit(this);
+        this.workspaceDiffs = new WorkerDiffSubscriptions(
+          this,
+          this.workspaceGit,
+          this.logger.child({ module: "worker-diff" }),
+        );
         this.workspaceOrganization = new WorkerWorkspaceOrganization({
           projects: this.projects,
           workspaces: this.workspaces,
@@ -284,6 +291,7 @@ export class LogicalHost {
 
   async close(): Promise<void> {
     this.stopAccepting("LogicalHost closing");
+    await this.workspaceDiffs?.close();
     await this.terminals?.closeTerminals().catch((err: unknown) => {
       this.logger.warn({ err }, "Could not close retired Worker terminals");
     });
