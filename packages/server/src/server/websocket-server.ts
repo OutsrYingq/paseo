@@ -2735,8 +2735,23 @@ export class VoiceAssistantWebSocketServer {
       pending.admission = resolved.admission;
       return true;
     } catch (error) {
-      if (!this.logicalHosts)
+      if (!this.logicalHosts) {
         pending.connectionLogger.error({ err: error }, "Failed to resolve hello credential");
+      } else if (!(error instanceof AdmissionError)) {
+        pending.connectionLogger.error(
+          { err: error, host: pending.identity.host },
+          "Failed to admit Worker hello",
+        );
+      } else if (
+        error.code === "invalid_response" ||
+        error.code === "incompatible_admission_protocol" ||
+        error.code === "temporarily_unavailable"
+      ) {
+        pending.connectionLogger.warn(
+          { code: error.code, host: pending.identity.host },
+          "Worker hello admission failed",
+        );
+      }
       if (this.pendingConnections.get(ws) === pending) {
         this.clearPendingConnection(ws);
         const failure = this.logicalHosts ? this.workerAdmissionCloseReason(error) : null;
