@@ -113,11 +113,13 @@ import {
   withStoredClaudePromptSnapshot,
 } from "./persistence-hooks.js";
 import {
+  AgentNotFoundError,
   ensureAgentLoaded,
   ensureUnarchivedAgentLoaded,
   loadAgentHistory,
   type AgentHistorySource,
 } from "./agent/agent-loading.js";
+import { RewindCapabilityError } from "./agent/rewind/rewind.js";
 import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
@@ -6947,13 +6949,40 @@ export class Session {
     source?: object,
   ): Promise<void> {
     try {
-      if (this.workerHost) {
-        throw new Error("Timeline rewind is unavailable on a Worker Host");
-      }
       assertNotApConversationAction(
         await this.apConversations.readStoredApAgent(this.agentStorage, msg.agentId),
         "rewind",
       );
+      if (this.workerHost) {
+        if (msg.mode !== "conversation") {
+          throw new RewindCapabilityError(msg.mode);
+        }
+        const record = await this.agentStorage.get(msg.agentId);
+        const live = this.agentManager.getAgent(msg.agentId);
+        if ((!record && !live) || record?.internal || live?.internal) {
+          throw new AgentNotFoundError(msg.agentId);
+        }
+        if (record?.archivedAt) {
+          throw new Error(`Agent is archived: ${msg.agentId}`);
+        }
+        const workspaceId = record?.workspaceId ?? live?.workspaceId;
+        if (!workspaceId || this.workspaceRegistry.isPublicationDeferred(workspaceId)) {
+          throw new Error("Worker agent requires an active workspace");
+        }
+        requireWorkerWorkspacePath(await this.workspaceRegistry.get(workspaceId), "interactive");
+        await ensureUnarchivedAgentLoaded(msg.agentId, {
+          agentManager: this.agentManager,
+          agentStorage: this.agentStorage,
+          logger: this.sessionLogger,
+          requirePersistence: true,
+        });
+        const holdPersisted = await this.agentMessages.holdRecipient(msg.agentId);
+        if (!holdPersisted) {
+          throw new Error(
+            "Cannot rewind because pausing queued messages could not be durably persisted",
+          );
+        }
+      }
       this.rewindInitiators.set(msg.agentId, source);
       await this.agentManager.rewind(msg.agentId, msg.messageId, msg.mode);
       this.emitForSource(

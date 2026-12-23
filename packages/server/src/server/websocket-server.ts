@@ -3013,6 +3013,8 @@ export class VoiceAssistantWebSocketServer {
               workspaceRecovery: true,
               agentHistorySearch: true,
               agentTimelinePromptIndex: true,
+              rewind: true,
+              timelineRewindOperations: true,
               agentConfigApply: true,
               providerOptionControls: true,
               providersSnapshot: true,

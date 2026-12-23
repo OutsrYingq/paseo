@@ -9378,11 +9378,15 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
         requestId: "ap-rewind-worker",
         agentId,
         messageId: "rw1",
-        mode: "chat_only",
+        mode: "conversation",
       });
       expect(messages.at(-1)).toMatchObject({
-        type: "rpc_error",
-        payload: { requestId: "ap-rewind-worker", code: "unavailable" },
+        type: "agent.rewind.response",
+        payload: {
+          requestId: "ap-rewind-worker",
+          ok: false,
+          error: expect.stringContaining("AP conversations"),
+        },
       });
 
       // Fetch timeline on source so source observes R1 running; other socket has NO delivered evidence
@@ -9694,6 +9698,131 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
           error: null,
           commands: [{ name: "compact", description: "Compact context", argumentHint: "" }],
         }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("worker host agent.rewind.request holds queued messages, loads dormant agent, rejects file rewind, and rewinds conversation", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000890";
+    const workspaceId = "wks_rewind";
+    const order: string[] = [];
+    const loadWorkerAgentSession = vi.fn(async () => {
+      order.push("load");
+      return { id: agentId, workspaceId, provider: "omp" };
+    });
+    const holdRecipient = vi.fn(async () => {
+      order.push("hold");
+      return true;
+    });
+    const rewind = vi.fn(async () => {
+      order.push("rewind");
+    });
+    let archivedWorkspace = false;
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        loadWorkerAgentSession,
+        rewind,
+      },
+      agentMessages: {
+        holdRecipient,
+        onChange: () => () => {},
+        list: () => [],
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) =>
+          id === agentId
+            ? {
+                id: agentId,
+                provider: "omp",
+                cwd: "/workspace/demo",
+                workspaceId,
+                title: "Rewind OMP",
+                config: {},
+                persistence: {
+                  provider: "omp",
+                  sessionId: "omp-1",
+                  nativeHandle: "/run/omp-data/omp/sessions/omp-1.jsonl",
+                },
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+                lastStatus: "idle",
+                labels: {},
+                metadata: {},
+              }
+            : null,
+        ),
+      },
+      workspaceRegistry: {
+        get: vi.fn(async (id: string) =>
+          id === workspaceId
+            ? {
+                id: workspaceId,
+                projectId: "proj-1",
+                cwd: "/workspace/demo",
+                kind: "directory",
+                displayName: "demo",
+                archivedAt: archivedWorkspace ? "2026-04-02T00:00:00.000Z" : null,
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+              }
+            : null,
+        ),
+        isPublicationDeferred: () => false,
+      } as unknown as SessionForTestOptions["workspaceRegistry"],
+    });
+    try {
+      // File rewind is rejected before loading or holding the queue.
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-files",
+        agentId,
+        messageId: "m-1",
+        mode: "files",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: {
+          requestId: "rw-files",
+          ok: false,
+          error: expect.stringContaining("does not support rewinding files"),
+        },
+      });
+      expect(order).toEqual([]);
+
+      // Archived workspace is rejected.
+      archivedWorkspace = true;
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-archived-ws",
+        agentId,
+        messageId: "m-1",
+        mode: "conversation",
+      });
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: { requestId: "rw-archived-ws", ok: false },
+      });
+      expect(order).toEqual([]);
+
+      // Active workspace loads dormant Worker agent, holds queue, then rewinds conversation.
+      archivedWorkspace = false;
+      await session.handleMessage({
+        type: "agent.rewind.request",
+        requestId: "rw-ok",
+        agentId,
+        messageId: "m-1",
+        mode: "conversation",
+      });
+      expect(order).toEqual(["load", "hold", "rewind"]);
+      expect(messages.at(-1)).toMatchObject({
+        type: "agent.rewind.response",
+        payload: { requestId: "rw-ok", agentId, ok: true, error: null },
       });
     } finally {
       await session.cleanup();

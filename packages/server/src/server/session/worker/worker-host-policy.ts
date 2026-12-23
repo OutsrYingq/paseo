@@ -42,7 +42,7 @@ export const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"]
 };
 
 // Explicitly excludes unadapted v0.22.2 requests (agent.provider.switch.request,
-// agent.rewind.request, agent.unarchive.request, agent.archive.sync.request,
+// agent.unarchive.request, agent.archive.sync.request,
 // workspace.archive.inspect/list/sync.request, agent.provider_subagents.archive.request,
 // daemon.auth.password.set.request, daemon.clients.list.request, mcp_server.*, plugin.*).
 export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
@@ -100,6 +100,7 @@ export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"],
   "agent.timeline.search.request": true,
   "agent.timeline.list_prompts.request": true,
   "agent.timeline.set_subscription.request": true,
+  "agent.rewind.request": true,
   list_commands_request: true,
   list_provider_models_request: true,
   list_provider_modes_request: true,
