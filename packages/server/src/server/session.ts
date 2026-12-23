@@ -11870,6 +11870,7 @@ export class Session {
       agentManager: this.agentManager,
       agentStorage: this.agentStorage,
       logger: this.sessionLogger,
+      requirePersistence: this.workerHost,
     });
     const stored = await this.agentStorage.get(agentId);
     if (stored && !stored.title && !stored.lastUserMessageAt) {
