@@ -1678,6 +1678,76 @@ describe("workspace file access (behavior preservation)", () => {
     expect(response.payload.file?.fileName).toBe("notes.txt");
     expect(response.payload.file?.size).toBe(11);
   });
+
+  test("worker host file upload strips Windows path prefix before validation and storage", async () => {
+    const paseoHome = makeDir("file-access-worker-upload-");
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ messages, paseoHome, workerHost: true });
+    const source = {};
+    const content = "# Hello from Windows\n";
+    const bytes = new TextEncoder().encode(content);
+
+    await session.handleMessage(
+      {
+        type: "file.upload.request",
+        fileName: "C:\\Users\\demo\\notes.md",
+        mimeType: "text/markdown",
+        size: bytes.length,
+        modifiedAt: "2026-05-02T00:00:00.000Z",
+        requestId: "req-win-upload",
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileBegin,
+          requestId: "req-win-upload",
+          metadata: {
+            mime: "text/markdown",
+            size: bytes.length,
+            encoding: "binary",
+            modifiedAt: "2026-05-02T00:00:00.000Z",
+            fileName: "C:\\Users\\demo\\notes.md",
+          },
+        }),
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileChunk,
+          requestId: "req-win-upload",
+          payload: bytes,
+        }),
+      },
+      source,
+    );
+    await session.handleBinaryFrame(
+      {
+        kind: "file_transfer",
+        frame: uploadFrame({
+          opcode: FileTransferOpcode.FileEnd,
+          requestId: "req-win-upload",
+        }),
+      },
+      source,
+    );
+
+    const response = messages.find(
+      (message) =>
+        message.type === "file.upload.response" && message.payload.requestId === "req-win-upload",
+    );
+    if (response?.type !== "file.upload.response") {
+      throw new Error("expected a file.upload.response message");
+    }
+    expect(response.payload.error).toBeNull();
+    expect(response.payload.file?.fileName).toBe("notes.md");
+    expect(response.payload.file?.size).toBe(bytes.length);
+  });
 });
 
 function createStoredAgentRecord(
@@ -8991,9 +9061,13 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       expect(messages.filter((m) => m.type === "activity_log").length).toBe(activityCountBefore);
 
       // 3. Scope mismatch -> agent_refresh_scope_changed
-      const original = await agentManager.createAgent({ provider: "omp", cwd, title: "a" }, agentId, {
-        workspaceId,
-      });
+      const original = await agentManager.createAgent(
+        { provider: "omp", cwd, title: "a" },
+        agentId,
+        {
+          workspaceId,
+        },
+      );
       await call(first, {
         type: "refresh_scoped_active_agent_request",
         requestId: "scope-mismatch",
@@ -9077,7 +9151,10 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
     const broker = new BrowserToolsBroker({});
     const ordinaryMessages: SessionOutboundMessage[] = [];
     const workerMessages: SessionOutboundMessage[] = [];
-    const ordinary = createSessionForTest({ browserToolsBroker: broker, messages: ordinaryMessages });
+    const ordinary = createSessionForTest({
+      browserToolsBroker: broker,
+      messages: ordinaryMessages,
+    });
     const worker = createSessionForTest({ logicalHost, messages: workerMessages });
     try {
       const ordinarySocket = {};
@@ -9221,7 +9298,11 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
     const source = {};
     const other = {};
     for (const socket of [source, other]) {
-      session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, socket, "0.22.2");
+      session.updateClientCapabilities(
+        { [CLIENT_CAPS.ownedSubscriptions]: true },
+        socket,
+        "0.22.2",
+      );
     }
     const authority = new WorkerAuthority(host, OWNER_PERMISSIONS);
     const request = (message: SessionInboundMessage, socket = source) =>
@@ -9307,9 +9388,7 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       // Fetch timeline on source so source observes R1 running; other socket has NO delivered evidence
       await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-1" });
       // Retry on first temporarily_unavailable happened inside fetch/load if needed; ensure snapshot observed r1
-      if (
-        (messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error
-      ) {
+      if ((messages.at(-1) as { payload?: { error?: string | null } })?.payload?.error) {
         await request({ type: "fetch_agent_timeline_request", agentId, requestId: "fetch-2" });
       }
       expect(messages.at(-1)).toMatchObject({

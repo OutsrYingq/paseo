@@ -149,6 +149,7 @@ import { sendWorkerMessage } from "./worker-message-send.js";
 import { workerAdmission } from "./paseo-admission.js";
 import {
   checkWorkerTextUpload,
+  normalizeWorkerUploadFileName,
   workerDocumentBlock,
   workerDocumentText,
 } from "./agent/worker-text-input.js";
@@ -4634,10 +4635,12 @@ export class Session {
         return this.handleProjectIconGetRequest(msg.projectId, msg.requestId);
       case "file_download_token_request":
         return this.workspaceFilesSession.handleFileDownloadTokenRequest(msg);
-      case "file.upload.request":
+      case "file.upload.request": {
+        let uploadMsg = msg;
         if (this.workerHost) {
+          const fileName = normalizeWorkerUploadFileName(msg.fileName);
           try {
-            checkWorkerTextUpload(msg.fileName, msg.size);
+            checkWorkerTextUpload(fileName, msg.size);
           } catch (err) {
             this.emit({
               type: "file.upload.response",
@@ -4645,9 +4648,17 @@ export class Session {
             });
             return;
           }
+          if (fileName !== msg.fileName) {
+            uploadMsg = { ...msg, fileName };
+          }
         }
-        this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery, this.workerHost);
+        this.workspaceFilesSession.handleFileUploadRequest(
+          uploadMsg,
+          this.delivery,
+          this.workerHost,
+        );
         return undefined;
+      }
       default:
         return undefined;
     }
