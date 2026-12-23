@@ -3732,6 +3732,14 @@ export class AgentManager {
     );
   }
 
+  async tryReadStoredWorkerHistory(agentId: string): Promise<StoredAgentRecord | null> {
+    const record = await this.readWorkerAgentRecord(agentId);
+    await this.resolveWorkerWorkspaceCwd!(record.workspaceId, "history");
+    if (record.provider === AP_CONVERSATION_PROVIDER) return null;
+    if (!(await this.hasStoredHistory(agentId))) return null;
+    return record;
+  }
+
   restoreWorkerAgentSession(
     agentId: string,
     options?: WorkerRestoreOptions,

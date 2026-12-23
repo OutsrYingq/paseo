@@ -113,7 +113,7 @@ describe("establishOmpProtocol", () => {
     await expect(outcome).resolves.toBe("resolved");
   });
 
-  it("waits 20 seconds for OMP to become ready", async () => {
+  it("waits 45 seconds for OMP to become ready", async () => {
     vi.useFakeTimers();
     const harness = transportHarness();
     const negotiation = establishOmpProtocol(harness.transport, pino({ level: "silent" }));
@@ -123,7 +123,7 @@ describe("establishOmpProtocol", () => {
         error instanceof Error ? error.message : "rejected with a non-Error value",
     );
 
-    await vi.advanceTimersByTimeAsync(19_999);
+    await vi.advanceTimersByTimeAsync(44_999);
     expect(harness.closeSubscribed()).toBe(true);
     expect(await Promise.race([outcome, Promise.resolve("pending")])).toBe("pending");
 

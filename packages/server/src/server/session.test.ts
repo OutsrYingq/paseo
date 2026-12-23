@@ -9628,4 +9628,75 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("worker host list_commands_request uses draft commands for closed stored agents without waking them", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const agentId = "00000000-0000-4000-8000-000000000889";
+    const listDraftCommands = vi.fn(async () => [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ]);
+    const loadWorkerAgentSession = vi.fn();
+    const resumeAgentFromPersistence = vi.fn();
+    const session = createSessionForTest({
+      messages,
+      workerHost: true,
+      agentManager: {
+        getAgent: () => null,
+        listDraftCommands,
+        loadWorkerAgentSession,
+        resumeAgentFromPersistence,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) =>
+          id === agentId
+            ? {
+                id: agentId,
+                provider: "omp",
+                cwd: "/workspace/demo",
+                workspaceId: "wks_demo",
+                title: "Closed OMP",
+                config: { model: "opencode-go/deepseek-v4.1-flash" },
+                persistence: {
+                  provider: "omp",
+                  sessionId: "omp-1",
+                  nativeHandle: "/run/omp-data/omp/sessions/omp-1.jsonl",
+                },
+                createdAt: "2026-04-01T00:00:00.000Z",
+                updatedAt: "2026-04-01T00:00:00.000Z",
+                lastStatus: "idle",
+                labels: {},
+                metadata: {},
+              }
+            : null,
+        ),
+      },
+    });
+    try {
+      await session.handleMessage({
+        type: "list_commands_request",
+        agentId,
+        requestId: "worker-closed-cmds",
+      });
+      expect(loadWorkerAgentSession).not.toHaveBeenCalled();
+      expect(resumeAgentFromPersistence).not.toHaveBeenCalled();
+      expect(listDraftCommands).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "omp",
+          cwd: "/workspace/demo",
+          model: "opencode-go/deepseek-v4.1-flash",
+        }),
+      );
+      expect(messages).toContainEqual({
+        type: "list_commands_response",
+        payload: expect.objectContaining({
+          requestId: "worker-closed-cmds",
+          agentId,
+          error: null,
+          commands: [{ name: "compact", description: "Compact context", argumentHint: "" }],
+        }),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
 });

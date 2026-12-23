@@ -7302,8 +7302,7 @@ export class Session {
       }
       const agent =
         !stored?.archivedAt &&
-        ((existing && (!this.workerHost || !existing.internal)) ||
-          (stored && (!this.workerHost || !stored.internal)))
+        ((existing && (!this.workerHost || !existing.internal)) || (!this.workerHost && stored))
           ? await ensureAgentLoaded(agentId, {
               agentManager: this.agentManager,
               agentStorage: this.agentStorage,
@@ -7313,6 +7312,32 @@ export class Session {
 
       if (agent?.session?.listCommands) {
         const commands = dedupeSlashCommands(await agent.session.listCommands());
+        this.emit({
+          type: "list_commands_response",
+          payload: {
+            agentId,
+            commands,
+            error: null,
+            requestId,
+          },
+        });
+        return;
+      }
+
+      if (!agent && this.workerHost && stored && !stored.archivedAt && !stored.internal) {
+        const commands = dedupeSlashCommands(
+          await this.agentManager.listDraftCommands({
+            provider: stored.provider,
+            cwd: stored.cwd,
+            ...((stored.lastModeId ?? stored.config?.modeId)
+              ? { modeId: stored.lastModeId ?? stored.config?.modeId ?? undefined }
+              : {}),
+            ...(stored.config?.model ? { model: stored.config.model } : {}),
+            ...(stored.config?.thinkingOptionId
+              ? { thinkingOptionId: stored.config.thinkingOptionId }
+              : {}),
+          }),
+        );
         this.emit({
           type: "list_commands_response",
           payload: {

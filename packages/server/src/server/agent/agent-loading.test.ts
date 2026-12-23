@@ -1155,3 +1155,69 @@ test("loadWorkerAgentSession recreates unmaterialized empty Worker OMP sessions 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("loadAgentHistory serves stored Worker native timelines without spawning provider sessions and still enforces workspace checks", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-worker-stored-history-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const base = createTestAgentClient("omp");
+  let resumeCalls = 0;
+  let workspaceAllowed = true;
+  const ompClient: AgentClient = {
+    provider: "omp",
+    capabilities: base.capabilities,
+    createSession: base.createSession.bind(base),
+    resumeSession: async (...args) => {
+      resumeCalls += 1;
+      return base.resumeSession(...args);
+    },
+    fetchCatalog: base.fetchCatalog.bind(base),
+    isAvailable: base.isAvailable.bind(base),
+  };
+  const manager = new AgentManager({
+    clients: { omp: ompClient },
+    registry: storage,
+    resolveWorkerWorkspaceCwd: async () => {
+      if (!workspaceAllowed) throw new Error("Untrusted Worker workspace");
+      return "/workspace/project";
+    },
+    logger,
+  });
+
+  const agentId = "00000000-0000-4000-8000-000000000704";
+  try {
+    await manager.createAgent({ provider: "omp", cwd: "/workspace/project" }, agentId, {
+      workspaceId: "wks_1",
+    });
+    await manager.runAgent(agentId, "hello");
+    await manager.closeAgent(agentId);
+    await manager.flush();
+
+    const stored = await loadAgentHistory(agentId, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      requirePersistence: true,
+    });
+    expect(stored).toMatchObject({ kind: "stored", record: { id: agentId } });
+    expect(resumeCalls).toBe(0);
+    expect(manager.getAgent(agentId)).toBeNull();
+
+    // Workspace rejection is still enforced even when SQLite holds the timeline.
+    workspaceAllowed = false;
+    await expect(
+      loadAgentHistory(agentId, {
+        agentManager: manager,
+        agentStorage: storage,
+        logger,
+        requirePersistence: true,
+      }),
+    ).rejects.toThrow("Untrusted Worker workspace");
+    expect(resumeCalls).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    await manager.flush().catch(() => undefined);
+    await storage.flush().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
