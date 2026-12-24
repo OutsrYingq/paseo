@@ -45,6 +45,34 @@ export function isWorkerImageFileName(name: string): boolean {
   return dot > 0 && name.slice(0, dot).trim().length > 0;
 }
 
+export function isValidWorkerUploadRef(id: string, fileName: string): boolean {
+  return WORKER_UPLOAD_ID_PATTERN.test(id) && isWorkerImageFileName(fileName);
+}
+
+export function isSafeWorkerUploadPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  return (
+    Boolean(trimmed) &&
+    !trimmed.split(/[\\/]+/).some((segment) => segment === ".." || segment === ".pending-upload")
+  );
+}
+
+export function createWorkerUploadSlotLimiter(
+  limit = MAX_WORKER_IN_FLIGHT_UPLOADS,
+): () => (() => void) | null {
+  let inFlight = 0;
+  return () => {
+    if (inFlight >= limit) return null;
+    inFlight += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inFlight = Math.max(0, inFlight - 1);
+    };
+  };
+}
+
 export function isWorkerImageUploadCandidate(fileName: string, mimeType: string): boolean {
   return (
     normalizeWorkerImageMimeType(mimeType).startsWith("image/") ||

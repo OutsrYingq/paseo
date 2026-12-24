@@ -14,6 +14,7 @@ import {
 import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
 import {
   checkWorkerImageUpload,
+  isSafeWorkerUploadPath,
   validateWorkerImage,
   validateWorkerImageCount,
   WORKER_UPLOAD_ID_PATTERN,
@@ -192,11 +193,7 @@ function validateWorkerUploadedImageAttachmentMetadata(
     throw new Error("Uploaded image unavailable on this Worker Host");
   }
   checkWorkerImageUpload(attachment.fileName, attachment.mimeType, attachment.size);
-  const trimmedPath = attachment.path.trim();
-  if (
-    !trimmedPath ||
-    trimmedPath.split(/[\\/]+/).some((segment) => segment === ".." || segment === ".pending-upload")
-  ) {
+  if (!isSafeWorkerUploadPath(attachment.path)) {
     throw new Error("Uploaded image path is invalid for this Worker Host");
   }
 }

@@ -152,8 +152,8 @@ import { workerAdmission } from "./paseo-admission.js";
 import { checkWorkerTextUpload, normalizeWorkerUploadFileName } from "./agent/worker-text-input.js";
 import {
   checkWorkerImageUpload,
+  createWorkerUploadSlotLimiter,
   isWorkerImageUploadCandidate,
-  MAX_WORKER_IN_FLIGHT_UPLOADS,
   WORKER_IMAGE_PREPROCESS_LIMITS,
 } from "./agent/providers/worker-inline-images.js";
 import {
@@ -918,20 +918,12 @@ export class Session {
   private readonly apConversations = new ApConversationSession();
   readonly logicalHost: LogicalHost | undefined;
   private readonly workerHostOverride: boolean | undefined;
-  private inFlightWorkerUploads = 0;
+  private readonly acquireFallbackUploadSlot = createWorkerUploadSlotLimiter();
 
   private tryAcquireWorkerUploadSlot(): (() => void) | null {
-    if (this.logicalHost) {
-      return this.logicalHost.tryAcquireUploadSlot();
-    }
-    if (this.inFlightWorkerUploads >= MAX_WORKER_IN_FLIGHT_UPLOADS) return null;
-    this.inFlightWorkerUploads += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.inFlightWorkerUploads = Math.max(0, this.inFlightWorkerUploads - 1);
-    };
+    return this.logicalHost
+      ? this.logicalHost.tryAcquireUploadSlot()
+      : this.acquireFallbackUploadSlot();
   }
 
   recordDeliveredAgentState(source: object, message: SessionOutboundMessage): void {

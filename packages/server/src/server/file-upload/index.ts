@@ -8,9 +8,9 @@ import { getErrorMessage } from "@getpaseo/protocol/error-utils";
 import type { UploadedFileAttachment, UploadedImage } from "@getpaseo/protocol/messages";
 import { sniffRasterMimeType, type SupportedRasterMimeType } from "../agent/image-dimensions.js";
 import {
-  isWorkerImageFileName,
+  isSafeWorkerUploadPath,
+  isValidWorkerUploadRef,
   MAX_WORKER_UPLOADED_IMAGE_BYTES,
-  WORKER_UPLOAD_ID_PATTERN,
 } from "../agent/providers/worker-inline-images.js";
 import type { FileUploadRequest, FileUploadResponse } from "../messages.js";
 
@@ -57,10 +57,7 @@ async function openStrictWorkerUploadedImage(input: {
   maxBytes: number;
   rejectOversizeMessage?: string;
 }): Promise<ResolvedWorkerUploadedImageFile> {
-  if (!WORKER_UPLOAD_ID_PATTERN.test(input.id)) {
-    throw new Error("Uploaded image unavailable on this Worker Host");
-  }
-  if (!isWorkerImageFileName(input.fileName)) {
+  if (!isValidWorkerUploadRef(input.id, input.fileName)) {
     throw new Error("Uploaded image unavailable on this Worker Host");
   }
   const expectedPath = join(input.uploadsRoot, input.id, input.fileName);
@@ -120,16 +117,10 @@ export async function readWorkerUploadedImageFile(input: {
   maxBytes?: number;
 }): Promise<ResolvedWorkerUploadedImageFile> {
   const { id, fileName, path: clientPath } = input.uploadedImage;
-  if (!WORKER_UPLOAD_ID_PATTERN.test(id) || !isWorkerImageFileName(fileName)) {
+  if (!isValidWorkerUploadRef(id, fileName)) {
     throw new Error("Uploaded image unavailable on this Worker Host");
   }
-  const trimmedClientPath = clientPath.trim();
-  if (
-    !trimmedClientPath ||
-    trimmedClientPath
-      .split(/[\\/]+/)
-      .some((segment) => segment === ".." || segment === ".pending-upload")
-  ) {
+  if (!isSafeWorkerUploadPath(clientPath)) {
     throw new Error("Uploaded image path is invalid for this Worker Host");
   }
 
@@ -141,7 +132,7 @@ export async function readWorkerUploadedImageFile(input: {
 
   const rawExpectedPath = resolve(join(rawUploadsRoot, id, fileName));
   const canonicalExpectedPath = resolve(join(uploadsRoot, id, fileName));
-  const resolvedClientPath = resolve(trimmedClientPath);
+  const resolvedClientPath = resolve(clientPath.trim());
   if (
     !sameResolvedPath(resolvedClientPath, rawExpectedPath) &&
     !sameResolvedPath(resolvedClientPath, canonicalExpectedPath)
@@ -168,12 +159,7 @@ export async function readWorkerUploadedImagePreviewFile(input: {
   maxBytes?: number;
 }): Promise<ResolvedWorkerUploadedImageFile | null> {
   const trimmed = input.requestedPath.trim();
-  if (!trimmed || !isAbsolute(trimmed) || /\p{Cc}/u.test(trimmed)) {
-    return null;
-  }
-  if (
-    trimmed.split(/[\\/]+/).some((segment) => segment === ".." || segment === ".pending-upload")
-  ) {
+  if (!isAbsolute(trimmed) || /\p{Cc}/u.test(trimmed) || !isSafeWorkerUploadPath(trimmed)) {
     return null;
   }
 
@@ -191,7 +177,7 @@ export async function readWorkerUploadedImagePreviewFile(input: {
     return null;
   }
   const [uploadId, fileName] = segments;
-  if (!WORKER_UPLOAD_ID_PATTERN.test(uploadId) || !isWorkerImageFileName(fileName)) {
+  if (!isValidWorkerUploadRef(uploadId, fileName)) {
     return null;
   }
 
