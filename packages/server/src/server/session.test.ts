@@ -9370,8 +9370,13 @@ describe("Worker host refresh, browser hosting, and AP custom conversation contr
         messageId: "sw1",
       });
       expect(messages.at(-1)).toMatchObject({
-        type: "rpc_error",
-        payload: { requestId: "ap-switch-worker", code: "unavailable" },
+        type: "agent.provider.switch.response",
+        payload: {
+          requestId: "ap-switch-worker",
+          agentId,
+          accepted: false,
+          error: expect.stringContaining("AP conversations"),
+        },
       });
 
       await request({

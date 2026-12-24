@@ -48,14 +48,14 @@ export const LOGICAL_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"]
   "subscription.release.request": true,
 };
 
-// Explicitly excludes unadapted v0.22.2 requests (agent.provider.switch.request,
-// workspace.archive.inspect.request, daemon.auth.password.set.request,
-// daemon.clients.list.request, mcp_server.*, plugin.*).
+// Explicitly excludes unadapted v0.22.2 requests (workspace.archive.inspect.request,
+// daemon.auth.password.set.request, daemon.clients.list.request, mcp_server.*, plugin.*).
 export const WORKER_HOST_REQUESTS: Partial<Record<SessionInboundMessage["type"], true>> = {
   "file.upload.request": true,
   "browser.host.register.request": true,
   "browser.automation.execute.response": true,
   "agent.create.request": true,
+  "agent.provider.switch.request": true,
   "agent.skills.get_status.request": true,
   "agent.skills.reconcile.request": true,
   "agent.skills.save_selection.request": true,

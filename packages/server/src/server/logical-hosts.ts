@@ -239,6 +239,14 @@ export class LogicalHost {
     );
   }
 
+  get providerSwitchingSupported(): boolean {
+    return (
+      this.workerRuntime !== undefined &&
+      this.workerProviders.includes("codex") &&
+      this.workerProviders.includes("omp")
+    );
+  }
+
   tryAcquireUploadSlot(): (() => void) | null {
     return this.acquireUploadSlot();
   }

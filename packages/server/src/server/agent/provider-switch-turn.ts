@@ -15,6 +15,7 @@ import {
   type PromptDispatchResult,
   type SendPromptToAgentParams,
 } from "./agent-prompt.js";
+import { workerMessageHeld } from "./agent-messages/delivery.js";
 import type { AgentPromptInput } from "./agent-sdk-types.js";
 
 export interface ProviderSwitchTurn {
@@ -86,6 +87,7 @@ type QueuedSwitchDispatch = Pick<
   | "activeTurnBehavior"
   | "clearPendingPermissions"
   | "unarchive"
+  | "validate"
   | "logger"
 > & {
   providerSwitch: QueuedProviderSwitch;
@@ -93,6 +95,7 @@ type QueuedSwitchDispatch = Pick<
   /** Wait for the running turn to end. Otherwise the switch replaces it. */
   idleOnly: boolean;
   admit: () => boolean;
+  beforeDispatch?: () => Promise<void> | void;
 };
 
 /**
@@ -103,7 +106,8 @@ type QueuedSwitchDispatch = Pick<
 export async function runQueuedProviderSwitch(
   queued: QueuedSwitchDispatch,
 ): Promise<PromptDispatchResult> {
-  const { providerSwitch, messageId, ...send } = queued;
+  const { providerSwitch, messageId, validate, beforeDispatch, ...send } = queued;
+  validate?.();
   try {
     return await startProviderSwitchTurn({
       agentManager: queued.agentManager,
@@ -114,18 +118,32 @@ export async function runQueuedProviderSwitch(
       uploadedImages: queued.uploadedImages,
       messageId,
       interruptRunning: !queued.idleOnly,
+      beforeDispatch:
+        validate || beforeDispatch
+          ? async () => {
+              validate?.();
+              await beforeDispatch?.();
+            }
+          : undefined,
       admit: queued.admit,
     });
   } catch (error) {
     if (error instanceof AgentAlreadyOnProviderError) {
       return sendPreparedPromptToAgent({
         ...send,
+        validate,
         runOptions: { clientMessageId: messageId },
-        beforeDispatch: () => applySettings(queued.agentManager, queued.agentId, providerSwitch),
+        beforeDispatch: async () => {
+          await applySettings(queued.agentManager, queued.agentId, providerSwitch);
+          validate?.();
+          await beforeDispatch?.();
+        },
       });
     }
+    if (error === workerMessageHeld) throw error;
     if (error instanceof AgentTurnBusyError && queued.idleOnly) throw error;
     const cause = error instanceof AgentProviderSwitchStartError ? error.cause : error;
+    if (cause === workerMessageHeld) throw cause;
     throw new AgentTurnStartRejectedError(cause instanceof Error ? cause.message : String(cause), {
       cause,
     });

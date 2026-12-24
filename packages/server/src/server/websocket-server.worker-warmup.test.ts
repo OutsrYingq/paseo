@@ -271,6 +271,7 @@ test("worker hello warms native catalogs only for interactive clients with clipp
       clientType: "cli",
     });
     sockets.push(cli.ws);
+    expect(cli.serverInfo.features?.providerSwitching).toBe(true);
     expect(warmSpy).not.toHaveBeenCalled();
 
     // 2. Interactive browser client whose sessionPermissions clip out daemon.read must NOT trigger warmup.
@@ -445,6 +446,7 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       "terminal-palette-ownership": true,
       "terminal-grapheme-widths": true,
       skillManagement: true,
+      providerSwitching: true,
     });
 
     // Retired custom-client flags MUST NOT be emitted.
@@ -455,7 +457,11 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
     // Unadapted v0.22.2 features MUST NOT be emitted.
     for (const unadapted of [
       "daemonToolsConfig",
+<<<<<<< HEAD
       "providerSwitching",
+=======
+      "uploadedImageAttachments",
+>>>>>>> 954dee9f5 (feat(central): support Codex <-> OMP providerSwitching on Worker Logical Hosts)
       "projectlessWorkspaces",
       "workspaceArchiveWarnings",
       "mcpServer",
@@ -983,6 +989,101 @@ test("omits uploadedImageAttachments when Worker Host has no image-capable nativ
     for (const socket of sockets) {
       socket.terminate();
     }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});
+
+test("worker server_info advertises providerSwitching only when both codex and omp are installed", async () => {
+  const root = await createTempDir("paseo-ws-worker-provider-switch-flag-", { cleanup: "manual" });
+  const admissionsByHost: Record<string, PaseoAdmission> = {
+    "both.test": {
+      workerId: "ctr-00000000001a",
+      version: { epoch: 1, sequence: 1 },
+      revision: 1,
+      serverId: "srv_00000000001a",
+      target: { url: "wss://both.test/v1/process", tlsServerName: "both.test", podUid: "pod-both" },
+      workerProviders: ["codex", "omp"],
+      permissions: ["daemon.read", "workspace.read", "workspace.write"],
+    },
+    "codex-only.test": {
+      workerId: "ctr-00000000001b",
+      version: { epoch: 1, sequence: 1 },
+      revision: 1,
+      serverId: "srv_00000000001b",
+      target: {
+        url: "wss://codex-only.test/v1/process",
+        tlsServerName: "codex-only.test",
+        podUid: "pod-codex",
+      },
+      workerProviders: ["codex"],
+      permissions: ["daemon.read", "workspace.read", "workspace.write"],
+    },
+    "omp-only.test": {
+      workerId: "ctr-00000000001c",
+      version: { epoch: 1, sequence: 1 },
+      revision: 1,
+      serverId: "srv_00000000001c",
+      target: {
+        url: "wss://omp-only.test/v1/process",
+        tlsServerName: "omp-only.test",
+        podUid: "pod-omp",
+      },
+      workerProviders: ["omp"],
+      conversationsAvailable: true,
+      permissions: ["daemon.read", "workspace.read", "workspace.write"],
+    },
+  };
+  let nextHost = "both.test";
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => admissionsByHost[nextHost]!),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+
+    nextHost = "both.test";
+    const both = await connectAndHello({
+      port,
+      hostHeader: "both.test",
+      clientId: "client-both",
+      clientType: "cli",
+    });
+    sockets.push(both.ws);
+    expect(both.serverInfo.features?.providerSwitching).toBe(true);
+    expect(both.serverInfo.features?.uploadedImageAttachments).toBe(true);
+
+    nextHost = "codex-only.test";
+    const codexOnly = await connectAndHello({
+      port,
+      hostHeader: "codex-only.test",
+      clientId: "client-codex",
+      clientType: "cli",
+    });
+    sockets.push(codexOnly.ws);
+    expect(codexOnly.serverInfo.features).not.toHaveProperty("providerSwitching");
+    expect(codexOnly.serverInfo.features?.uploadedImageAttachments).toBe(true);
+
+    nextHost = "omp-only.test";
+    const ompOnly = await connectAndHello({
+      port,
+      hostHeader: "omp-only.test",
+      clientId: "client-omp",
+      clientType: "cli",
+    });
+    sockets.push(ompOnly.ws);
+    expect(ompOnly.serverInfo.features).not.toHaveProperty("providerSwitching");
+    expect(ompOnly.serverInfo.features?.uploadedImageAttachments).toBe(true);
+  } finally {
+    for (const socket of sockets) socket.terminate();
     await wsServer.close();
     await hosts.close();
     dispose();

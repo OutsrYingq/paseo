@@ -742,6 +742,7 @@ interface CreateAgentRegistrationOptions {
   restoring?: boolean;
   createdAt?: Date;
   updatedAt?: Date;
+  lastUserMessageAt?: Date | null;
   attention?: AttentionState;
 }
 
@@ -2744,6 +2745,7 @@ export class AgentManager {
       restoring,
       createdAt,
       updatedAt,
+      lastUserMessageAt,
       attention,
     }: CreateAgentRegistrationOptions,
   ): Promise<ManagedAgent> {
@@ -2824,6 +2826,7 @@ export class AgentManager {
       ...(restoring ? { restoring: true } : {}),
       ...(createdAt ? { createdAt } : {}),
       ...(updatedAt ? { updatedAt } : {}),
+      ...(lastUserMessageAt !== undefined ? { lastUserMessageAt } : {}),
       ...(attention ? { attention } : {}),
     });
     this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
@@ -3305,12 +3308,32 @@ export class AgentManager {
       return null;
     }
     const handle = toPersistenceHandle(storedRecord.persistence);
-    await this.resumeAgentFromPersistenceInternal(
-      handle,
-      toResumeConfigFromStored(storedRecord),
-      agentId,
-      toResumeOptionsFromStored(storedRecord),
-    );
+    try {
+      await this.resumeAgentFromPersistenceInternal(
+        handle,
+        toResumeConfigFromStored(storedRecord),
+        agentId,
+        toResumeOptionsFromStored(storedRecord),
+      );
+    } catch (error) {
+      if (
+        this.resolveWorkerWorkspaceCwd &&
+        storedRecord.provider === "omp" &&
+        !storedRecord.archivedAt &&
+        storedRecord.lastUserMessageAt == null &&
+        storedRecord.lastSettledTurnId == null &&
+        error instanceof WorkerBridgeStartError &&
+        error.code === "invalid_launch"
+      ) {
+        this.logger.warn(
+          { agentId },
+          "Treating unmaterialized empty Worker OMP session as empty history before provider switch",
+        );
+        await this.timeline.open(scope);
+        return null;
+      }
+      throw error;
+    }
     return this.requireSessionAgent(agentId);
   }
 
@@ -3355,18 +3378,41 @@ export class AgentManager {
     storedRecord: StoredAgentRecord | null,
   ): Promise<ManagedAgent> {
     if (existingLive) {
+      if (this.historySessions.has(existingLive.session)) {
+        const upgraded = await this.upgradeHistorySessionUnlocked(existingLive);
+        return { ...upgraded };
+      }
       return { ...existingLive };
     }
     if (!storedRecord) {
       throw new AgentNotFoundError(agentId);
     }
     if (storedRecord.persistence) {
-      return await this.resumeAgentFromPersistenceInternal(
-        toPersistenceHandle(storedRecord.persistence),
-        toResumeConfigFromStored(storedRecord),
-        agentId,
-        toResumeOptionsFromStored(storedRecord),
-      );
+      try {
+        return await this.resumeAgentFromPersistenceInternal(
+          toPersistenceHandle(storedRecord.persistence),
+          toResumeConfigFromStored(storedRecord),
+          agentId,
+          toResumeOptionsFromStored(storedRecord),
+        );
+      } catch (error) {
+        const timelineHead = await this.timeline.describe({ agentId });
+        if (
+          !this.resolveWorkerWorkspaceCwd ||
+          !(await this.canRecreateUnmaterializedWorkerOmpSession(
+            storedRecord,
+            timelineHead,
+            false,
+            error,
+          ))
+        ) {
+          throw error;
+        }
+        this.logger.warn(
+          { agentId },
+          "Recreating unmaterialized empty post-switch Worker OMP session after invalid_launch",
+        );
+      }
     }
     return await this.createAgentInternal(
       toResumeConfigFromStored(storedRecord),
@@ -3375,12 +3421,22 @@ export class AgentManager {
         approveProjectResources: !storedRecord.archivedAt,
         labels: storedRecord.labels,
         metadata: storedRecord.metadata,
+        initialTitle: storedRecord.title ?? undefined,
         workspaceId: storedRecord.workspaceId,
         owner: storedRecord.owner,
         background: storedRecord.background,
         env: storedRecord.launchEnv,
       },
-      { history: "keep" },
+      {
+        history: "keep",
+        restoring: true,
+        createdAt: new Date(storedRecord.createdAt),
+        updatedAt: new Date(storedRecord.updatedAt),
+        lastUserMessageAt: storedRecord.lastUserMessageAt
+          ? new Date(storedRecord.lastUserMessageAt)
+          : null,
+        attention: extractAttention(storedRecord),
+      },
     );
   }
 
@@ -3403,7 +3459,10 @@ export class AgentManager {
       wholeTurns: true,
     });
     const hasPromptInSegment = activeTail.rows.some(
-      (row) => row.seq > activeHead.activeSegmentStartSeq && row.item.type === "user_message",
+      (row) =>
+        !row.rejected &&
+        row.seq > activeHead.activeSegmentStartSeq &&
+        row.item.type === "user_message",
     );
     if (hasPromptInSegment) {
       return null;
@@ -3506,6 +3565,21 @@ export class AgentManager {
     });
   }
 
+  private async validateWorkerSwitchSource(
+    agentId: string,
+    source: { internal: boolean; workspaceId?: string; cwd: string },
+  ): Promise<void> {
+    if (!this.resolveWorkerWorkspaceCwd) return;
+    if (source.internal || !source.workspaceId) {
+      throw new AgentNotFoundError(agentId);
+    }
+    const authoritativeCwd = await this.resolveWorkerWorkspaceCwd(source.workspaceId);
+    if (source.cwd && source.cwd !== authoritativeCwd) {
+      throw new Error(`Worker agent workspace binding changed: ${agentId}`);
+    }
+    source.cwd = authoritativeCwd;
+  }
+
   private async switchAgentProviderUnlocked(
     agentId: string,
     input: SwitchAgentProviderInput,
@@ -3519,6 +3593,7 @@ export class AgentManager {
     if (input.interruptRunning) await this.interruptRunForSwitch(agentId, input.toProvider);
     const existingLive = await this.ensureSourceAgentReadyForSwitch(agentId, scope, storedRecord);
     const source = await this.extractSwitchSourceContext(agentId, existingLive, storedRecord);
+    await this.validateWorkerSwitchSource(agentId, source);
     if (input.toProvider === source.fromProvider) {
       const resumed = await this.tryResumeCommittedEmptySegmentSwitch(
         agentId,
@@ -3730,6 +3805,7 @@ export class AgentManager {
   loadWorkerAgentSession(agentId: string, options?: WorkerLoadOptions): Promise<ManagedAgent> {
     return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
+        await this.reconcilePendingProviderSwitchUnlocked(agentId);
         const record = await this.readWorkerAgentRecord(agentId);
         return this.loadWorkerSessionUnlocked(record, options);
       }),
@@ -3737,6 +3813,7 @@ export class AgentManager {
   }
 
   async tryReadStoredWorkerHistory(agentId: string): Promise<StoredAgentRecord | null> {
+    await this.reconcilePendingProviderSwitch(agentId);
     const record = await this.readWorkerAgentRecord(agentId);
     await this.resolveWorkerWorkspaceCwd!(record.workspaceId, "history");
     if (record.provider === AP_CONVERSATION_PROVIDER) return null;
@@ -3750,6 +3827,7 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
+        await this.reconcilePendingProviderSwitchUnlocked(agentId);
         const record = await this.readWorkerAgentRecord(agentId);
         if (
           options?.expectedHandle &&
@@ -3883,21 +3961,44 @@ export class AgentManager {
     return { ...this.requireAgent(agentId) };
   }
 
-  private canRecreateUnmaterializedWorkerOmpSession(
+  private async canRecreateUnmaterializedWorkerOmpSession(
     record: StoredAgentRecord,
-    timelineHead: { size: number } | null,
+    timelineHead: TimelineHead | null,
     restoringArchive: boolean,
     error: unknown,
-  ): boolean {
-    return (
-      record.provider === "omp" &&
-      !record.archivedAt &&
-      !restoringArchive &&
-      record.lastUserMessageAt == null &&
-      record.lastSettledTurnId == null &&
-      (timelineHead === null || timelineHead.size === 0) &&
-      error instanceof WorkerBridgeStartError &&
-      error.code === "invalid_launch"
+  ): Promise<boolean> {
+    if (
+      record.provider !== "omp" ||
+      record.archivedAt ||
+      restoringArchive ||
+      !(error instanceof WorkerBridgeStartError) ||
+      error.code !== "invalid_launch"
+    ) {
+      return false;
+    }
+    if (!timelineHead || timelineHead.activeSegmentStartSeq === 0) {
+      return (
+        record.lastUserMessageAt == null &&
+        record.lastSettledTurnId == null &&
+        (timelineHead === null || timelineHead.size === 0)
+      );
+    }
+    if (timelineHead.seq <= timelineHead.activeSegmentStartSeq) {
+      return true;
+    }
+    const activeTail = await this.timeline.fetch(
+      { agentId: record.id },
+      { direction: "tail", limit: HANDOFF_TAIL_LIMIT, wholeTurns: true },
+    );
+    const earliestSeq = activeTail.rows[0]?.seq ?? timelineHead.seq;
+    if (activeTail.hasOlder && earliestSeq > timelineHead.activeSegmentStartSeq) {
+      return false;
+    }
+    return !activeTail.rows.some(
+      (row) =>
+        !row.rejected &&
+        row.seq > timelineHead.activeSegmentStartSeq &&
+        row.item.type === "user_message",
     );
   }
 
@@ -3925,12 +4026,12 @@ export class AgentManager {
       );
     } catch (error) {
       if (
-        !this.canRecreateUnmaterializedWorkerOmpSession(
+        !(await this.canRecreateUnmaterializedWorkerOmpSession(
           record,
           timelineHead,
           restoringArchive,
           error,
-        )
+        ))
       ) {
         throw error;
       }
@@ -3957,6 +4058,7 @@ export class AgentManager {
           restoring: true,
           createdAt: new Date(record.createdAt),
           updatedAt: new Date(record.updatedAt),
+          lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
           attention: extractAttention(record),
         },
       );
@@ -4031,6 +4133,7 @@ export class AgentManager {
     return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
         if (!this.resolveWorkerWorkspaceCwd) throw ineligible();
+        await this.reconcilePendingProviderSwitchUnlocked(agentId);
         if (restoreArchived) {
           const record = await this.readWorkerAgentRecord(agentId).catch((error: unknown) => {
             if (error instanceof AgentNotFoundError) throw ineligible();
@@ -4042,6 +4145,9 @@ export class AgentManager {
         if (!existing && !requestedSession) {
           await this.checkStoppedWorkerRefresh(agentId, hasPendingDelivery, expected);
         }
+        if (existing) {
+          assertWorkerRefreshScope(agentId, existing, expected);
+        }
         const handle = existing && getWorkerResumeHandle(existing.provider, existing.persistence);
         if (
           !existing?.workspaceId ||
@@ -4051,7 +4157,6 @@ export class AgentManager {
         ) {
           throw ineligible();
         }
-        assertWorkerRefreshScope(agentId, existing, expected);
 
         if (this.historySessions.has(existing.session)) {
           const assertHistoryViewIdle = () => {

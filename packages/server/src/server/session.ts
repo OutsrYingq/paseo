@@ -147,7 +147,7 @@ import { AP_CONVERSATION_PROVIDER } from "./ap-conversations.js";
 import type { LogicalHost } from "./logical-hosts.js";
 import type { OrchestrationSkills, SkillsSnapshot } from "./orchestration-skills/index.js";
 import { WorkerSkillsError } from "./orchestration-skills/worker.js";
-import { sendWorkerMessage } from "./worker-message-send.js";
+import { sendWorkerMessage, sendWorkerProviderSwitch } from "./worker-message-send.js";
 import { workerAdmission } from "./paseo-admission.js";
 import { checkWorkerTextUpload, normalizeWorkerUploadFileName } from "./agent/worker-text-input.js";
 import {
@@ -12123,6 +12123,104 @@ export class Session {
     return requested ?? "steer";
   }
 
+  private async prepareWorkerProviderSwitchRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
+  ): Promise<{
+    msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>;
+    titleSeedText: string;
+  }> {
+    if (msg.provider === AP_CONVERSATION_PROVIDER) {
+      throw new Error("AP conversations do not support provider switching");
+    }
+    if (msg.provider !== "codex" && msg.provider !== "omp") {
+      throw new Error(
+        `Provider '${msg.provider}' does not support provider switching on this Worker`,
+      );
+    }
+    if (!this.logicalHost?.workerProviders.includes(msg.provider)) {
+      throw new Error(`Provider '${msg.provider}' is not installed on this Worker`);
+    }
+    validateWorkerImages(msg.provider, msg.images);
+    const titleSeedText = msg.text;
+    if (msg.attachments?.length) {
+      const text = await workerDocumentText(this.paseoHome, msg.text, msg.attachments);
+      return {
+        msg: { ...msg, text: "", attachments: [workerDocumentBlock(text)] },
+        titleSeedText,
+      };
+    }
+    return { msg, titleSeedText };
+  }
+
+  private async seedProviderSwitchTitle(agentId: string, text: string): Promise<void> {
+    const stored = await this.agentStorage.get(agentId);
+    if (stored && !stored.title && !stored.lastUserMessageAt) {
+      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
+      if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+    }
+  }
+
+  private async handleWorkerProviderSwitchRequest(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
+    source?: object,
+  ): Promise<void> {
+    const host = this.logicalHost;
+    const worker = host?.getWorkerRuntime();
+    if (!host || !worker) throw new Error("Worker runtime is unavailable");
+    const { msg: preparedMsg, titleSeedText } = await this.prepareWorkerProviderSwitchRequest(msg);
+    const resolvedPrompt = await resolveAgentPrompt({
+      paseoHome: this.paseoHome,
+      text: preparedMsg.text,
+      images: preparedMsg.images,
+      attachments: preparedMsg.attachments,
+      logger: this.sessionLogger,
+    });
+    const providerSwitch: QueuedProviderSwitch = {
+      provider: preparedMsg.provider,
+      model: preparedMsg.model,
+      modeId: preparedMsg.modeId,
+      thinkingOptionId: preparedMsg.thinkingOptionId,
+      providerOptions: preparedMsg.providerOptions,
+    };
+    const admission = host.admitSend(agentId, () =>
+      sendWorkerProviderSwitch({
+        host,
+        agentId,
+        msg: preparedMsg,
+        prompt: resolvedPrompt,
+        providerSwitch,
+        agentManager: this.agentManager,
+        agentMessages: worker.agentMessages,
+        messageReceipts: worker.messageReceipts,
+        seedTitle: () => this.seedProviderSwitchTitle(agentId, titleSeedText),
+        onQueuedDispatchError: (error) =>
+          this.handleAgentRunError(agentId, error, "Failed to dispatch queued provider switch"),
+        logger: this.sessionLogger,
+      }),
+    );
+    trackWorkerSend(this.agentManager, agentId, admission);
+    const receipt = await admission;
+    if (receipt?.status === "queued") await this.agentQueue.flush({ agentId });
+    const agentPayload = await this.getAgentPayloadById(agentId);
+    this.emitForSource(
+      {
+        type: "agent.provider.switch.response",
+        payload: {
+          requestId: preparedMsg.requestId,
+          agentId,
+          accepted: true,
+          ...(receipt?.status === "queued"
+            ? { deliveryStatus: "queued" as const, messageId: preparedMsg.messageId }
+            : {}),
+          ...(agentPayload ? { agent: agentPayload } : {}),
+          error: null,
+        },
+      },
+      source,
+    );
+  }
+
   private async handleAgentProviderSwitchRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
     source?: object,
@@ -12146,13 +12244,14 @@ export class Session {
 
     const agentId = resolved.agentId;
     try {
-      if (this.workerHost) {
-        throw new Error("Provider switching is unavailable on a Worker Host");
-      }
       assertNotApConversationAction(
         await this.apConversations.readStoredApAgent(this.agentStorage, agentId),
         "provider.switch",
       );
+      if (this.workerHost) {
+        await this.handleWorkerProviderSwitchRequest(agentId, msg, source);
+        return;
+      }
       const { prompt, uploadedImages, clientUploadedImages, attachments } =
         await resolveAgentPrompt({
           paseoHome: this.paseoHome,

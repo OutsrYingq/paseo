@@ -4,6 +4,7 @@ import type { AgentManager } from "../agent-manager.js";
 import type { AgentStorage } from "../agent-storage.js";
 import type { ImageLimits } from "../preprocess-image.js";
 import { sendPreparedPromptToAgent, waitForAgentRunStartWithTimeout } from "../agent-prompt.js";
+import { runQueuedProviderSwitch } from "../provider-switch-turn.js";
 import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
 import {
   createAgentMessageDelivery,
@@ -162,37 +163,57 @@ export function createManagedAgentMessageDelivery(
     onFollowUpCleared: (agentId) => agentManager.releasePendingTurnClaim(agentId),
     dispatch: (batch) =>
       runWithAuthority(batch.recipientId, batch.messageIds, async () => {
-        const dispatch = await sendPreparedPromptToAgent({
-          agentManager,
-          agentStorage,
-          agentId: batch.recipientId,
-          prompt: batch.prompt,
-          ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
-          ...(batch.uploadedImagesByMessageId.size > 0
-            ? { uploadedImagesByMessageId: batch.uploadedImagesByMessageId }
-            : {}),
-          activeTurnBehavior: batch.activeTurnBehavior,
-          idleOnly: batch.idleOnly,
-          replaceRunning: batch.replaceRunning,
-          admit: batch.admit,
-          validate: options.validateDispatch
-            ? () => options.validateDispatch!(batch.recipientId)
-            : undefined,
-          beforeDispatch:
-            options.beforeDispatchBatch || batch.markAttempted
-              ? async () => {
-                  await options.beforeDispatchBatch?.(batch.recipientId, batch.messageIds);
-                  if (batch.markAttempted && !(await batch.markAttempted())) {
-                    throw new Error("Queued agent message was withdrawn");
-                  }
+        const validate = options.validateDispatch
+          ? () => options.validateDispatch!(batch.recipientId)
+          : undefined;
+        const beforeDispatch =
+          options.beforeDispatchBatch || batch.markAttempted
+            ? async () => {
+                await options.beforeDispatchBatch?.(batch.recipientId, batch.messageIds);
+                if (batch.markAttempted && !(await batch.markAttempted())) {
+                  throw new Error("Queued agent message was withdrawn");
                 }
-              : undefined,
-          sessionMode: batch.sessionMode,
-          clearPendingPermissions: batch.clearPendingPermissions,
-          unarchive: batch.unarchive,
-          runOptions: { clientMessageId: batch.messageIds[0] },
-          logger,
-        });
+              }
+            : undefined;
+        const dispatch = batch.providerSwitch
+          ? await runQueuedProviderSwitch({
+              agentManager,
+              agentStorage,
+              agentId: batch.recipientId,
+              providerSwitch: batch.providerSwitch,
+              messageId: batch.messageIds[0]!,
+              prompt: batch.prompt,
+              ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
+              activeTurnBehavior: batch.activeTurnBehavior,
+              idleOnly: batch.idleOnly,
+              admit: batch.admit,
+              validate,
+              beforeDispatch,
+              clearPendingPermissions: batch.clearPendingPermissions,
+              unarchive: batch.unarchive,
+              logger,
+            })
+          : await sendPreparedPromptToAgent({
+              agentManager,
+              agentStorage,
+              agentId: batch.recipientId,
+              prompt: batch.prompt,
+              ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
+              ...(batch.uploadedImagesByMessageId.size > 0
+                ? { uploadedImagesByMessageId: batch.uploadedImagesByMessageId }
+                : {}),
+              activeTurnBehavior: batch.activeTurnBehavior,
+              idleOnly: batch.idleOnly,
+              replaceRunning: batch.replaceRunning,
+              admit: batch.admit,
+              validate,
+              beforeDispatch,
+              sessionMode: batch.sessionMode,
+              clearPendingPermissions: batch.clearPendingPermissions,
+              unarchive: batch.unarchive,
+              runOptions: { clientMessageId: batch.messageIds[0] },
+              logger,
+            });
         if (dispatch.disposition === "turn_started") {
           await waitForAgentRunStartWithTimeout(
             agentManager,
@@ -232,6 +253,35 @@ export function createManagedAgentMessageDelivery(
         if (authority && capturedAuthorities.get(key) === authority) {
           capturedAuthorities.delete(key);
         }
+        throw error;
+      }
+    },
+    async sendDirect(direct, send) {
+      const authority = workerAdmission.getStore();
+      authority?.assertAllowed();
+      const messageId = direct.messageId ?? (direct.providerSwitch ? randomUUID() : undefined);
+      const key = authority && messageId ? authorityKey(direct.recipientId, messageId) : undefined;
+      const inserted = key !== undefined && !capturedAuthorities.has(key);
+      if (inserted && authority) capturedAuthorities.set(key, authority);
+      const releaseTemporary = () => {
+        if (inserted && capturedAuthorities.get(key) === authority) capturedAuthorities.delete(key);
+      };
+      try {
+        const prepared = messageId !== undefined ? { ...direct, messageId } : direct;
+        const result = await delivery.sendDirect(prepared, send);
+        if (result.disposition === "queued" && authority) {
+          captureAuthority(
+            direct.recipientId,
+            result.receipt.messageId,
+            authority,
+            result.receipt.dispatched,
+          );
+        } else {
+          releaseTemporary();
+        }
+        return result;
+      } catch (error) {
+        releaseTemporary();
         throw error;
       }
     },

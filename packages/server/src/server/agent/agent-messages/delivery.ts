@@ -194,6 +194,7 @@ interface DirectPrompt {
   activeTurnBehavior?: QueuedMessageUrgency;
   clearPendingPermissions?: boolean;
   fingerprint?: string;
+  workerBinding?: WorkerQueueBinding;
   unarchive?: boolean;
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
   /** It continues the turn the queue is waiting on, so it takes nothing queued with it. */
@@ -1519,7 +1520,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     };
   }
 
-  function admit(item: Admitted, insertBeforeId?: string): void {
+  function admit(item: Admitted, insertBeforeId?: string, deferDispatch = false): void {
     const inbox = inboxes.get(item.recipientId) ?? emptyInbox();
     inboxes.set(item.recipientId, inbox);
     const insertIndex = insertBeforeId
@@ -1527,6 +1528,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       : -1;
     if (insertIndex >= 0) inbox.messages.splice(insertIndex, 0, item);
     else inbox.messages.push(item);
+    if (deferDispatch) {
+      acquireActiveLease(item);
+      return;
+    }
     inbox.cancelTimer();
     if (item.held) {
       clearCap(inbox);
@@ -1783,8 +1788,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     } else {
       changed(recipientId);
     }
-    if (!closed && !stopped() && !isRunning(recipientId)) {
-      attempt(recipientId);
+    if (!closed && !stopped()) {
+      if (inbox.messages.some((message) => isQueued(message) && isUrgent(message))) {
+        lineUp(recipientId, inbox);
+      } else if (!isRunning(recipientId)) {
+        attempt(recipientId);
+      }
     }
   }
 
@@ -1959,11 +1968,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     message: Message,
     options: {
       insertBeforeId?: string;
+      deferDispatch?: boolean;
     } = {},
   ): Promise<AgentMessageReceipt> {
     if (closed) throw new Error("Agent message delivery is closed");
     const { recipientId, fingerprint } = message;
-    const { insertBeforeId } = options;
+    const { insertBeforeId, deferDispatch } = options;
     const attachments = [...(message.attachments ?? [])];
     if (!message.text.trim() && !attachments.length) {
       throw new Error("Agent message is empty");
@@ -2002,7 +2012,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
     );
     item.beforeDispatch = message.beforeDispatch;
     item.onDispatch = message.onDispatch;
-    if (item.state === "queued") admit(item, insertBeforeId);
+    if (item.state === "queued") admit(item, insertBeforeId, deferDispatch);
     item.saved = save(item, insertBeforeId);
     item.saved.catch(() => undefined);
     await item.saved;
@@ -2013,8 +2023,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
   function enqueueDirect(input: {
     direct: DirectPrompt;
     insertBeforeId?: string;
+    deferDispatch?: boolean;
   }): Promise<AgentMessageReceipt> {
-    const { direct, insertBeforeId } = input;
+    const { direct, insertBeforeId, deferDispatch } = input;
     const { text, attachments } = directQueueContent(direct);
     return enqueueMessage(
       {
@@ -2029,9 +2040,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
         clearPendingPermissions: direct.clearPendingPermissions,
         activeTurnBehavior: direct.activeTurnBehavior ?? "interrupt",
         fingerprint: direct.fingerprint,
+        ...(direct.workerBinding !== undefined ? { workerBinding: direct.workerBinding } : {}),
         onDispatch: direct.onDispatch,
       },
-      { insertBeforeId },
+      { insertBeforeId, deferDispatch },
     );
   }
 
@@ -2169,7 +2181,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
       // onto the target provider, so queue it right after them and release them first.
       const boundary = queuedBehindCurrentProvider();
       if (boundary) {
-        const receipt = await enqueueDirect({ direct, insertBeforeId: boundary.insertBeforeId });
+        const hadHeld = hasHeldMessages();
+        const receipt = await enqueueDirect({
+          direct,
+          insertBeforeId: boundary.insertBeforeId,
+          deferDispatch: hadHeld,
+        });
+        if (hadHeld) await reopenHeld(recipientId, stopped);
         return { disposition: "queued", receipt };
       }
 
@@ -2179,10 +2197,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
           try {
             const deferredBoundary = queuedBehindCurrentProvider();
             if (deferredBoundary) {
+              const hadHeld = hasHeldMessages();
               const receipt = await enqueueDirect({
                 direct,
                 insertBeforeId: deferredBoundary.insertBeforeId,
+                deferDispatch: hadHeld,
               });
+              if (hadHeld) await reopenHeld(recipientId, stopped);
               resolve({ disposition: "queued", receipt });
               return;
             }
