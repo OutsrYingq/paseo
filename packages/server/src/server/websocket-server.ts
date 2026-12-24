@@ -3040,6 +3040,7 @@ export class VoiceAssistantWebSocketServer {
           : {}),
         ownedSubscriptions: true,
         ...(logicalHost.skillsAvailable ? { skillManagement: true } : {}),
+        ...(logicalHost.providerSwitchingSupported ? { providerSwitching: true } : {}),
         ...(logicalHost.workspaceGit?.existingWorktreesAvailable
           ? { checkoutWorktreeList: true, workspaceBaseBranch: true, worktreeRefActions: true }
           : {}),
