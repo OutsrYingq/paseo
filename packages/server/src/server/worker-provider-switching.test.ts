@@ -126,7 +126,12 @@ class FakeWorkerSession implements AgentSession {
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly persistence: AgentPersistenceHandle;
   private turnCount = 0;
-  private activeTurnGate: PromiseWithResolvers<void> | null = null;
+  private runningTurnGate: { gate: PromiseWithResolvers<void>; ignoreInterrupt: boolean } | null =
+    null;
+  private readonly upcomingTurnGates: Array<{
+    gate: PromiseWithResolvers<void>;
+    ignoreInterrupt: boolean;
+  }> = [];
   private readonly onStartTurn?: (
     session: FakeWorkerSession,
     prompt: AgentPromptInput,
@@ -160,9 +165,10 @@ class FakeWorkerSession implements AgentSession {
     return () => this.listeners.delete(listener);
   }
 
-  holdNextTurn(): PromiseWithResolvers<void> {
-    this.activeTurnGate = Promise.withResolvers<void>();
-    return this.activeTurnGate;
+  holdNextTurn(options?: { ignoreInterrupt?: boolean }): PromiseWithResolvers<void> {
+    const gate = Promise.withResolvers<void>();
+    this.upcomingTurnGates.push({ gate, ignoreInterrupt: options?.ignoreInterrupt === true });
+    return gate;
   }
 
   async startTurn(
@@ -180,10 +186,12 @@ class FakeWorkerSession implements AgentSession {
     const turnId = `${this.provider}-turn-${this.turnCount}`;
     const providerMessageId = `${this.provider}-msg-${this.turnCount}`;
     const rendered = renderProviderPromptText(prompt);
-    const gate = this.activeTurnGate;
-    this.activeTurnGate = null;
+    const held = this.upcomingTurnGates.shift() ?? null;
+    if (held) this.runningTurnGate = held;
 
     const finish = () => {
+      if (this.runningTurnGate === held) this.runningTurnGate = null;
+      if (this.closed) return;
       if (options?.clientMessageId) {
         this.emit({
           type: "timeline",
@@ -206,7 +214,7 @@ class FakeWorkerSession implements AgentSession {
       this.emit({ type: "turn_completed", provider: this.provider, turnId });
     };
 
-    if (gate) void gate.promise.then(finish);
+    if (held) void held.gate.promise.then(finish);
     else queueMicrotask(finish);
     return { turnId };
   }
@@ -240,7 +248,9 @@ class FakeWorkerSession implements AgentSession {
   }
   async respondToPermission() {}
   async interrupt() {
-    this.activeTurnGate?.resolve();
+    if (this.runningTurnGate && !this.runningTurnGate.ignoreInterrupt) {
+      this.runningTurnGate.gate.resolve();
+    }
   }
   async revertConversation(): Promise<ConversationRewindResult> {
     return { kind: "at_target" };
@@ -250,7 +260,8 @@ class FakeWorkerSession implements AgentSession {
   }
   async close(): Promise<void> {
     this.closed = true;
-    this.activeTurnGate?.resolve();
+    this.runningTurnGate?.gate.resolve();
+    for (const pending of this.upcomingTurnGates.splice(0)) pending.gate.resolve();
   }
 }
 
@@ -871,10 +882,10 @@ describe("Worker LogicalHost providerSwitching (Codex <-> OMP)", () => {
 
     const agentDirectDrop = await seedWorkerAgent(h2, { provider: "codex" });
     const directCodex = h2.codexClient.createdSessions[1]!;
-    const gateDirect = directCodex.holdNextTurn();
+    // Simulate a running turn on the old Pod that does not settle before the Pod is replaced.
+    const gateDirect = directCodex.holdNextTurn({ ignoreInterrupt: true });
     await h2.sendText(agentDirectDrop, "Running before direct->queued");
     await h2.sendText(agentDirectDrop, "Queued Codex ahead", { activeTurnBehavior: "queue" });
-    const gateDirectAhead = directCodex.holdNextTurn();
     expect(
       await h2.switchResponse({
         agentId: agentDirectDrop,
@@ -883,6 +894,10 @@ describe("Worker LogicalHost providerSwitching (Codex <-> OMP)", () => {
         messageId: "sw-direct-drop",
       }),
     ).toMatchObject({ accepted: true, deliveryStatus: "queued", messageId: "sw-direct-drop" });
+    expect(
+      (await h2.runtime.agentMessages.list(agentDirectDrop)).items.map((item) => item.id),
+    ).toContain("sw-direct-drop");
+    expect(h2.ompClient.createdSessions).toHaveLength(0);
 
     const agentHeldKeep = await seedWorkerAgent(h2, { provider: "codex" });
     const gateHeld = h2.codexClient.createdSessions[2]!.holdNextTurn();
@@ -901,10 +916,10 @@ describe("Worker LogicalHost providerSwitching (Codex <-> OMP)", () => {
     await vi.waitFor(async () =>
       expect((await h2.runtime.agentMessages.list(agentHeldKeep)).held).toBe(true),
     );
+    expect(h2.ompClient.createdSessions).toHaveLength(0);
     await h2.dispose();
     gateLive.resolve();
     gateDirect.resolve();
-    gateDirectAhead.resolve();
 
     const h2NewPod = await createWorkerHarness({ root, scope: "pod-change", podUid: "pod-new" });
     expect((await h2NewPod.runtime.agentMessages.list(agentLiveDrop)).items).toHaveLength(0);
