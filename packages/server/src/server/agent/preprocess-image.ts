@@ -32,6 +32,8 @@ export interface ImageAttachment {
 export interface ImageLimits {
   maxDimension?: number;
   maxBytes?: number;
+  maxSourceBytes?: number;
+  maxSourcePixels?: number;
 }
 
 export interface ImageTooLargeErrorOptions {
@@ -284,10 +286,12 @@ export async function preprocessImage(options: PreprocessImageOptions): Promise<
   const { image, logger } = options;
   const maxDimension = options.limits?.maxDimension ?? MAX_IMAGE_DIMENSION;
   const maxBytes = options.limits?.maxBytes ?? MAX_IMAGE_BYTES;
+  const maxSourceBytes = options.limits?.maxSourceBytes ?? MAX_SOURCE_BYTES;
+  const maxSourcePixels = options.limits?.maxSourcePixels ?? MAX_SOURCE_PIXELS;
 
-  if (image.data.length > MAX_SOURCE_BYTES) {
+  if (image.data.length > maxSourceBytes) {
     throw new ImageTooLargeError({
-      reason: `its encoded payload is ${image.data.length} bytes, over the ${MAX_SOURCE_BYTES} byte ceiling`,
+      reason: `its encoded payload is ${image.data.length} bytes, over the ${maxSourceBytes} byte ceiling`,
       mimeType: image.mimeType,
       encodedBytes: image.data.length,
       dimensions: null,
@@ -324,9 +328,9 @@ export async function preprocessImage(options: PreprocessImageOptions): Promise<
   }
 
   const { width, height } = dimensions;
-  if (width * height > MAX_SOURCE_PIXELS) {
+  if (width * height > maxSourcePixels) {
     throw new ImageTooLargeError({
-      reason: `it declares ${width}x${height} pixels, over the ${MAX_SOURCE_PIXELS} pixel decode ceiling`,
+      reason: `it declares ${width}x${height} pixels, over the ${maxSourcePixels} pixel decode ceiling`,
       mimeType: effectiveMimeType,
       encodedBytes: image.data.length,
       dimensions,

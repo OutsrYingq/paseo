@@ -149,17 +149,18 @@ import type { OrchestrationSkills, SkillsSnapshot } from "./orchestration-skills
 import { WorkerSkillsError } from "./orchestration-skills/worker.js";
 import { sendWorkerMessage } from "./worker-message-send.js";
 import { workerAdmission } from "./paseo-admission.js";
+import { checkWorkerTextUpload, normalizeWorkerUploadFileName } from "./agent/worker-text-input.js";
 import {
-  checkWorkerTextUpload,
-  normalizeWorkerUploadFileName,
-  workerDocumentBlock,
-  workerDocumentText,
-} from "./agent/worker-text-input.js";
+  checkWorkerImageUpload,
+  createWorkerUploadSlotLimiter,
+  isWorkerImageUploadCandidate,
+  WORKER_IMAGE_PREPROCESS_LIMITS,
+} from "./agent/providers/worker-inline-images.js";
 import {
   allowsLogicalHostRequest,
   filterLogicalHostEvents,
+  prepareWorkerAttachments,
   SessionRequestError,
-  validateWorkerImages,
   workerResumeOverrides,
 } from "./session/worker/worker-host-policy.js";
 import {
@@ -917,6 +918,13 @@ export class Session {
   private readonly apConversations = new ApConversationSession();
   readonly logicalHost: LogicalHost | undefined;
   private readonly workerHostOverride: boolean | undefined;
+  private readonly acquireFallbackUploadSlot = createWorkerUploadSlotLimiter();
+
+  private tryAcquireWorkerUploadSlot(): (() => void) | null {
+    return this.logicalHost
+      ? this.logicalHost.tryAcquireUploadSlot()
+      : this.acquireFallbackUploadSlot();
+  }
 
   recordDeliveredAgentState(source: object, message: SessionOutboundMessage): void {
     this.apConversations.recordDeliveredAgentState(this.workerHost, source, message);
@@ -928,6 +936,10 @@ export class Session {
 
   private get workerHost(): boolean {
     return this.workerHostOverride ?? this.logicalHost?.getWorkerRuntime() !== undefined;
+  }
+
+  private get workerUploadedImagesSupported(): boolean {
+    return this.logicalHost ? this.logicalHost.uploadedImagesSupported : this.workerHost;
   }
 
   private get recordOnlyHost(): boolean {
@@ -4625,6 +4637,7 @@ export class Session {
               signal: lease
                 ? AbortSignal.any([this.delivery.requestSignal, lease.signal])
                 : this.delivery.requestSignal,
+              allowUploadedImagePreview: this.logicalHost.uploadedImagesSupported,
             },
             source,
           );
@@ -4650,33 +4663,61 @@ export class Session {
         return this.handleProjectIconGetRequest(msg.projectId, msg.requestId);
       case "file_download_token_request":
         return this.workspaceFilesSession.handleFileDownloadTokenRequest(msg);
-      case "file.upload.request": {
-        let uploadMsg = msg;
-        if (this.workerHost) {
-          const fileName = normalizeWorkerUploadFileName(msg.fileName);
-          try {
-            checkWorkerTextUpload(fileName, msg.size);
-          } catch (err) {
-            this.emit({
-              type: "file.upload.response",
-              payload: { requestId: msg.requestId, file: null, error: getErrorMessage(err) },
-            });
-            return;
-          }
-          if (fileName !== msg.fileName) {
-            uploadMsg = { ...msg, fileName };
-          }
-        }
-        this.workspaceFilesSession.handleFileUploadRequest(
-          uploadMsg,
-          this.delivery,
-          this.workerHost,
-        );
+      case "file.upload.request":
+        this.handleFileUploadRequestMessage(msg);
         return undefined;
-      }
       default:
         return undefined;
     }
+  }
+
+  private handleFileUploadRequestMessage(
+    msg: Extract<SessionInboundMessage, { type: "file.upload.request" }>,
+  ): void {
+    if (!this.workerHost) {
+      this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery, false);
+      return;
+    }
+    const fileName = normalizeWorkerUploadFileName(msg.fileName);
+    try {
+      this.validateWorkerFileUpload(fileName, msg.mimeType, msg.size);
+    } catch (err) {
+      this.emit({
+        type: "file.upload.response",
+        payload: { requestId: msg.requestId, file: null, error: getErrorMessage(err) },
+      });
+      return;
+    }
+    const releaseUploadSlot = this.tryAcquireWorkerUploadSlot();
+    if (!releaseUploadSlot) {
+      this.emit({
+        type: "file.upload.response",
+        payload: {
+          requestId: msg.requestId,
+          file: null,
+          error: "Too many concurrent uploads on this Worker Host",
+        },
+      });
+      return;
+    }
+    const uploadMsg = fileName !== msg.fileName ? { ...msg, fileName } : msg;
+    this.workspaceFilesSession.handleFileUploadRequest(
+      uploadMsg,
+      this.delivery,
+      true,
+      releaseUploadSlot,
+    );
+  }
+
+  private validateWorkerFileUpload(fileName: string, mimeType: string, size: number): void {
+    if (!isWorkerImageUploadCandidate(fileName, mimeType)) {
+      checkWorkerTextUpload(fileName, size);
+      return;
+    }
+    if (!this.workerUploadedImagesSupported) {
+      throw new Error("Image uploads are unavailable on this Worker Host");
+    }
+    checkWorkerImageUpload(fileName, mimeType, size);
   }
 
   private dispatchWorkspaceStateMessage(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -6198,16 +6239,47 @@ export class Session {
         throw new Error("Session is not authorized to create an agent");
       }
       const agentInput = request.agent;
-      const preResolvedAgentPrompt =
-        agentInput && !this.workerHost
-          ? await resolveAgentPrompt({
+      let preparedAgentInput = agentInput;
+      let preResolvedAgentPrompt: ResolvedAgentPrompt | undefined;
+      if (agentInput) {
+        if (this.workerHost) {
+          let nextAgentInput = agentInput;
+          if (agentInput.attachments?.length || agentInput.images?.length) {
+            const prepared = await prepareWorkerAttachments({
               paseoHome: this.paseoHome,
-              text: agentInput.initialPrompt?.trim() ?? "",
+              provider: agentInput.config.provider,
+              text: agentInput.initialPrompt ?? "",
               images: agentInput.images,
               attachments: agentInput.attachments,
+            });
+            nextAgentInput = {
+              ...agentInput,
+              initialPrompt: prepared.text || undefined,
+              attachments: prepared.attachments,
+            };
+            preparedAgentInput = nextAgentInput;
+          }
+          if (nextAgentInput.config.provider !== AP_CONVERSATION_PROVIDER) {
+            preResolvedAgentPrompt = await resolveAgentPrompt({
+              paseoHome: this.paseoHome,
+              text: nextAgentInput.initialPrompt?.trim() ?? "",
+              images: nextAgentInput.images,
+              attachments: nextAgentInput.attachments,
+              imageLimits: WORKER_IMAGE_PREPROCESS_LIMITS,
+              strictUploadedImages: true,
               logger: this.sessionLogger,
-            })
-          : undefined;
+            });
+          }
+        } else {
+          preResolvedAgentPrompt = await resolveAgentPrompt({
+            paseoHome: this.paseoHome,
+            text: agentInput.initialPrompt?.trim() ?? "",
+            images: agentInput.images,
+            attachments: agentInput.attachments,
+            logger: this.sessionLogger,
+          });
+        }
+      }
       const creation = await this.creationService.create(
         {
           kind: "workspace",
@@ -6271,13 +6343,14 @@ export class Session {
                   }
                   cwd = resolve(workspace.workspaceDirectory, relativeCwd);
                 }
+                const effectiveAgentInput = preparedAgentInput ?? agentInput;
                 return this.createSessionAgent(
                   {
-                    ...agentInput,
+                    ...effectiveAgentInput,
                     type: "create_agent_request",
                     requestId,
                     config: {
-                      ...agentInput.config,
+                      ...effectiveAgentInput.config,
                       cwd,
                     },
                     workspaceId: workspace.id,
@@ -6417,19 +6490,19 @@ export class Session {
       }`,
     );
     this.validatePublicAgentWorkspaceIntent(msg);
-    if (this.workerHost && (msg.attachments?.length || msg.images?.length)) {
-      validateWorkerImages(config.provider, msg.images);
-      if (msg.attachments?.length) {
-        const text = await workerDocumentText(
-          this.paseoHome,
-          msg.initialPrompt ?? "",
-          msg.attachments,
-        );
-        msg =
-          config.provider === AP_CONVERSATION_PROVIDER
-            ? { ...msg, initialPrompt: text, attachments: undefined }
-            : { ...msg, initialPrompt: undefined, attachments: [workerDocumentBlock(text)] };
-      }
+    if (this.workerHost && !preResolvedPrompt && (msg.attachments?.length || msg.images?.length)) {
+      const prepared = await prepareWorkerAttachments({
+        paseoHome: this.paseoHome,
+        provider: config.provider,
+        text: msg.initialPrompt ?? "",
+        images: msg.images,
+        attachments: msg.attachments,
+      });
+      msg = {
+        ...msg,
+        initialPrompt: prepared.text || undefined,
+        attachments: prepared.attachments,
+      };
     }
     if (this.workerHost && config.provider === AP_CONVERSATION_PROVIDER) {
       if (!this.logicalHost) throw new Error("AP conversations are unavailable on this Host");
@@ -6478,6 +6551,9 @@ export class Session {
           text: trimmedPrompt ?? "",
           images,
           attachments,
+          ...(this.workerHost
+            ? { imageLimits: WORKER_IMAGE_PREPROCESS_LIMITS, strictUploadedImages: true }
+            : {}),
           logger: this.sessionLogger,
         }));
       const { provisionalTitle } = resolveCreateAgentTitles({
@@ -12303,18 +12379,23 @@ export class Session {
         if (msg.sourceAgentId || msg.sourceAgentServerId) {
           throw new Error("Worker prompts must originate from the active Host");
         }
-        if (msg.images?.length) {
+        if (msg.images?.length || msg.attachments?.length) {
           const provider =
             apAgent?.provider ??
             this.agentManager.getAgent(agentId)?.config.provider ??
             (await this.agentStorage.get(agentId))?.provider;
-          validateWorkerImages(provider, msg.images);
-        }
-        if (msg.attachments?.length) {
-          const text = await workerDocumentText(this.paseoHome, msg.text, msg.attachments);
-          msg = apAgent
-            ? { ...msg, text, attachments: undefined }
-            : { ...msg, text: "", attachments: [workerDocumentBlock(text)] };
+          const prepared = await prepareWorkerAttachments({
+            paseoHome: this.paseoHome,
+            provider,
+            text: msg.text,
+            images: msg.images,
+            attachments: msg.attachments,
+          });
+          msg = {
+            ...msg,
+            text: prepared.text,
+            attachments: prepared.attachments,
+          };
         }
       }
       if (apAgent) {
@@ -12335,6 +12416,9 @@ export class Session {
         text: msg.text,
         images: msg.images,
         attachments: msg.attachments,
+        ...(this.workerHost
+          ? { imageLimits: WORKER_IMAGE_PREPROCESS_LIMITS, strictUploadedImages: true }
+          : {}),
         logger: this.sessionLogger,
       });
       const { prompt, uploadedImages, clientUploadedImages, attachments } = resolvedPrompt;

@@ -22,7 +22,7 @@ import type {
   SessionInboundMessage,
   SessionOutboundMessage,
 } from "../../messages.js";
-import { FileUploadStore } from "../../file-upload/index.js";
+import { FileUploadStore, readWorkerUploadedImagePreviewFile } from "../../file-upload/index.js";
 import type { DownloadTokenStore } from "../../file-download/token-store.js";
 import {
   createExplorerEntry,
@@ -48,6 +48,11 @@ import {
   readWorkerWorkspaceFile,
 } from "../../worker-workspace-reader.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
+
+function isWorkerUploadedImageReadCwd(cwd: string): boolean {
+  const trimmed = cwd.trim();
+  return trimmed === "" || trimmed === "/" || /^[A-Za-z]:[\\/]?$/.test(trimmed);
+}
 
 function* workerFileChunks(bytes: Uint8Array, signal: AbortSignal): Iterable<Uint8Array> {
   for (let offset = 0; offset < bytes.length; offset += FILE_EXPLORER_STREAM_CHUNK_BYTES) {
@@ -91,6 +96,7 @@ export class WorkspaceFilesSession {
   private readonly host: WorkspaceFilesSessionHost;
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly logger: pino.Logger;
+  private readonly paseoHome: string;
   private readonly fileUploads: FileUploadStore;
   private readonly fileObserver: FileObserver;
   private readonly daemonState: DaemonStateGuard;
@@ -100,6 +106,7 @@ export class WorkspaceFilesSession {
     this.host = options.host;
     this.downloadTokenStore = options.downloadTokenStore;
     this.logger = options.logger;
+    this.paseoHome = options.paseoHome;
     this.fileUploads = new FileUploadStore({ paseoHome: options.paseoHome });
     this.fileObserver = options.fileObserver;
     this.daemonState = options.daemonState;
@@ -478,16 +485,83 @@ export class WorkspaceFilesSession {
     );
   }
 
+  private async tryServeWorkerUploadedImagePreview(
+    request: FileExplorerRequest,
+    payload: Extract<SessionOutboundMessage, { type: "file_explorer_response" }>["payload"],
+    signal: AbortSignal,
+    source?: object,
+  ): Promise<boolean> {
+    if (request.mode !== "file" || !request.path || !isWorkerUploadedImageReadCwd(request.cwd)) {
+      return false;
+    }
+    const uploaded = await readWorkerUploadedImagePreviewFile({
+      paseoHome: this.paseoHome,
+      requestedPath: request.path,
+      maxBytes: request.maxBytes,
+    });
+    if (!uploaded) return false;
+    if (signal.aborted) return true;
+    if (request.ifRevision && uploaded.revision === request.ifRevision) {
+      this.host.emit(
+        {
+          type: "file_explorer_response",
+          payload: {
+            cwd: request.cwd,
+            path: uploaded.resolvedPath,
+            mode: request.mode,
+            directory: null,
+            file: null,
+            error: null,
+            requestId: request.requestId,
+            notModified: true,
+            revision: uploaded.revision,
+            modifiedAt: uploaded.modifiedAt,
+            size: uploaded.size,
+            mimeType: uploaded.mimeType,
+            kind: "image",
+          },
+        },
+        source,
+      );
+      return true;
+    }
+    const file = {
+      path: uploaded.resolvedPath,
+      kind: "image" as const,
+      encoding: "binary" as const,
+      bytes: uploaded.bytes,
+      mimeType: uploaded.mimeType,
+      size: uploaded.size,
+      modifiedAt: uploaded.modifiedAt,
+      revision: uploaded.revision,
+    };
+    if (request.acceptBinary && this.host.hasBinaryChannel()) {
+      await this.emitFileTransfer(
+        request.requestId,
+        file,
+        workerFileChunks(file.bytes, signal),
+        source,
+      );
+      return true;
+    }
+    payload.file = formatInlineExplorerFile(file);
+    payload.path = file.path;
+    this.host.emit({ type: "file_explorer_response", payload }, source);
+    return true;
+  }
+
   async handleWorkerFileExplorerRequest(
     request: FileExplorerRequest,
     {
       target,
       workspaces,
       signal,
+      allowUploadedImagePreview = true,
     }: {
       target: WorkerBridgeTarget | (() => Promise<WorkerBridgeTarget>) | undefined;
       workspaces: Pick<WorkspaceRegistry, "listActive">;
       signal: AbortSignal;
+      allowUploadedImagePreview?: boolean;
     },
     source?: object,
   ): Promise<void> {
@@ -497,7 +571,15 @@ export class WorkspaceFilesSession {
     try {
       if (signal.aborted) return;
       const workspace = (await workspaces.listActive()).find((record) => record.cwd === cwd);
-      if (!workspace) throw new Error("Worker workspace not found");
+      if (!workspace) {
+        if (
+          allowUploadedImagePreview &&
+          (await this.tryServeWorkerUploadedImagePreview(request, payload, signal, source))
+        ) {
+          return;
+        }
+        throw new Error("Worker workspace not found");
+      }
       const binding = typeof target === "function" ? await target() : target;
       if (!binding) throw new Error("Worker bridge unavailable");
 
@@ -536,24 +618,47 @@ export class WorkspaceFilesSession {
     request: FileUploadRequest,
     ownership: SessionDelivery,
     publishOnComplete = false,
+    onDone?: () => void,
   ): void {
     let cancel: (() => Promise<void>) | undefined;
-    const operation = ownership.operation(
-      (message) =>
-        message.type === "file.upload.response" && message.payload.requestId === request.requestId,
-      () => cancel?.(),
-    );
-    cancel = this.fileUploads.beginUpload(
-      request,
-      operation.source,
-      (response) => {
-        if (response) operation.emit(response);
-        void operation
-          .release()
-          .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
-      },
-      publishOnComplete,
-    );
+    let operation: ReturnType<SessionDelivery["operation"]> | undefined;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      onDone?.();
+    };
+    try {
+      operation = ownership.operation(
+        (message) =>
+          message.type === "file.upload.response" &&
+          message.payload.requestId === request.requestId,
+        async () => {
+          try {
+            await cancel?.();
+          } finally {
+            finish();
+          }
+        },
+      );
+      const activeOperation = operation;
+      cancel = this.fileUploads.beginUpload(
+        request,
+        activeOperation.source,
+        (response) => {
+          finish();
+          if (response) activeOperation.emit(response);
+          void activeOperation
+            .release()
+            .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
+        },
+        publishOnComplete,
+      );
+    } catch (error) {
+      void operation?.release().catch(() => {});
+      finish();
+      throw error;
+    }
   }
 
   async handleFileTransferFrame(frame: FileTransferFrame, source: object): Promise<void> {

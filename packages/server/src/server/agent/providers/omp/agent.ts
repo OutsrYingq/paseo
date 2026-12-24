@@ -96,6 +96,7 @@ import { getUserMessageText, OmpHistoryMapper } from "./message-history.js";
 import { OMP_HISTORY_MAPPER_HOOKS } from "./history-hooks.js";
 import { mapOmpSystemNoticeToNotification } from "./system-notice.js";
 import { materializeProviderImage } from "../provider-image-output.js";
+import { validateWorkerImage, validateWorkerImageCount } from "../worker-inline-images.js";
 import { hasWorkerDocument } from "../../worker-text-input.js";
 import {
   WorkerBridgeStartError,
@@ -397,8 +398,14 @@ function ompModelSupportsImageInput(model: OmpModel | null | undefined): boolean
 }
 
 function assertWorkerVision(prompt: AgentPromptInput, model: OmpModel | null | undefined): void {
-  if (Array.isArray(prompt) && prompt.some((block) => block.type === "image")) {
-    assertImageModel(model);
+  if (!Array.isArray(prompt)) return;
+  let imageCount = 0;
+  for (const block of prompt) {
+    if (block.type === "image") {
+      assertImageModel(model);
+      validateWorkerImageCount(++imageCount);
+      validateWorkerImage(block);
+    }
   }
 }
 

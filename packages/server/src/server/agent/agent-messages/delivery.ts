@@ -19,6 +19,7 @@ import type {
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
 import { resolveAgentPrompt, type ResolvedAgentPrompt } from "../prompt-attachments.js";
+import type { ImageLimits } from "../preprocess-image.js";
 import { envelopeMessage, prepareAgentMessage, type AgentPromptSource } from "./envelope.js";
 import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 import { findSubmitted } from "./internal/submitted.js";
@@ -217,6 +218,10 @@ export interface AgentMessageDeliveryDependencies {
   store: AgentMessageQueueStore;
   /** Where uploaded image attachments are read from at dispatch. */
   paseoHome?: string;
+  /** Optional image preprocessing limits applied when preparing queued prompts. */
+  imageLimits?: ImageLimits;
+  /** Enforce strict Worker uploaded-image path resolution, raster sniffing, and size/count bounds. */
+  strictUploadedImages?: boolean;
   /** Isolate prompts carrying image attachments or Worker text documents into separate batches. */
   separateImagePrompts?: boolean;
   /**
@@ -1045,6 +1050,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): WorkerAg
           paseoHome: dependencies.paseoHome,
           text: message.text,
           attachments: message.attachments,
+          imageLimits: dependencies.imageLimits,
+          strictUploadedImages: dependencies.strictUploadedImages,
         });
         ready.push({ message, resolved });
       } catch (error) {

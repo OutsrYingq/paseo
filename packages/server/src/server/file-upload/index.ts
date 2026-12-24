@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { appendFile, lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { FileTransferOpcode, type FileTransferFrame } from "@getpaseo/protocol/binary-frames/index";
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
 import type { UploadedFileAttachment, UploadedImage } from "@getpaseo/protocol/messages";
+import { sniffRasterMimeType, type SupportedRasterMimeType } from "../agent/image-dimensions.js";
+import {
+  isSafeWorkerUploadPath,
+  isValidWorkerUploadRef,
+  MAX_WORKER_UPLOADED_IMAGE_BYTES,
+} from "../agent/providers/worker-inline-images.js";
 import type { FileUploadRequest, FileUploadResponse } from "../messages.js";
 
 export const MAX_UPLOADED_IMAGE_BYTES = 50 * 1024 * 1024;
@@ -16,6 +22,172 @@ export interface ResolvedUploadedImageFile {
   bytes: Buffer;
   resolvedPath: string;
   size: number;
+}
+
+export interface ResolvedWorkerUploadedImageFile extends ResolvedUploadedImageFile {
+  mimeType: SupportedRasterMimeType;
+  modifiedAt: string;
+  revision: string;
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function uploadFileRevision(stats: BigIntStats): string {
+  return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+}
+
+function splitStrictUploadSegments(root: string, candidatePath: string): [string, string] | null {
+  const rel = relative(root, candidatePath);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return null;
+  }
+  const parts = rel.split(/[\\/]+/);
+  if (parts.length !== 2) return null;
+  const [uploadId, fileName] = parts;
+  if (!uploadId || !fileName) return null;
+  return [uploadId, fileName];
+}
+
+async function openStrictWorkerUploadedImage(input: {
+  uploadsRoot: string;
+  id: string;
+  fileName: string;
+  maxBytes: number;
+  rejectOversizeMessage?: string;
+}): Promise<ResolvedWorkerUploadedImageFile> {
+  if (!isValidWorkerUploadRef(input.id, input.fileName)) {
+    throw new Error("Uploaded image unavailable on this Worker Host");
+  }
+  const expectedPath = join(input.uploadsRoot, input.id, input.fileName);
+  const actualPath = await realpath(expectedPath).catch(() => null);
+  if (!actualPath || !sameResolvedPath(actualPath, expectedPath)) {
+    throw new Error("Uploaded image unavailable on this Worker Host");
+  }
+
+  const handle = await open(expectedPath, READ_UPLOAD_OPEN_FLAGS);
+  try {
+    const stats = await handle.stat({ bigint: true });
+    if (!stats.isFile()) {
+      throw new Error("Uploaded image path is not a regular file.");
+    }
+    const size = Number(stats.size);
+    if (size <= 0) {
+      throw new Error("Worker image attachment must be non-empty");
+    }
+    if (size > MAX_WORKER_UPLOADED_IMAGE_BYTES) {
+      throw new Error("Worker image attachment exceeds 15 MiB");
+    }
+    if (size > input.maxBytes) {
+      throw new Error(input.rejectOversizeMessage ?? "File is too large to display");
+    }
+    const bytes = await handle.readFile();
+    if (bytes.byteLength !== size || bytes.byteLength > MAX_WORKER_UPLOADED_IMAGE_BYTES) {
+      throw new Error("Uploaded image size changed during read.");
+    }
+    const mimeType = sniffRasterMimeType(bytes);
+    if (!mimeType) {
+      throw new Error(
+        "Uploaded image content is not a supported raster image (PNG, JPEG, WebP, or GIF)",
+      );
+    }
+    return {
+      bytes,
+      resolvedPath: expectedPath,
+      size: bytes.byteLength,
+      mimeType,
+      modifiedAt: stats.mtime.toISOString(),
+      revision: uploadFileRevision(stats),
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Worker-strict uploaded image reader: derives the target exclusively from
+ * `join(realpath(join(paseoHome, "uploads")), id, fileName)`, rejects mismatched or
+ * `.pending-upload` client paths, opens with `O_NOFOLLOW`, caps size at 15 MiB,
+ * and requires magic-byte raster sniffing (PNG, JPEG, WebP, or GIF).
+ */
+export async function readWorkerUploadedImageFile(input: {
+  paseoHome: string;
+  uploadedImage: UploadedImage;
+  maxBytes?: number;
+}): Promise<ResolvedWorkerUploadedImageFile> {
+  const { id, fileName, path: clientPath } = input.uploadedImage;
+  if (!isValidWorkerUploadRef(id, fileName)) {
+    throw new Error("Uploaded image unavailable on this Worker Host");
+  }
+  if (!isSafeWorkerUploadPath(clientPath)) {
+    throw new Error("Uploaded image path is invalid for this Worker Host");
+  }
+
+  const rawUploadsRoot = resolve(join(input.paseoHome, "uploads"));
+  const uploadsRoot = await realpath(rawUploadsRoot).catch(() => null);
+  if (!uploadsRoot) {
+    throw new Error("Uploaded image unavailable on this Worker Host");
+  }
+
+  const rawExpectedPath = resolve(join(rawUploadsRoot, id, fileName));
+  const canonicalExpectedPath = resolve(join(uploadsRoot, id, fileName));
+  const resolvedClientPath = resolve(clientPath.trim());
+  if (
+    !sameResolvedPath(resolvedClientPath, rawExpectedPath) &&
+    !sameResolvedPath(resolvedClientPath, canonicalExpectedPath)
+  ) {
+    throw new Error("Uploaded image path does not match the expected Worker upload");
+  }
+
+  return openStrictWorkerUploadedImage({
+    uploadsRoot,
+    id,
+    fileName,
+    maxBytes: input.maxBytes ?? MAX_WORKER_UPLOADED_IMAGE_BYTES,
+  });
+}
+
+/**
+ * Safely reads a completed uploaded raster image by absolute path for Worker
+ * thumbnail / rewind / queue-tray preview readback. Returns `null` when the
+ * requested path does not address a completed upload under `paseoHome/uploads`.
+ */
+export async function readWorkerUploadedImagePreviewFile(input: {
+  paseoHome: string;
+  requestedPath: string;
+  maxBytes?: number;
+}): Promise<ResolvedWorkerUploadedImageFile | null> {
+  const trimmed = input.requestedPath.trim();
+  if (!isAbsolute(trimmed) || /\p{Cc}/u.test(trimmed) || !isSafeWorkerUploadPath(trimmed)) {
+    return null;
+  }
+
+  const rawUploadsRoot = resolve(join(input.paseoHome, "uploads"));
+  const uploadsRoot = await realpath(rawUploadsRoot).catch(() => null);
+  if (!uploadsRoot) {
+    return null;
+  }
+
+  const resolvedRequested = resolve(trimmed);
+  const segments =
+    splitStrictUploadSegments(uploadsRoot, resolvedRequested) ??
+    splitStrictUploadSegments(rawUploadsRoot, resolvedRequested);
+  if (!segments) {
+    return null;
+  }
+  const [uploadId, fileName] = segments;
+  if (!isValidWorkerUploadRef(uploadId, fileName)) {
+    return null;
+  }
+
+  return openStrictWorkerUploadedImage({
+    uploadsRoot,
+    id: uploadId,
+    fileName,
+    maxBytes: input.maxBytes ?? MAX_WORKER_UPLOADED_IMAGE_BYTES,
+    rejectOversizeMessage: "File is too large to display",
+  });
 }
 
 /**

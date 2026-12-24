@@ -20,6 +20,10 @@ import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
 import {
+  createWorkerUploadSlotLimiter,
+  MAX_WORKER_IN_FLIGHT_UPLOADS,
+} from "./agent/providers/worker-inline-images.js";
+import {
   createStoredAgentTimeline,
   timelineSchema,
   type AgentTimeline,
@@ -79,6 +83,7 @@ export class LogicalHost {
   private codexActivityOperation: Promise<unknown> = Promise.resolve();
   private hasCodexActivitySelection: boolean;
   private sessionCount = 0;
+  private readonly acquireUploadSlot = createWorkerUploadSlotLimiter(MAX_WORKER_IN_FLIGHT_UPLOADS);
 
   private idleTimer?: NodeJS.Timeout;
 
@@ -220,6 +225,22 @@ export class LogicalHost {
 
   getWorkerRuntime(): WorkerHostRuntime | undefined {
     return this.workerRuntime;
+  }
+
+  get workerProviders(): readonly PaseoAdmission["workerProviders"][number][] {
+    return this.worker?.providers ?? [];
+  }
+
+  get uploadedImagesSupported(): boolean {
+    return (
+      this.workerRuntime !== undefined &&
+      (this.worker?.providers.includes("codex") === true ||
+        this.worker?.providers.includes("omp") === true)
+    );
+  }
+
+  tryAcquireUploadSlot(): (() => void) | null {
+    return this.acquireUploadSlot();
   }
 
   async start(): Promise<void> {

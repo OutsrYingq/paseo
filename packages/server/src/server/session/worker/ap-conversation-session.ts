@@ -6,7 +6,10 @@ import type {
   SessionInboundMessage,
   SessionOutboundMessage,
 } from "@getpaseo/protocol/messages";
-import type { SyncCollectionDelta, SyncCollectionSnapshot } from "@getpaseo/protocol/sync/descriptor";
+import type {
+  SyncCollectionDelta,
+  SyncCollectionSnapshot,
+} from "@getpaseo/protocol/sync/descriptor";
 import type { AgentManager, ManagedAgent } from "../../agent/agent-manager.js";
 import type { AgentMessageBehavior } from "../../agent/agent-messages/guidance.js";
 import type { AgentSlashCommand } from "../../agent/agent-sdk-types.js";
@@ -219,7 +222,13 @@ export class ApConversationSession {
     emit: (message: SessionOutboundMessage) => void;
   }): Promise<void> {
     const { host, record, msg, observedRunId, requestSignal, emit } = input;
-    if (!msg.messageId || !msg.text.trim() || msg.images?.length || msg.sessionMode) {
+    if (
+      !msg.messageId ||
+      !msg.text.trim() ||
+      msg.attachments?.length ||
+      msg.images?.length ||
+      msg.sessionMode
+    ) {
       throw new Error("AP conversations require an identified plain-text message");
     }
     await this.operateApConversation({
