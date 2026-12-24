@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { FrameTransport } from "@getpaseo/protocol/frame-transport";
-import type { DaemonPermission } from "@getpaseo/protocol/messages";
+import type { DaemonPermission, ProjectGithubCloneResponse } from "@getpaseo/protocol/messages";
 import { createNodeDeflateRawCodec } from "@getpaseo/protocol/node-frame-codec";
 import pino from "pino";
 import { expect, test, vi } from "vitest";
@@ -31,6 +31,7 @@ import type { ScheduleService } from "./schedule/service.js";
 import { createStub } from "./test-utils/class-mocks.js";
 import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js";
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
+import * as workerWorkspaceReader from "./worker-workspace-reader.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 
@@ -680,6 +681,194 @@ test("logs unexpected Worker hello admission failures without leaking credential
   }
 });
 
+test("Worker Clone RPC uses its admitted Pod and registers only successful GitHub clones", async () => {
+  const root = await createTempDir("paseo-ws-worker-clone-", { cleanup: "manual" });
+  const admissionData: PaseoAdmission = {
+    workerId: "ctr-00000000000d",
+    version: { epoch: 1, sequence: 1 },
+    revision: 1,
+    serverId: "srv_00000000000d",
+    target: { url: "wss://worker.test/v1/process", tlsServerName: "worker.test", podUid: "pod-d" },
+    workerProviders: ["codex"],
+    permissions: ["daemon.read", "workspace.read", "workspace.manage"],
+  };
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => admissionData),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  const probe = vi
+    .spyOn(workerWorkspaceReader, "probeWorkerWorkspaceGitCapabilities")
+    .mockResolvedValue({ worktrees: false, diff: false, switchBranch: false, clone: true });
+  const transport = vi
+    .spyOn(workerWorkspaceReader, "requestWorkerWorkspaceGit")
+    .mockRejectedValue(new Error("unexpected Git operation"));
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+    const admitted = await hosts.admit("d.test", "worker-password", new AbortController().signal);
+    try {
+      const { ws, serverInfo } = await connectAndHello({
+        port,
+        hostHeader: "d.test",
+        clientId: "clone-client",
+        clientType: "cli",
+      });
+      sockets.push(ws);
+      expect(serverInfo.features?.projectGithubClone).toBe(true);
+      expect(serverInfo.features).not.toHaveProperty("workspaceGithubRepositorySearch");
+      expect(probe).toHaveBeenCalledWith(
+        expect.objectContaining({ podUid: "pod-d" }),
+        expect.any(AbortSignal),
+      );
+
+      let sequence = 0;
+      const clone = (repo: string, targetDirectory = "~", cloneProtocol?: "https" | "ssh") => {
+        const { promise, resolve, reject } =
+          Promise.withResolvers<ProjectGithubCloneResponse["payload"]>();
+        const requestId = `clone-${++sequence}`;
+        const listener = (raw: WebSocket.RawData) => {
+          const { message } = JSON.parse(String(raw));
+          if (message?.payload?.requestId !== requestId) return;
+          ws.off("message", listener);
+          if (message.type !== "project.github.clone.response")
+            reject(new Error(JSON.stringify(message)));
+          else resolve(message.payload);
+        };
+        ws.on("message", listener);
+        ws.send(
+          JSON.stringify({
+            type: "session",
+            message: {
+              type: "project.github.clone.request",
+              requestId,
+              repo,
+              targetDirectory,
+              cloneProtocol,
+            },
+          }),
+        );
+        return promise;
+      };
+
+      for (const [repo, cwd, protocol] of [
+        ["https://fake-secret@github.com/example/repo.git", "~", undefined],
+        ["https://example.invalid/example/repo.git", "~", undefined],
+        ["example/.git.git", "~", undefined],
+        ["example/.paseo-worktrees.git", "~", undefined],
+        ["example/repo", "~/../outside", undefined],
+        ["example/repo", "~", "ssh"],
+      ] as const) {
+        const rejected = await clone(repo, cwd, protocol);
+        expect(rejected.project).toBeNull();
+        expect(rejected.error).toBeTruthy();
+        expect(JSON.stringify(rejected)).not.toContain("fake-secret");
+      }
+      expect(transport).not.toHaveBeenCalled();
+      expect(await admitted.host.projects.list()).toEqual([]);
+
+      transport.mockRejectedValueOnce(
+        new workerWorkspaceReader.WorkerWorkspaceReadError(400, undefined, {
+          gitErrorCode: "destination_exists",
+        }),
+      );
+      const conflict = await clone("example/repo");
+      expect(conflict.project).toBeNull();
+      expect(conflict.error).toContain("/workspace/repo");
+      transport.mockResolvedValueOnce({ isGit: true, repoRoot: "/workspace/unexpected" });
+      expect((await clone("example/repo")).project).toBeNull();
+      expect(await admitted.host.projects.list()).toEqual([]);
+
+      transport.mockResolvedValueOnce({ isGit: true, repoRoot: "/workspace/team/.github" });
+      const cloned = await clone("git@github.com:example/.github.git", "~/team");
+      expect(cloned).toMatchObject({
+        repo: "example/.github",
+        checkoutPath: "/workspace/team/.github",
+        error: null,
+        project: { projectRootPath: "/workspace/team/.github", projectKind: "git" },
+      });
+      expect(transport).toHaveBeenLastCalledWith(
+        expect.objectContaining({ podUid: "pod-d" }),
+        {
+          operation: "clone",
+          cwd: "/workspace/team",
+          url: "https://github.com/example/.github.git",
+        },
+        admitted.host.signal,
+      );
+
+      transport.mockResolvedValueOnce({ isGit: true, repoRoot: "/workspace/repo" });
+      expect(await clone("example/repo", "~", "https")).toMatchObject({
+        error: null,
+        project: { projectRootPath: "/workspace/repo", projectKind: "git" },
+      });
+      transport.mockResolvedValueOnce({ isGit: true, repoRoot: "/workspace/other" });
+      expect(await clone("https://github.com/example/other/")).toMatchObject({
+        error: null,
+        project: { projectRootPath: "/workspace/other", projectKind: "git" },
+      });
+      expect(transport.mock.lastCall?.[1]).toMatchObject({
+        url: "https://github.com/example/other.git",
+      });
+      expect(await admitted.host.projects.list()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ rootPath: "/workspace/repo", kind: "git" }),
+          expect.objectContaining({ rootPath: "/workspace/team/.github", kind: "git" }),
+          expect.objectContaining({ rootPath: "/workspace/other", kind: "git" }),
+        ]),
+      );
+
+      const organization = admitted.host.workspaceOrganization!;
+      const withProjectRecords = organization.withProjectRecords;
+      const registration = Promise.withResolvers<unknown>();
+      const queued = vi
+        .spyOn(organization, "withProjectRecords")
+        .mockImplementationOnce((operation, ...args) => {
+          const pending = withProjectRecords(operation, ...args);
+          admitted.host.stopAccepting("test retirement before registration");
+          void pending.then(registration.resolve, registration.resolve);
+          return pending;
+        });
+      try {
+        transport.mockResolvedValueOnce({ isGit: true, repoRoot: "/workspace/retired" });
+        ws.send(
+          JSON.stringify({
+            type: "session",
+            message: {
+              type: "project.github.clone.request",
+              requestId: "clone-retired",
+              repo: "example/retired",
+              targetDirectory: "~",
+            },
+          }),
+        );
+        expect(await registration.promise).toMatchObject({
+          message: "Worker generation was retired",
+        });
+        expect(
+          (await admitted.host.projects.list()).some((p) => p.rootPath === "/workspace/retired"),
+        ).toBe(false);
+      } finally {
+        queued.mockRestore();
+      }
+    } finally {
+      admitted.release();
+    }
+  } finally {
+    probe.mockRestore();
+    transport.mockRestore();
+    for (const socket of sockets) socket.terminate();
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});
+
 test("worker server_info advertises diffSubscription, checkoutDiffAll, and checkoutRefresh only when diffAvailable is true", async () => {
   const root = await createTempDir("paseo-ws-worker-diff-features-", { cleanup: "manual" });
   const admissionData: PaseoAdmission = {
@@ -723,12 +912,14 @@ test("worker server_info advertises diffSubscription, checkoutDiffAll, and check
     expect(legacyClient.serverInfo.features).not.toHaveProperty("diffSubscription");
     expect(legacyClient.serverInfo.features).not.toHaveProperty("checkoutDiffAll");
     expect(legacyClient.serverInfo.features).not.toHaveProperty("checkoutRefresh");
+    expect(legacyClient.serverInfo.features).not.toHaveProperty("projectGithubClone");
 
-    // Modern Worker: diff=true -> advertise diffSubscription, checkoutDiffAll, checkoutRefresh.
+    // Modern Worker advertises only its supported Git capabilities.
     probeSpy.mockImplementation(async () => {
       workspaceGit.existingWorktreesAvailable = true;
       workspaceGit.diffAvailable = true;
       workspaceGit.switchBranchAvailable = true;
+      workspaceGit.cloneAvailable = true;
     });
     const modernClient = await connectAndHello({
       port,
@@ -742,6 +933,7 @@ test("worker server_info advertises diffSubscription, checkoutDiffAll, and check
       diffSubscription: true,
       checkoutDiffAll: true,
       checkoutRefresh: true,
+      projectGithubClone: true,
     });
 
     admitted.release();

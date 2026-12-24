@@ -112,7 +112,10 @@ export interface WorkspaceProvisioningService {
   createWorkspaceForWorktree(
     input: CreateWorktreeWorkspaceInput,
   ): Promise<PersistedWorkspaceRecord>;
-  findOrCreateProjectForDirectory(cwd: string): Promise<PersistedProjectRecord>;
+  findOrCreateProjectForDirectory(
+    cwd: string,
+    options?: { workerGit?: true },
+  ): Promise<PersistedProjectRecord>;
   ensureWorkspaceRecordUnarchived(
     workspace: PersistedWorkspaceRecord,
     archivedAt?: string | null,
@@ -289,7 +292,10 @@ export function createWorkspaceProvisioningService(deps: {
     }
   }
 
-  async function findOrCreateProjectForDirectory(cwd: string): Promise<PersistedProjectRecord> {
+  async function findOrCreateProjectForDirectory(
+    cwd: string,
+    options?: { workerGit?: true },
+  ): Promise<PersistedProjectRecord> {
     const rootPath = directoryPath.resolve(cwd);
     if (!deps.workerDirectories && resolveManagedWorkspaceScope(rootPath, deps.paseoHome)) {
       throw new Error("Cannot add a Paseo-managed workspace directory as a project");
@@ -312,7 +318,7 @@ export function createWorkspaceProvisioningService(deps: {
     const timestamp = new Date().toISOString();
     return projectRegistry.getOrCreateActiveByRoot({
       rootPath,
-      kind: checkout?.isGit ? "git" : "non_git",
+      kind: (deps.workerDirectories && options?.workerGit) || checkout?.isGit ? "git" : "non_git",
       displayName: directoryPath.basename(rootPath) || rootPath,
       projectKey,
       timestamp,

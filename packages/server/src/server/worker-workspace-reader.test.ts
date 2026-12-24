@@ -14,6 +14,7 @@ import {
   probeWorkerWorkspaceGitCapabilities,
   probeWorkerWorkspaceWorktrees,
   requestWorkerWorkspaceGit,
+  WorkerWorkspaceGitUnavailableError,
   WorkerWorkspaceReadError,
 } from "./worker-workspace-reader.js";
 
@@ -130,6 +131,7 @@ test("probeWorkerWorkspaceGitCapabilities parses full and legacy 204 capability 
           "x-ap-workspace-worktrees": "1",
           "x-ap-workspace-git-diff": "1",
           "x-ap-workspace-git-switch-branch": "1",
+          "x-ap-workspace-git-clone": "1",
         });
         res.end();
         return;
@@ -148,6 +150,7 @@ test("probeWorkerWorkspaceGitCapabilities parses full and legacy 204 capability 
         worktrees: true,
         diff: true,
         switchBranch: true,
+        clone: true,
       });
 
       mode = "legacy";
@@ -155,6 +158,7 @@ test("probeWorkerWorkspaceGitCapabilities parses full and legacy 204 capability 
         worktrees: true,
         diff: false,
         switchBranch: false,
+        clone: false,
       });
       await expect(probeWorkerWorkspaceWorktrees(target, signal)).resolves.toBe(true);
 
@@ -162,6 +166,55 @@ test("probeWorkerWorkspaceGitCapabilities parses full and legacy 204 capability 
       await expect(probeWorkerWorkspaceGitCapabilities(target, signal)).rejects.toBeInstanceOf(
         WorkerWorkspaceReadError,
       );
+    },
+  );
+});
+
+test("clone sends only Pod UID, parent and canonical URL and preserves HTTP failures", async () => {
+  let status = 200;
+  let code = "";
+  let requestBody: unknown;
+  await withMockWorkerBridge(
+    async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      requestBody = JSON.parse(Buffer.concat(chunks).toString());
+      res.writeHead(status, { "x-ap-workspace-git-error": code });
+      res.end(JSON.stringify({ isGit: true, repoRoot: "/workspace/team/repo" }));
+    },
+    async (target) => {
+      const clone = () =>
+        requestWorkerWorkspaceGit(
+          target,
+          {
+            operation: "clone",
+            cwd: "/workspace/team",
+            url: "https://github.com/example/repo.git",
+          },
+          new AbortController().signal,
+        );
+      await expect(clone()).resolves.toMatchObject({ repoRoot: "/workspace/team/repo" });
+      expect(requestBody).toEqual({
+        podUid: "pod-one",
+        operation: "clone",
+        cwd: "/workspace/team",
+        url: "https://github.com/example/repo.git",
+      });
+      status = 422;
+      for (code of ["destination_exists", "clone_failed"]) {
+        await expect(clone()).rejects.toMatchObject({ gitErrorCode: code });
+      }
+      for (status of [400, 404, 504]) {
+        await expect(clone()).rejects.toMatchObject({ status });
+      }
+      status = 404;
+      await expect(
+        requestWorkerWorkspaceGit(
+          target,
+          { operation: "snapshot", cwd: "/workspace/team/repo", project: "/workspace/team/repo" },
+          new AbortController().signal,
+        ),
+      ).rejects.toBeInstanceOf(WorkerWorkspaceGitUnavailableError);
     },
   );
 });
