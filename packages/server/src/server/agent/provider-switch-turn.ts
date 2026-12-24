@@ -28,7 +28,10 @@ export interface ProviderSwitchTurn {
   messageId: string;
   /** Cut a running turn for the switch. Otherwise the switch is rejected while one runs. */
   interruptRunning?: boolean;
-  /** Runs once the target provider is committed, before its first turn starts. */
+  /**
+   * Runs right before irreversible provider-switch commit (or before starting the first turn
+   * when resuming an already-committed empty segment).
+   */
   beforeDispatch?: () => Promise<void>;
   /** Claims the prompt when the target provider admits it. */
   admit?: () => boolean;
@@ -43,6 +46,14 @@ export async function startProviderSwitchTurn(
 ): Promise<PromptDispatchResult & { agent: ManagedAgent }> {
   const { agentManager, agentId, providerSwitch, messageId } = turn;
   let dispatch: PromptDispatchResult | undefined;
+  let beforeDispatchRan = false;
+  const runBeforeDispatchOnce = turn.beforeDispatch
+    ? async () => {
+        if (beforeDispatchRan) return;
+        beforeDispatchRan = true;
+        await turn.beforeDispatch!();
+      }
+    : undefined;
   const switched = await agentManager.switchAgentProvider(agentId, {
     toProvider: providerSwitch.provider,
     model: providerSwitch.model,
@@ -52,9 +63,10 @@ export async function startProviderSwitchTurn(
     prompt: turn.prompt,
     messageId,
     interruptRunning: turn.interruptRunning,
+    beforeCommit: runBeforeDispatchOnce,
     admitFirstTurn: async (result, switchReservationToken) => {
       try {
-        await turn.beforeDispatch?.();
+        await runBeforeDispatchOnce?.();
         dispatch = await startAgentRun(agentManager, agentId, result.handoffPrompt, turn.logger, {
           idleOnly: true,
           skipPluginReload: true,

@@ -389,6 +389,13 @@ export interface SwitchAgentProviderInput {
    */
   interruptRunning?: boolean;
   /**
+   * Optional hook invoked right before the switch begins its irreversible commit
+   * (`timeline.beginProviderSwitch` / closing the source session), after the target
+   * session is created and source idleness is re-verified. Throwing here aborts the
+   * switch cleanly and closes the newly created target session without mutating the agent.
+   */
+  beforeCommit?: () => Promise<void>;
+  /**
    * Optional hook invoked while the switch still holds exclusive admission on `agentId`,
    * after the target session is registered. Callers pass `switchReservationToken` into
    * `startAgentRun` / `streamAgent` so the first turn atomically swaps the switch reservation
@@ -3316,14 +3323,15 @@ export class AgentManager {
         toResumeOptionsFromStored(storedRecord),
       );
     } catch (error) {
+      const timelineHead = await this.timeline.describe(scope);
       if (
         this.resolveWorkerWorkspaceCwd &&
-        storedRecord.provider === "omp" &&
-        !storedRecord.archivedAt &&
-        storedRecord.lastUserMessageAt == null &&
-        storedRecord.lastSettledTurnId == null &&
-        error instanceof WorkerBridgeStartError &&
-        error.code === "invalid_launch"
+        (await this.canRecreateUnmaterializedWorkerOmpSession(
+          storedRecord,
+          timelineHead,
+          false,
+          error,
+        ))
       ) {
         this.logger.warn(
           { agentId },
@@ -3458,13 +3466,7 @@ export class AgentManager {
       limit: HANDOFF_TAIL_LIMIT,
       wholeTurns: true,
     });
-    const hasPromptInSegment = activeTail.rows.some(
-      (row) =>
-        !row.rejected &&
-        row.seq > activeHead.activeSegmentStartSeq &&
-        row.item.type === "user_message",
-    );
-    if (hasPromptInSegment) {
+    if (this.hasAcceptedUserMessageInSegment(activeTail.rows, activeHead.activeSegmentStartSeq)) {
       return null;
     }
     const agent = await this.ensureSwitchedAgentLiveForRetry(agentId, existingLive, storedRecord);
@@ -3680,6 +3682,8 @@ export class AgentManager {
         source,
         input.toProvider,
       );
+
+      await input.beforeCommit?.();
 
       intent = await this.timeline.beginProviderSwitch(scope, {
         messageId: input.messageId,
@@ -3961,6 +3965,15 @@ export class AgentManager {
     return { ...this.requireAgent(agentId) };
   }
 
+  private hasAcceptedUserMessageInSegment(
+    rows: ReadonlyArray<{ rejected?: boolean; seq: number; item: { type: string } }>,
+    activeSegmentStartSeq: number,
+  ): boolean {
+    return rows.some(
+      (row) => !row.rejected && row.seq > activeSegmentStartSeq && row.item.type === "user_message",
+    );
+  }
+
   private async canRecreateUnmaterializedWorkerOmpSession(
     record: StoredAgentRecord,
     timelineHead: TimelineHead | null,
@@ -3994,11 +4007,9 @@ export class AgentManager {
     if (activeTail.hasOlder && earliestSeq > timelineHead.activeSegmentStartSeq) {
       return false;
     }
-    return !activeTail.rows.some(
-      (row) =>
-        !row.rejected &&
-        row.seq > timelineHead.activeSegmentStartSeq &&
-        row.item.type === "user_message",
+    return !this.hasAcceptedUserMessageInSegment(
+      activeTail.rows,
+      timelineHead.activeSegmentStartSeq,
     );
   }
 

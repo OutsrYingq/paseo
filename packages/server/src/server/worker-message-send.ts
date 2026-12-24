@@ -153,24 +153,23 @@ export async function sendWorkerMessage(input: {
   };
 
   if (requested === "queue") {
-    if (messageId) {
-      const { held: queueHeld, items } = await agentMessages.list(agentId);
-      const existing = items.find((item) => item.id === messageId);
-      if (existing) {
-        if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
-        if (!matchesNonPodBinding(existing.workerBinding, binding)) {
-          throw new Error("agent_request_outcome_unknown");
-        }
-        if (existing.state === "queued" && (existing.held || queueHeld)) {
-          await prepare();
-          await agentMessages.releaseHeld(agentId);
-        }
-        return {
-          status: "queued" as const,
-          activeTurnBehavior: "queue" as const,
-          guidance: "The message is queued for delivery.",
-        };
-      }
+    if (
+      messageId &&
+      fingerprint &&
+      (await matchExistingQueuedItem({
+        agentMessages,
+        agentId,
+        messageId,
+        fingerprint,
+        binding,
+        beforeRelease: prepare,
+      }))
+    ) {
+      return {
+        status: "queued" as const,
+        activeTurnBehavior: "queue" as const,
+        guidance: "The message is queued for delivery.",
+      };
     }
 
     let queuedReceipt:
