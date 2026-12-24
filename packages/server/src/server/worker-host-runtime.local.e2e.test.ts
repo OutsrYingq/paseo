@@ -302,7 +302,10 @@ test.runIf(candidateImage)(
         attachments: [file],
       };
       await expect(b!.createAgent(opts)).rejects.toThrow(/unavailable/i);
-      const image = { mimeType: "image/png", data: "YWJj" };
+      const image = {
+        mimeType: "image/png",
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9sAAAAASUVORK5CYII=",
+      };
       const failed = { ...opts, model: "text-only", images: [image], idempotencyKey: randomUUID() };
       for (let attempt = 0; attempt < 2; attempt++) {
         await expect(a!.createAgent(failed)).rejects.toThrow(

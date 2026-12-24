@@ -1,7 +1,9 @@
 import type {
+  AgentAttachment,
   CreateAgentRequestMessage,
   SessionEventSubscription,
   SessionInboundMessage,
+  UploadedFileAttachment,
 } from "@getpaseo/protocol/messages";
 import { isTerminalMessage } from "../../../terminal/terminal-session-controller.js";
 import {
@@ -11,9 +13,13 @@ import {
 } from "../../agent/agent-manager.js";
 import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
 import {
+  checkWorkerImageUpload,
   validateWorkerImage,
   validateWorkerImageCount,
+  WORKER_UPLOAD_ID_PATTERN,
 } from "../../agent/providers/worker-inline-images.js";
+import { workerDocumentBlock, workerDocumentText } from "../../agent/worker-text-input.js";
+import { AP_CONVERSATION_PROVIDER } from "../../ap-conversations.js";
 import type { LogicalHost } from "../../logical-hosts.js";
 import { WorktreeRequestError } from "../../worktree-errors.js";
 
@@ -171,6 +177,76 @@ export function validateWorkerImages(
   }
   validateWorkerImageCount(images.length);
   for (const image of images) validateWorkerImage(image);
+}
+
+function isWorkerUploadedImageAttachment(
+  attachment: AgentAttachment,
+): attachment is UploadedFileAttachment & { role: "image" } {
+  return attachment.type === "uploaded_file" && attachment.role === "image";
+}
+
+function validateWorkerUploadedImageAttachmentMetadata(
+  attachment: UploadedFileAttachment & { role: "image" },
+): void {
+  if (!WORKER_UPLOAD_ID_PATTERN.test(attachment.id)) {
+    throw new Error("Uploaded image unavailable on this Worker Host");
+  }
+  checkWorkerImageUpload(attachment.fileName, attachment.mimeType, attachment.size);
+  const trimmedPath = attachment.path.trim();
+  if (
+    !trimmedPath ||
+    trimmedPath.split(/[\\/]+/).some((segment) => segment === ".." || segment === ".pending-upload")
+  ) {
+    throw new Error("Uploaded image path is invalid for this Worker Host");
+  }
+}
+
+export async function prepareWorkerAttachments(input: {
+  paseoHome: string;
+  provider: string | undefined;
+  text: string;
+  images?: CreateAgentRequestMessage["images"];
+  attachments?: readonly AgentAttachment[];
+}): Promise<{ text: string; attachments: AgentAttachment[] | undefined }> {
+  const imageAttachments: Array<UploadedFileAttachment & { role: "image" }> = [];
+  const otherAttachments: AgentAttachment[] = [];
+  for (const attachment of input.attachments ?? []) {
+    if (isWorkerUploadedImageAttachment(attachment)) {
+      imageAttachments.push(attachment);
+    } else {
+      otherAttachments.push(attachment);
+    }
+  }
+
+  const totalImages = (input.images?.length ?? 0) + imageAttachments.length;
+  if (totalImages > 0) {
+    if (input.provider !== "codex" && input.provider !== "omp") {
+      throw new Error("This Worker provider accepts text input only");
+    }
+    validateWorkerImageCount(totalImages);
+    if (input.images?.length) {
+      for (const image of input.images) validateWorkerImage(image);
+    }
+    for (const imageAttachment of imageAttachments) {
+      validateWorkerUploadedImageAttachmentMetadata(imageAttachment);
+    }
+  }
+
+  if (otherAttachments.length > 0) {
+    const docText = await workerDocumentText(input.paseoHome, input.text, otherAttachments);
+    if (input.provider === AP_CONVERSATION_PROVIDER) {
+      return { text: docText, attachments: undefined };
+    }
+    return {
+      text: "",
+      attachments: [workerDocumentBlock(docText), ...imageAttachments],
+    };
+  }
+
+  return {
+    text: input.text,
+    attachments: imageAttachments.length > 0 ? imageAttachments : undefined,
+  };
 }
 
 export function workerResumeOverrides(

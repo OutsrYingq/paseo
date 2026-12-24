@@ -6,10 +6,15 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { renderPromptAttachmentAsText } from "@getpaseo/protocol/prompt-attachment-text";
 import type { Logger } from "pino";
-import { readUploadedImageFile, writeUploadedImage } from "../file-upload/index.js";
+import {
+  readUploadedImageFile,
+  readWorkerUploadedImageFile,
+  writeUploadedImage,
+} from "../file-upload/index.js";
 import type { AgentPromptContentBlock, AgentPromptInput } from "./agent-sdk-types.js";
 import { sniffRasterMimeType } from "./image-dimensions.js";
-import { preprocessImages } from "./preprocess-image.js";
+import { preprocessImages, type ImageLimits } from "./preprocess-image.js";
+import { validateWorkerImage, validateWorkerImageCount } from "./providers/worker-inline-images.js";
 
 export { renderPromptAttachmentAsText };
 
@@ -69,6 +74,31 @@ function isUploadedImageAttachment(
   return attachment.type === "uploaded_file" && attachment.role === "image";
 }
 
+function validateStrictInlineImages(
+  inlineImages: readonly { data: string; mimeType: string }[],
+  inputUploadedImageCount: number,
+): void {
+  validateWorkerImageCount(inlineImages.length + inputUploadedImageCount);
+  for (const image of inlineImages) {
+    validateWorkerImage(image);
+    if (!sniffRasterMimeType(Buffer.from(image.data, "base64"))) {
+      throw new Error(
+        "Uploaded image content is not a supported raster image (PNG, JPEG, WebP, or GIF)",
+      );
+    }
+  }
+}
+
+function validateStrictProcessedImages(
+  processedImages: readonly { data: string; mimeType: string }[],
+): void {
+  if (processedImages.length === 0) return;
+  validateWorkerImageCount(processedImages.length);
+  for (const image of processedImages) {
+    validateWorkerImage(image);
+  }
+}
+
 /**
  * Inline images are saved as uploaded files, so history records name a file instead of its bytes.
  */
@@ -77,9 +107,18 @@ export async function resolveAgentPrompt(input: {
   text: string;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: AgentAttachment[];
+  imageLimits?: ImageLimits;
+  strictUploadedImages?: boolean;
   logger?: Logger;
 }): Promise<ResolvedAgentPrompt> {
   const inlineImages = input.images ?? [];
+  const inputAttachments = input.attachments ?? [];
+  if (input.strictUploadedImages) {
+    validateStrictInlineImages(
+      inlineImages,
+      inputAttachments.filter(isUploadedImageAttachment).length,
+    );
+  }
   if (inlineImages.length > 0 && !input.paseoHome) {
     throw new Error("paseoHome is required to save inline images.");
   }
@@ -88,7 +127,7 @@ export async function resolveAgentPrompt(input: {
       writeUploadedImage({ paseoHome: input.paseoHome as string, ...image }),
     ),
   );
-  const attachments = [...savedInlineImages, ...(input.attachments ?? [])];
+  const attachments = [...savedInlineImages, ...inputAttachments];
   const uploadedImages: UploadedImage[] = [];
   const uploadedImageAttachments: Array<UploadedFileAttachment & { role: "image" }> = [];
   const remainingAttachments: AgentAttachment[] = [];
@@ -116,17 +155,23 @@ export async function resolveAgentPrompt(input: {
         size: attachment.size,
         path: attachment.path,
       };
-      const file = await readUploadedImageFile({
-        paseoHome: input.paseoHome,
-        uploadedImage,
-      });
+      const isFreshInlineImage = savedInlineImageIds.has(attachment.id);
+      const file = input.strictUploadedImages
+        ? await readWorkerUploadedImageFile({
+            paseoHome: input.paseoHome,
+            uploadedImage,
+          })
+        : await readUploadedImageFile({
+            paseoHome: input.paseoHome,
+            uploadedImage,
+          });
       const base64 = file.bytes.toString("base64");
       const storedMimeType = sniffRasterMimeType(file.bytes) ?? attachment.mimeType;
       uploadedPayloads.push({
         data: base64,
         mimeType: storedMimeType,
       });
-      if (!savedInlineImageIds.has(attachment.id)) {
+      if (!isFreshInlineImage) {
         rawFingerprintImages.push({
           data: base64,
           mimeType: attachment.mimeType,
@@ -148,8 +193,16 @@ export async function resolveAgentPrompt(input: {
 
   const processedImages =
     uploadedPayloads.length > 0
-      ? ((await preprocessImages({ images: uploadedPayloads, logger: input.logger })) ?? [])
+      ? ((await preprocessImages({
+          images: uploadedPayloads,
+          limits: input.imageLimits,
+          logger: input.logger,
+        })) ?? [])
       : [];
+
+  if (input.strictUploadedImages) {
+    validateStrictProcessedImages(processedImages);
+  }
 
   return {
     prompt: buildAgentPrompt(input.text, processedImages, remainingAttachments),

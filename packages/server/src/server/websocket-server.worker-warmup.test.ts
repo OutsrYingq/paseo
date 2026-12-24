@@ -403,6 +403,7 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
       backgroundWorkspaces: true,
       backgroundAgents: true,
       providerShownModels: true,
+      uploadedImageAttachments: true,
       creationLifecycle: true,
       agentRequestReceipts: true,
       nonAgentMessageQueue: true,
@@ -454,7 +455,6 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
     // Unadapted v0.22.2 features MUST NOT be emitted.
     for (const unadapted of [
       "daemonToolsConfig",
-      "uploadedImageAttachments",
       "providerSwitching",
       "projectlessWorkspaces",
       "workspaceArchiveWarnings",
@@ -937,6 +937,48 @@ test("worker server_info advertises diffSubscription, checkoutDiffAll, and check
     });
 
     admitted.release();
+  } finally {
+    for (const socket of sockets) {
+      socket.terminate();
+    }
+    await wsServer.close();
+    await hosts.close();
+    dispose();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await removeTempDir(root);
+  }
+});
+
+test("omits uploadedImageAttachments when Worker Host has no image-capable native provider", async () => {
+  const root = await createTempDir("paseo-ws-worker-no-image-provider-", { cleanup: "manual" });
+  const admissionData: PaseoAdmission = {
+    workerId: "ctr-00000000000e",
+    version: { epoch: 1, sequence: 1 },
+    revision: 1,
+    serverId: "srv_00000000000e",
+    target: { url: "wss://worker.test/v1/process", tlsServerName: "worker.test", podUid: "pod-e" },
+    workerProviders: [] as unknown as PaseoAdmission["workerProviders"],
+    permissions: ["daemon.read", "workspace.read", "workspace.write"],
+  };
+  const hosts = new CentralWorkerHosts(
+    createFakeAdmissionClient(async () => admissionData),
+    root,
+    pino({ level: "silent" }),
+  );
+  const httpServer = createServer();
+  const { wsServer, dispose } = createTestServer(httpServer, hosts);
+  const sockets: WebSocket[] = [];
+  try {
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const { port } = httpServer.address() as AddressInfo;
+    const { ws, serverInfo } = await connectAndHello({
+      port,
+      hostHeader: "e.test",
+      clientId: "no-image-provider-client",
+      clientType: "browser",
+    });
+    sockets.push(ws);
+    expect(serverInfo.features).not.toHaveProperty("uploadedImageAttachments");
   } finally {
     for (const socket of sockets) {
       socket.terminate();

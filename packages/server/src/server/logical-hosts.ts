@@ -19,6 +19,7 @@ import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
 import type { RuntimeCleanupCandidate } from "./agent/idle-runtime-cleanup/index.js";
 import type { UpdateAgentResult } from "./agent/lifecycle-command.js";
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
+import { MAX_WORKER_IN_FLIGHT_UPLOADS } from "./agent/providers/worker-inline-images.js";
 import {
   createStoredAgentTimeline,
   timelineSchema,
@@ -79,6 +80,7 @@ export class LogicalHost {
   private codexActivityOperation: Promise<unknown> = Promise.resolve();
   private hasCodexActivitySelection: boolean;
   private sessionCount = 0;
+  private inFlightUploads = 0;
 
   private idleTimer?: NodeJS.Timeout;
 
@@ -220,6 +222,29 @@ export class LogicalHost {
 
   getWorkerRuntime(): WorkerHostRuntime | undefined {
     return this.workerRuntime;
+  }
+
+  get workerProviders(): readonly PaseoAdmission["workerProviders"][number][] {
+    return this.worker?.providers ?? [];
+  }
+
+  get uploadedImagesSupported(): boolean {
+    return (
+      this.workerRuntime !== undefined &&
+      (this.worker?.providers.includes("codex") === true ||
+        this.worker?.providers.includes("omp") === true)
+    );
+  }
+
+  tryAcquireUploadSlot(limit = MAX_WORKER_IN_FLIGHT_UPLOADS): (() => void) | null {
+    if (this.inFlightUploads >= limit) return null;
+    this.inFlightUploads += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlightUploads = Math.max(0, this.inFlightUploads - 1);
+    };
   }
 
   async start(): Promise<void> {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { AgentManager } from "../agent-manager.js";
 import type { AgentStorage } from "../agent-storage.js";
+import type { ImageLimits } from "../preprocess-image.js";
 import { sendPreparedPromptToAgent, waitForAgentRunStartWithTimeout } from "../agent-prompt.js";
 import { workerAdmission, type WorkerAuthority } from "../../paseo-admission.js";
 import {
@@ -19,6 +20,8 @@ export interface ManagedAgentMessageDeliveryOptions {
   store: AgentMessageQueueStore;
   logger: Logger;
   paseoHome?: string;
+  imageLimits?: ImageLimits;
+  strictUploadedImages?: boolean;
   separateImagePrompts?: boolean;
   reconcileUnknownPolicy?: ReconcileUnknownPolicy;
   deferMarkDispatching?: boolean;
@@ -92,6 +95,8 @@ export function createManagedAgentMessageDelivery(
   const delivery = createAgentMessageDelivery({
     store,
     paseoHome: options.paseoHome,
+    imageLimits: options.imageLimits,
+    strictUploadedImages: options.strictUploadedImages,
     separateImagePrompts: options.separateImagePrompts ?? false,
     batchScope: (recipientId, messageId) =>
       capturedAuthorities.get(authorityKey(recipientId, messageId)) ??

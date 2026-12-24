@@ -2997,6 +2997,7 @@ export class VoiceAssistantWebSocketServer {
           : {}),
         ...(logicalHost.getWorkerRuntime()
           ? {
+              ...(logicalHost.uploadedImagesSupported ? { uploadedImageAttachments: true } : {}),
               creationLifecycle: true,
               agentRequestReceipts: true,
               nonAgentMessageQueue: true,

@@ -14,6 +14,7 @@ import type { ProviderDefinition } from "./agent/provider-registry.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { CodexAppServerAgentClient } from "./agent/providers/codex-app-server-agent.js";
 import { OmpAgentClient } from "./agent/providers/omp/agent.js";
+import { WORKER_IMAGE_PREPROCESS_LIMITS } from "./agent/providers/worker-inline-images.js";
 import { createWorkerPaseoToolCatalog } from "./agent/tools/worker-paseo-tools.js";
 import { ApConversationDirectory } from "./ap-conversation-directory.js";
 import {
@@ -196,6 +197,8 @@ export function createWorkerHostRuntime(
     agentStorage: host.agents,
     store: host.agentMessageQueueStore,
     paseoHome: host.home,
+    imageLimits: WORKER_IMAGE_PREPROCESS_LIMITS,
+    strictUploadedImages: true,
     separateImagePrompts: true,
     reconcileUnknownPolicy: "fail_unknown",
     deferMarkDispatching: true,

@@ -411,6 +411,18 @@ describe("resource ceilings", () => {
   test("exposes a decode ceiling that still clears a 48MP phone photo", () => {
     expect(MAX_SOURCE_PIXELS).toBeGreaterThan(48_000_000);
   });
+
+  test("honours custom maxSourceBytes and maxSourcePixels limits before decoding", async () => {
+    const pixelBomb = { data: makePngHeader(6000, 6000), mimeType: "image/png" };
+    await expect(
+      preprocessImage({ image: pixelBomb, limits: { maxSourcePixels: 25_000_000 } }),
+    ).rejects.toThrow(ImageTooLargeError);
+
+    const oversizedEncoded = { data: "A".repeat(4096), mimeType: "image/png" };
+    await expect(
+      preprocessImage({ image: oversizedEncoded, limits: { maxSourceBytes: 1024 } }),
+    ).rejects.toThrow(ImageTooLargeError);
+  });
 });
 
 describe("preprocessImages", () => {
