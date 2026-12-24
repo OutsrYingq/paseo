@@ -457,11 +457,6 @@ test("worker server_info enforces exact feature allowlist, negotiates deflate-ra
     // Unadapted v0.22.2 features MUST NOT be emitted.
     for (const unadapted of [
       "daemonToolsConfig",
-<<<<<<< HEAD
-      "providerSwitching",
-=======
-      "uploadedImageAttachments",
->>>>>>> 954dee9f5 (feat(central): support Codex <-> OMP providerSwitching on Worker Logical Hosts)
       "projectlessWorkspaces",
       "workspaceArchiveWarnings",
       "mcpServer",

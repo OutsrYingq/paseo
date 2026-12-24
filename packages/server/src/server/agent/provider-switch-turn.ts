@@ -72,10 +72,8 @@ export async function startProviderSwitchTurn(
           skipPluginReload: true,
           switchReservationToken,
           admit: turn.admit,
-          runOptions: {
-            clientMessageId: messageId,
-            ...(turn.uploadedImages?.length ? { uploadedImages: turn.uploadedImages } : {}),
-          },
+          runOptions: { clientMessageId: messageId },
+          ...(turn.uploadedImages?.length ? { uploadedImages: turn.uploadedImages } : {}),
         });
       } catch (error) {
         throw new AgentProviderSwitchStartError(

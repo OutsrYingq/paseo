@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import photon from "@silvia-odwyer/photon-node";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
-import type { SessionInboundMessage, SessionOutboundMessage } from "@getpaseo/protocol/messages";
+import type {
+  SessionInboundMessage,
+  SessionOutboundMessage,
+  UploadedFileAttachment,
+} from "@getpaseo/protocol/messages";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
@@ -21,6 +26,7 @@ import type {
   ConversationRewindResult,
 } from "./agent/agent-sdk-types.js";
 import { renderProviderPromptText } from "./agent/provider-switch/index.js";
+import { validateWorkerImage } from "./agent/providers/worker-inline-images.js";
 import { TimelineRewindSegmentBoundaryError } from "./agent/timeline/index.js";
 import { AP_CONVERSATION_PROVIDER } from "./ap-conversations.js";
 import { LogicalHost } from "./logical-hosts.js";
@@ -59,6 +65,48 @@ async function makeTempRoot(prefix: string): Promise<string> {
   const dir = await createTempDir(prefix, { cleanup: "manual" });
   cleanups.push(() => removeTempDir(dir));
   return dir;
+}
+
+function makeNoisyPngBytes(width: number, height: number): Buffer {
+  const pixels = new Uint8Array(width * height * 4);
+  let seed = 0x9e3779b9;
+  for (let i = 0; i < pixels.length; i += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    pixels[i] = seed & 0xff;
+    pixels[i + 1] = (seed >>> 8) & 0xff;
+    pixels[i + 2] = (seed >>> 16) & 0xff;
+    pixels[i + 3] = 255;
+  }
+  const image = new photon.PhotonImage(pixels, width, height);
+  try {
+    return Buffer.from(image.get_bytes());
+  } finally {
+    image.free();
+  }
+}
+
+async function seedUpload(
+  home: string,
+  fileName: string,
+  bytes: Buffer | string,
+  mimeType: string,
+  role?: "image",
+): Promise<UploadedFileAttachment & { role?: "image" }> {
+  const id = `upload_${randomUUID()}`;
+  const dir = join(home, "uploads", id);
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, fileName);
+  const data = typeof bytes === "string" ? Buffer.from(bytes) : bytes;
+  await writeFile(path, data);
+  return {
+    type: "uploaded_file",
+    ...(role ? { role } : {}),
+    id,
+    fileName,
+    mimeType,
+    size: data.byteLength,
+    path,
+  };
 }
 
 interface RecordedTurn {
@@ -1249,4 +1297,126 @@ describe("Worker LogicalHost providerSwitching (Codex <-> OMP)", () => {
     expect(codexSession.receivedTurns).toHaveLength(turnsBefore);
     expect(harness.ompClient.createdSessions).toHaveLength(0);
   });
+
+  test("combines uploaded > 1 MiB images and mixed Markdown documents across direct and queued provider switches fail-closed", async () => {
+    const harness = await createWorkerHarness({ root: await makeTempRoot("paseo-sw-images-") });
+    const agentId = await seedWorkerAgent(harness, { provider: "codex" });
+    await harness.sendText(agentId, "Initial Codex context");
+    await harness.waitIdle(agentId);
+
+    const largePng = makeNoisyPngBytes(1100, 1100);
+    expect(largePng.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    const uploadedImg = await seedUpload(
+      harness.host.home,
+      "screenshot.png",
+      largePng,
+      "image/png",
+      "image",
+    );
+    const spoofedImg = await seedUpload(
+      harness.host.home,
+      "spoof.png",
+      "<svg xmlns='http://www.w3.org/2000/svg'/>",
+      "image/png",
+      "image",
+    );
+
+    // 1. Spoofed uploaded image is rejected fail-closed BEFORE switching provider.
+    expect(
+      await harness.switchResponse({
+        agentId,
+        provider: "omp",
+        text: "Inspect spoofed image",
+        messageId: "sw-img-spoof",
+        attachments: [spoofedImg],
+      }),
+    ).toMatchObject({ accepted: false, error: expect.stringMatching(/raster image/i) });
+    expect(harness.runtime.agentManager.getAgent(agentId)?.provider).toBe("codex");
+    expect(harness.ompClient.createdSessions).toHaveLength(0);
+
+    // 2. X01: Direct Codex -> OMP switch with > 1 MiB uploaded image auto-compresses to <= 1 MiB.
+    expect(
+      await harness.switchResponse({
+        agentId,
+        provider: "omp",
+        text: "Inspect this large screenshot on OMP",
+        messageId: "sw-img-direct",
+        attachments: [uploadedImg],
+      }),
+    ).toMatchObject({ accepted: true, agent: { id: agentId, provider: "omp" }, error: null });
+    await harness.waitIdle(agentId);
+
+    const ompTurn = harness.ompClient.createdSessions[0]!.receivedTurns[0]!;
+    expect(ompTurn.renderedText).toContain("<chat-history-summary>");
+    expect(ompTurn.renderedText).toContain("Inspect this large screenshot on OMP");
+    expect(Array.isArray(ompTurn.prompt)).toBe(true);
+    const ompImgBlock = (ompTurn.prompt as Exclude<AgentPromptInput, string>).find(
+      (b): b is { type: "image"; data: string; mimeType: string } => b.type === "image",
+    );
+    expect(ompImgBlock).toBeDefined();
+    expect(() => validateWorkerImage(ompImgBlock!)).not.toThrow();
+    expect(Buffer.from(ompImgBlock!.data, "base64").byteLength).toBeLessThanOrEqual(1024 * 1024);
+    const directTimeline = await harness.runtime.agentManager.getTimelineRows(agentId);
+    const directUserRow = directTimeline.find(
+      (row) => row.item.type === "user_message" && row.item.clientMessageId === "sw-img-direct",
+    );
+    expect(directUserRow?.item).toMatchObject({
+      type: "user_message",
+      images: [expect.objectContaining({ id: uploadedImg.id, fileName: "screenshot.png" })],
+    });
+
+    // 3. X02: Queued OMP -> Codex switch with both > 1 MiB uploaded image and Markdown document.
+    const docUpload = await seedUpload(
+      harness.host.home,
+      "design.md",
+      "# Switch Notes\nKeep all context.\n",
+      "text/markdown",
+    );
+    const ompSession = harness.ompClient.createdSessions[0]!;
+    const busyGate = ompSession.holdNextTurn();
+    await harness.sendText(agentId, "Finish OMP work first");
+
+    expect(
+      await harness.switchResponse({
+        agentId,
+        provider: "codex",
+        text: "Review notes and screenshot on Codex",
+        messageId: "sw-img-queued-mixed",
+        activeTurnBehavior: "queue",
+        attachments: [docUpload, uploadedImg],
+      }),
+    ).toMatchObject({
+      accepted: true,
+      deliveryStatus: "queued",
+      messageId: "sw-img-queued-mixed",
+      error: null,
+    });
+
+    busyGate.resolve();
+    await vi.waitFor(() => {
+      expect(harness.codexClient.createdSessions).toHaveLength(2);
+      expect(harness.codexClient.createdSessions[1]!.receivedTurns).toHaveLength(1);
+    });
+    await harness.waitIdle(agentId);
+
+    const codexTurn = harness.codexClient.createdSessions[1]!.receivedTurns[0]!;
+    expect(codexTurn.renderedText).toContain("<chat-history-summary>");
+    expect(codexTurn.renderedText).toContain("# Switch Notes\nKeep all context.");
+    expect(codexTurn.renderedText).toContain("Review notes and screenshot on Codex");
+    const codexImgBlock = (codexTurn.prompt as Exclude<AgentPromptInput, string>).find(
+      (b): b is { type: "image"; data: string; mimeType: string } => b.type === "image",
+    );
+    expect(codexImgBlock).toBeDefined();
+    expect(() => validateWorkerImage(codexImgBlock!)).not.toThrow();
+    expect(Buffer.from(codexImgBlock!.data, "base64").byteLength).toBeLessThanOrEqual(1024 * 1024);
+    const queuedTimeline = await harness.runtime.agentManager.getTimelineRows(agentId);
+    const queuedUserRow = queuedTimeline.find(
+      (row) =>
+        row.item.type === "user_message" && row.item.clientMessageId === "sw-img-queued-mixed",
+    );
+    expect(queuedUserRow?.item).toMatchObject({
+      type: "user_message",
+      images: [expect.objectContaining({ id: uploadedImg.id, fileName: "screenshot.png" })],
+    });
+  }, 30_000);
 });

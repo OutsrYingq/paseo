@@ -12140,12 +12140,17 @@ export class Session {
     if (!this.logicalHost?.workerProviders.includes(msg.provider)) {
       throw new Error(`Provider '${msg.provider}' is not installed on this Worker`);
     }
-    validateWorkerImages(msg.provider, msg.images);
     const titleSeedText = msg.text;
-    if (msg.attachments?.length) {
-      const text = await workerDocumentText(this.paseoHome, msg.text, msg.attachments);
+    if (msg.attachments?.length || msg.images?.length) {
+      const prepared = await prepareWorkerAttachments({
+        paseoHome: this.paseoHome,
+        provider: msg.provider,
+        text: msg.text,
+        images: msg.images,
+        attachments: msg.attachments,
+      });
       return {
-        msg: { ...msg, text: "", attachments: [workerDocumentBlock(text)] },
+        msg: { ...msg, text: prepared.text, attachments: prepared.attachments },
         titleSeedText,
       };
     }
@@ -12174,6 +12179,8 @@ export class Session {
       text: preparedMsg.text,
       images: preparedMsg.images,
       attachments: preparedMsg.attachments,
+      imageLimits: WORKER_IMAGE_PREPROCESS_LIMITS,
+      strictUploadedImages: true,
       logger: this.sessionLogger,
     });
     const providerSwitch: QueuedProviderSwitch = {
